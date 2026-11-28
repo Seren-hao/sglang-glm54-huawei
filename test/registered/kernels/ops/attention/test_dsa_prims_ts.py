@@ -12,6 +12,7 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.layers.attention.dsa.dsa_dcp import SPARSE_MLA_MAX_ROWS_PER_LAUNCH
 from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import _localize_compact_kernel
 from sglang.srt.layers.attention.dsa.prims_ts import (
     _EXACT_PLAN_MAX_ROWS,
@@ -194,6 +195,51 @@ class TestPrimsTsDcpLseBase(CustomTestCase):
             _validate_prims_ts_dcp(dcp_size=2, shards_index_k=False)
         # Without DCP there is no merge.
         _validate_prims_ts_dcp(dcp_size=1, shards_index_k=False)
+
+
+class TestPrimsTsRowsPerLaunch(CustomTestCase):
+    def test_large_batch_runs_as_launches_of_at_most_the_cap(self):
+        rows, heads, width, window = 2 * SPARSE_MLA_MAX_ROWS_PER_LAUNCH + 5, 2, 128, 64
+        q = torch.arange(rows, dtype=torch.float32)[:, None, None].expand(
+            rows, heads, DIM
+        )
+        indices = torch.arange(rows, dtype=torch.int32)[:, None].expand(rows, width)
+        lengths = torch.arange(rows, dtype=torch.int32)
+        extra_indices = indices[:, :window] + 1
+        extra_lengths = lengths + 2
+        runner = PrimsTSSparseMLA(torch.device("cpu", 0))
+        calls = []
+
+        def launch(**kw):
+            first = int(kw["q"][0, 0, 0])
+            calls.append((first, kw["q"].shape[0]))
+            for name, offset in (
+                ("indices", 0),
+                ("lengths", 0),
+                ("extra_indices", 1),
+                ("extra_lengths", 2),
+            ):
+                self.assertEqual(int(kw[name].reshape(-1)[0]), first + offset)
+            kw["out"].fill_(first)
+            kw["lse"].fill_(first)
+
+        with mock.patch.object(runner, "_launch", side_effect=launch):
+            out, lse = runner.forward(
+                q=q,
+                kv_cache=None,
+                indices=indices,
+                lengths=lengths,
+                sm_scale=1.0,
+                kv_scale=1.0,
+                extra_kv_cache=None,
+                extra_indices=extra_indices,
+                extra_lengths=extra_lengths,
+            )
+        cap = SPARSE_MLA_MAX_ROWS_PER_LAUNCH
+        self.assertEqual(calls, [(0, cap), (cap, cap), (2 * cap, 5)])
+        self.assertEqual(int(out[cap - 1, 0, 0]), 0)
+        self.assertEqual(int(out[cap, 0, 0]), cap)
+        self.assertEqual(int(lse[-1, 0]), 2 * cap)
 
 
 # CPU torch: no stream is capturing.

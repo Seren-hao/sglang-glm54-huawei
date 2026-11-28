@@ -459,6 +459,46 @@ class TestPrefillAdder(CustomTestCase):
                         64 if chunk and not prefix else 100 - prefix,
                     )
 
+    def test_hisparse_pending_prefills_keep_device_buffer_reservations(self):
+        """A host copy awaiting completion must not lose its decode-buffer budget."""
+        self.mock_tree_cache.supports_mamba.return_value = False
+        allocator = HiSparseTokenToKVPoolAllocator(
+            size=262144,
+            page_size=64,
+            dtype=torch.float32,
+            device="cpu",
+            kvcache=SimpleNamespace(register_mapping=lambda mapping: None),
+            need_sort=False,
+        )
+        allocator.configure_spec_scratch(4096, device_buffer_size=4160)
+        prefill_and_scratch = allocator.hisparse_attn_allocator.alloc(31 * 4224)
+        pending = [
+            SimpleNamespace(kv=ReqKvInfo(req_pool_idx=i, kv_allocated_len=100))
+            for i in range(31)
+        ]
+        req = self.create_shared_req("next", max_new_tokens=0)
+        req.full_untruncated_fill_ids = list(range(100))
+        req.origin_input_ids = req.full_untruncated_fill_ids
+
+        def admit(pending_reqs):
+            adder = self.create_adder(
+                self.create_running_batch(),
+                page_size=64,
+                token_to_kv_pool_allocator=allocator,
+                pending_prefill_reqs=pending_reqs,
+            )
+            adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+            return adder.can_run_list
+
+        self.assertEqual(admit(pending), [])
+        buffers = allocator.hisparse_attn_allocator.alloc(31 * 4032)
+        self.assertIsNotNone(buffers)
+        self.assertEqual(admit([]), [])
+        allocator.hisparse_attn_allocator.free(
+            torch.cat([prefill_and_scratch[:4224], buffers[:4032]])
+        )
+        self.assertEqual(admit([]), [req])
+
     def test_continuation_without_limit_keeps_normal_chunk_size(self):
         adder = self.create_shortest_prefill_adder()
         req = self.create_shared_req("continuation")

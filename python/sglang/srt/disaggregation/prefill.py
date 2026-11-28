@@ -61,9 +61,9 @@ from sglang.srt.disaggregation.utils import (
     get_pd_kv_layout,
     get_qsa_pending_state_indices,
     is_aborted,
-    is_mla_backend,
     is_unadmitted_reject,
     kv_layout_signature,
+    pd_kv_is_mla,
     poll_and_all_reduce_attn_cp_tp_group,
     poll_and_all_reduce_prefill_pp,
     prepare_abort,
@@ -71,6 +71,7 @@ from sglang.srt.disaggregation.utils import (
     setup_page_row_kv_args,
     setup_state_kv_args,
     state_indices_per_entry,
+    transfer_draft_kv_pool,
 )
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
@@ -294,7 +295,6 @@ class PrefillBootstrapQueue:
         self.token_to_kv_pool = token_to_kv_pool
         self.draft_token_to_kv_pool = draft_token_to_kv_pool
         self.draft_kv_ring = draft_kv_ring
-        self.is_mla_backend = is_mla_backend(token_to_kv_pool)
         self.metadata_buffers = metadata_buffers
         self.req_to_metadata_buffer_idx_allocator = req_to_metadata_buffer_idx_allocator
         self.tp_rank = parallel.tp_rank
@@ -304,6 +304,13 @@ class PrefillBootstrapQueue:
         self.bootstrap_port = bootstrap_port
         self.queue = IndexedReqList(ListKind.PD_BOOTSTRAP, abort=self._abort)
         self.scheduler = scheduler
+        self.is_mla_backend = pd_kv_is_mla(
+            token_to_kv_pool,
+            kv_storage_of(
+                self.scheduler.req_to_token_pool,
+                self.scheduler.token_to_kv_pool_allocator,
+            ),
+        )
         self.scheduler_stage_metrics = scheduler_stage_metrics
         # Each rank owns a subset of logical KV pages, so capacity widens by N.
         self.max_total_num_tokens = (
@@ -417,7 +424,7 @@ class PrefillBootstrapQueue:
             )
 
         draft_kv_pool = (
-            self.draft_token_to_kv_pool
+            transfer_draft_kv_pool(storage, self.draft_token_to_kv_pool)
             if transfer_draft_cache
             and (not _is_npu or get_parallel().pp_group.is_last_rank)
             else None
@@ -1963,6 +1970,7 @@ class SchedulerDisaggregationPrefillMixin:
                     req.disagg_decode_prefix_len,
                     seq_len,
                     page_size,
+                    allocator=self.token_to_kv_pool_allocator,
                 )
 
             def _dsa_tail_payload():

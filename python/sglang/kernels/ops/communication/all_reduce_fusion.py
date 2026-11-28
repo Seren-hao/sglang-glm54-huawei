@@ -34,6 +34,9 @@ from sglang.kernels.jit.utils import (
     make_cpp_args,
 )
 from sglang.kernels.ops.communication.comm_registry import CommRegistry
+from sglang.kernels.ops.quantization.fp8_kernel import (
+    create_per_token_group_quant_fp8_output_scale,
+)
 from sglang.srt.utils.custom_op import register_custom_op
 
 if TYPE_CHECKING:
@@ -56,13 +59,21 @@ _TWO_SHOT_GEOMETRY = {
 }
 
 _COMMS = CommRegistry("all_reduce_fusion")
+_TWO_SHOT_MIN: dict[int, int] = {}
 
 
-def register_comm(provider: Callable[[], Communicator], *, world_size: int) -> None:
+def register_comm(
+    provider: Callable[[], Communicator],
+    *,
+    world_size: int,
+    two_shot_min_tokens: Optional[int] = None,
+) -> None:
     """Register the provider of the communicator these ops launch over; it runs on
     first launch (see ``CommRegistry``). The fused kernels stage through its push plane.
     """
     _COMMS.register(provider, world_size=world_size)
+    if two_shot_min_tokens is not None:
+        _TWO_SHOT_MIN[world_size] = two_shot_min_tokens
 
 
 def get_registered_comm(world_size: int) -> Optional[Communicator]:
@@ -128,14 +139,30 @@ def _jit_module(
     top_k: int,
     cluster_size: int,
     weight_dtype: torch.dtype,
+    fp8_g128: bool = False,
 ) -> Module:
     require_cluster_launch_arch()
     assert cluster_size in valid_cluster_sizes(hidden_dim), (
         f"cluster_size={cluster_size} is not valid for hidden_dim={hidden_dim}; "
         f"choose from {valid_cluster_sizes(hidden_dim)}"
     )
+    extra = ()
+    if fp8_g128:
+        extra = (
+            False,  # kMhc
+            False,  # kQuant
+            False,  # kCollapse
+            False,  # kGatedShared
+            True,  # kFp8G128
+        )
     args = make_cpp_args(
-        world_size, hidden_dim, top_k, cluster_size, is_arch_support_pdl(), weight_dtype
+        world_size,
+        hidden_dim,
+        top_k,
+        cluster_size,
+        is_arch_support_pdl(),
+        weight_dtype,
+        *extra,
     )
     return load_jit(
         "moe_finalize_all_reduce",
@@ -143,7 +170,11 @@ def _jit_module(
         cuda_files=["distributed/all_reduce_fusion.cuh"],
         cuda_wrappers=[
             (name, f"MoeFinalizeAllReduceKernel<{args}>::{name}")
-            for name in (("run_plain",) if top_k == 0 else ("run", "run_residual_norm"))
+            for name in (
+                ("run_plain", "run_plain_prepushed")
+                if top_k == 0
+                else ("run", "run_residual_norm")
+            )
         ],
     )
 
@@ -236,7 +267,7 @@ def moe_finalize_all_reduce(
     return out
 
 
-@register_custom_op(mutates_args=["out", "residual_out"])
+@register_custom_op(mutates_args=["out", "residual_out", "quantized", "scales"])
 def _moe_finalize_all_reduce_residual_norm_op(
     world_size: int,
     hidden_dim: int,
@@ -254,9 +285,16 @@ def _moe_finalize_all_reduce_residual_norm_op(
     weight_offset: float,
     two_shot: bool,
     vecs_per_thread: int,
+    quantized: Optional[torch.Tensor] = None,
+    scales: Optional[torch.Tensor] = None,
 ) -> None:
     _jit_module(
-        world_size, hidden_dim, top_k, cluster_size, expert_weights.dtype
+        world_size,
+        hidden_dim,
+        top_k,
+        cluster_size,
+        expert_weights.dtype,
+        quantized is not None,
     ).run_residual_norm(
         _COMMS.get(world_size),
         out,
@@ -271,10 +309,12 @@ def _moe_finalize_all_reduce_residual_norm_op(
         weight_offset,
         two_shot,
         vecs_per_thread,
+        quantized,
+        scales,
     )
 
 
-@register_custom_op(mutates_args=["out", "residual_out"])
+@register_custom_op(mutates_args=["out", "residual_out", "quantized", "scales"])
 def _all_reduce_residual_norm_op(
     world_size: int,
     hidden_dim: int,
@@ -288,8 +328,17 @@ def _all_reduce_residual_norm_op(
     weight_offset: float,
     two_shot: bool,
     vecs_per_thread: int,
+    quantized: Optional[torch.Tensor] = None,
+    scales: Optional[torch.Tensor] = None,
 ) -> None:
-    _jit_module(world_size, hidden_dim, 0, cluster_size, torch.bfloat16).run_plain(
+    _jit_module(
+        world_size,
+        hidden_dim,
+        0,
+        cluster_size,
+        torch.bfloat16,
+        quantized is not None,
+    ).run_plain(
         _COMMS.get(world_size),
         out,
         input,
@@ -300,7 +349,20 @@ def _all_reduce_residual_norm_op(
         weight_offset,
         two_shot,
         vecs_per_thread,
+        quantized,
+        scales,
     )
+
+
+def _fp8_g128_outputs(num_tokens: int, hidden_dim: int, device) -> tuple:
+    """FP8 rows and DeepGEMM's TMA-aligned column-major packed UE8M0 scales,
+    as per_token_group_quant_fp8(column_major_scales, scale_tma_aligned,
+    scale_ue8m0) allocates them."""
+    q = torch.empty(num_tokens, hidden_dim, dtype=torch.float8_e4m3fn, device=device)
+    s = create_per_token_group_quant_fp8_output_scale(
+        (num_tokens, hidden_dim), device, 128, True, True, True
+    )
+    return q, s
 
 
 def _norm_launch(
@@ -314,7 +376,9 @@ def _norm_launch(
 ) -> tuple[bool, int, int]:
     """``(two_shot, vecs_per_thread, cluster_size)``; explicit arguments win."""
     if two_shot is None:
-        two_shot = num_tokens >= TWO_SHOT_MIN_TOKENS.get(world_size, 48)
+        two_shot = num_tokens >= _TWO_SHOT_MIN.get(
+            world_size, TWO_SHOT_MIN_TOKENS.get(world_size, 48)
+        )
     if vecs_per_thread is None and cluster_size is None and two_shot:
         vecs_per_thread, cluster_size = next(
             (vecs, cluster)
@@ -347,19 +411,24 @@ def moe_finalize_all_reduce_residual_norm(
     cluster_size: Optional[int] = None,
     two_shot: Optional[bool] = None,
     vecs_per_thread: Optional[int] = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    fp8_quant: bool = False,
+) -> tuple:
     """:func:`moe_finalize_all_reduce` whose norm epilogue first adds ``residual``.
 
     :returns: ``(normed, residual_out)``; ``residual_out`` defaults to ``residual``
-              (updated in place, like ``fused_add_rmsnorm``).
+              (updated in place, like ``fused_add_rmsnorm``). With ``fp8_quant``,
+              ``(normed, residual_out, (q, scales))``: the normed rows' 1x128 FP8
+              quant in DeepGEMM's packed UE8M0 activation layout.
     """
     num_tokens = expert_weights.shape[0]
     out = torch.empty(
         num_tokens, hidden_dim, dtype=torch.bfloat16, device=gemm2_out.device
     )
     residual_out = residual if residual_out is None else residual_out
+    quant = _fp8_g128_outputs(num_tokens, hidden_dim, out.device) if fp8_quant else None
+    result = (out, residual_out) + ((quant,) if fp8_quant else ())
     if num_tokens == 0:
-        return out, residual_out
+        return result
     two_shot, vecs_per_thread, cluster_size = _norm_launch(
         world_size,
         num_tokens,
@@ -386,8 +455,9 @@ def moe_finalize_all_reduce_residual_norm(
         1.0 if gemma else 0.0,
         two_shot,
         vecs_per_thread,
+        *(quant or (None, None)),
     )
-    return out, residual_out
+    return result
 
 
 def all_reduce_residual_norm(
@@ -402,11 +472,14 @@ def all_reduce_residual_norm(
     cluster_size: Optional[int] = None,
     two_shot: Optional[bool] = None,
     vecs_per_thread: Optional[int] = None,
-) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    fp8_quant: bool = False,
+) -> tuple:
     """1shot push all-reduce of a ``[T, hidden]`` bf16 partial sum [-> residual add] [-> RMSNorm].
 
     :returns: ``(out, residual_out)``; ``out`` is normalized when ``norm_weight`` is given,
-              ``residual_out`` defaults to ``residual`` (updated in place).
+              ``residual_out`` defaults to ``residual`` (updated in place). With
+              ``fp8_quant`` (needs the norm), ``(out, residual_out, (q, scales))``
+              as in :func:`moe_finalize_all_reduce_residual_norm`.
     """
     assert (norm_weight is None) == (norm_eps is None)
     assert residual is None or norm_weight is not None
@@ -414,8 +487,10 @@ def all_reduce_residual_norm(
     out = torch.empty_like(input)
     if residual is not None and residual_out is None:
         residual_out = residual
+    quant = _fp8_g128_outputs(num_tokens, hidden_dim, out.device) if fp8_quant else None
+    result = (out, residual_out) + ((quant,) if fp8_quant else ())
     if num_tokens == 0:
-        return out, residual_out
+        return result
     if norm_weight is None:
         two_shot, vecs_per_thread = bool(two_shot), 1
         cluster_size = cluster_size or default_cluster_size(hidden_dim)
@@ -442,8 +517,9 @@ def all_reduce_residual_norm(
         1.0 if gemma else 0.0,
         two_shot,
         vecs_per_thread,
+        *(quant or (None, None)),
     )
-    return out, residual_out
+    return result
 
 
 @cache_once
@@ -511,3 +587,87 @@ def moe_finalize_shared_gate_all_reduce(
         shared_gate,
     )
     return out
+
+
+def prepushed_one_shot(world_size: int, num_tokens: int, hidden_dim: int) -> bool:
+    """Whether :func:`all_reduce_residual_norm` with a norm runs one-shot at this row
+    count, the only geometry a pre-pushed partial (``fp8_block_gemv_push``) serves."""
+    two_shot, _, _ = _norm_launch(
+        world_size, num_tokens, hidden_dim, False, None, None, None
+    )
+    return not two_shot
+
+
+@register_custom_op(mutates_args=["out", "residual_out", "quantized", "scales"])
+def _all_reduce_residual_norm_prepushed_op(
+    world_size: int,
+    hidden_dim: int,
+    cluster_size: int,
+    out: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    residual: torch.Tensor,
+    residual_out: torch.Tensor,
+    vecs_per_thread: int,
+    quantized: Optional[torch.Tensor] = None,
+    scales: Optional[torch.Tensor] = None,
+) -> None:
+    _jit_module(
+        world_size,
+        hidden_dim,
+        0,
+        cluster_size,
+        torch.bfloat16,
+        quantized is not None,
+    ).run_plain_prepushed(
+        _COMMS.get(world_size),
+        out,
+        norm_weight,
+        norm_eps,
+        residual,
+        residual_out,
+        0.0,
+        vecs_per_thread,
+        quantized,
+        scales,
+    )
+
+
+def all_reduce_residual_norm_prepushed(
+    pushed: torch.Tensor,
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    *,
+    world_size: int,
+    residual_out: Optional[torch.Tensor] = None,
+    fp8_quant: bool = False,
+) -> tuple:
+    """:func:`all_reduce_residual_norm` (one-shot, with the norm) on a partial that
+    ``fp8_block_gemv_push`` already pushed: ``pushed`` is its ``[T, hidden]`` output,
+    used for the shape only. Bit-identical to the unfused call on ``pushed``."""
+    num_tokens, hidden_dim = pushed.shape
+    out = torch.empty_like(pushed)
+    if residual_out is None:
+        residual_out = residual
+    quant = _fp8_g128_outputs(num_tokens, hidden_dim, out.device) if fp8_quant else None
+    result = (out, residual_out) + ((quant,) if fp8_quant else ())
+    if num_tokens == 0:
+        return result
+    assert prepushed_one_shot(world_size, num_tokens, hidden_dim)
+    _, vecs_per_thread, cluster_size = _norm_launch(
+        world_size, num_tokens, hidden_dim, False, False, None, None
+    )
+    _all_reduce_residual_norm_prepushed_op(
+        world_size,
+        hidden_dim,
+        cluster_size,
+        out,
+        norm_weight,
+        float(norm_eps),
+        residual,
+        residual_out,
+        vecs_per_thread,
+        *(quant or (None, None)),
+    )
+    return result

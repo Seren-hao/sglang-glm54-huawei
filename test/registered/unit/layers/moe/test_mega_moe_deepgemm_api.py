@@ -270,6 +270,7 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             uses_expert_location=False,
             _mega_moe_weights_built=True,
             _mega_moe_nvfp4=False,
+            _mega_moe_trtllm_layout=False,
         )
         topk_output = SimpleNamespace(
             topk_ids=torch.tensor([[0, 1]]),
@@ -344,6 +345,7 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             mega_l2_weights=object(),
             _mega_moe_weights_built=True,
             _mega_moe_nvfp4=False,
+            _mega_moe_trtllm_layout=False,
         )
         hidden_states = torch.zeros((3, 4), dtype=torch.bfloat16)
         topk_ids = torch.tensor([[0, 1], [2, 3], [4, 5]], dtype=torch.int64)

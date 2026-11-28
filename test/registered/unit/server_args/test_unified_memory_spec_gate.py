@@ -217,7 +217,9 @@ class TestUnifiedMemoryPDBackends(CustomTestCase):
                     is_cuda and backend == "UCX",
                 )
 
-    def test_nixl_and_mooncake_keep_the_same_pd_restrictions(self):
+    def test_nixl_and_mooncake_pd_restrictions(self):
+        """Only Mooncake ships an EAGLE draft's KV, fused in the target's page
+        envelope; NIXL keeps every other PD restriction Mooncake has."""
         for backend in ("nixl", "mooncake"):
             fields = dict(
                 disaggregation_mode="prefill", disaggregation_transfer_backend=backend
@@ -230,7 +232,7 @@ class TestUnifiedMemoryPDBackends(CustomTestCase):
                 ),
             ):
                 self.assertTrue(_accepts(None, **fields))
-                self.assertFalse(_accepts("EAGLE", **fields))
+                self.assertEqual(_accepts("EAGLE", **fields), backend == "mooncake")
                 self.assertFalse(_accepts(None, pp_size=2, **fields))
                 self.assertFalse(_accepts(None, dcp_size=2, **fields))
 

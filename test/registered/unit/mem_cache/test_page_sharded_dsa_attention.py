@@ -671,7 +671,13 @@ class TestShardedDSAIndexerWrite(unittest.TestCase):
                     ):
                         if fused_prepare:
                             dsa_indexer.Indexer._fused_k_prepare_and_store(
-                                indexer, key, positions, batch, 0, act_quant
+                                indexer,
+                                key,
+                                positions,
+                                batch,
+                                0,
+                                act_quant,
+                                cos_sin_cache=indexer._indexer_cos_sin_cache,
                             )
                         else:
                             indexer._store_index_k_cache(
@@ -938,6 +944,20 @@ class TestShardedDSAMetadata(unittest.TestCase):
                     want_calls,
                     "(packed, legacy) calls",
                 )
+
+        # Empty packed input returns early without launching a 0-block kernel.
+        empty_out = dsa_topk_backend._topk_transform_v2_packed(
+            torch.empty((0, 16), dtype=torch.float32),
+            torch.empty((0,), dtype=torch.int32),
+            2048,
+            SimpleNamespace(
+                real_page_table=torch.empty((0, 1), dtype=torch.int32), page_size=64
+            ),
+            row_starts=torch.empty((0,), dtype=torch.int32),
+            row_to_batch=torch.empty((0,), dtype=torch.int32),
+        )
+        self.assertEqual(tuple(empty_out.shape), (0, 2048))
+        self.assertEqual(empty_out.dtype, torch.int32)
 
 
 def _real_indexer_topk(check, backends, batch, layer_id, query, weights):

@@ -596,6 +596,7 @@ class LogitsProcessor(nn.Module):
             ),
             enabled=self.do_tensor_parallel_all_gather and not self.use_attn_tp_group,
             skip_entry_sync=True,
+            allow_fp32_views=self.do_tensor_parallel_all_gather_dp_attn,
         )
 
         chunking_group = None

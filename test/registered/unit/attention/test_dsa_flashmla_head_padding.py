@@ -44,7 +44,8 @@ class TestFlashMLASparseHeadPadding(CustomTestCase):
         def native(**kwargs):
             calls.append("native")
             padded = kwargs["q"].shape[1]
-            self.assertEqual(padded, 128)
+            # The 128-head kernel is taken only above 64 local heads.
+            self.assertEqual(padded, 128 if heads > 64 else 64)
             torch.testing.assert_close(kwargs["q"][:, :heads], q)
             self.assertIs(kwargs["topk_length"], lengths)
             return torch.ones(3, padded, 512), None, None

@@ -23,6 +23,7 @@ from sglang.srt.configs.flint import FlintConfig
 from sglang.srt.configs.gigachat4 import GigaChat4Config
 from sglang.srt.configs.gigachat35 import GigaChat35Config
 from sglang.srt.configs.glm5_next import Glm5NextConfig, Glm5NextTextConfig
+from sglang.srt.configs.glm_loop import GlmLoopConfig, GlmLoopTextConfig
 from sglang.srt.configs.granitemoehybrid import GraniteMoeHybridConfig
 from sglang.srt.configs.hy_v4 import HYV4Config
 from sglang.srt.configs.hy_v4_flash import HYV4FlashConfig, HYV4FlashTextConfig
@@ -133,6 +134,8 @@ __all__ = [
     "MuseSparkTextConfig",
     "Glm5NextConfig",
     "Glm5NextTextConfig",
+    "GlmLoopConfig",
+    "GlmLoopTextConfig",
     "KimiLinearConfig",
     "KimiK3Config",
     "KimiK31Config",

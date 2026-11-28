@@ -929,6 +929,7 @@ _DEEPSEEK_FAMILY_ARCHS = frozenset(
         "PixtralForConditionalGeneration",
         "GlmMoeDsaForCausalLM",
         "Glm5NextForConditionalGeneration",
+        "GlmLoopForConditionalGeneration",
         "HYV4ForCausalLM",
         "HYV4ForCausalLMNextN",
         "HYV4FlashForConditionalGeneration",
@@ -1118,6 +1119,7 @@ _FLASHINFER_ALLREDUCE_FUSION_ARCHS = frozenset(
         "DeepseekV4ForCausalLM",
         "GptOssForCausalLM",
         "GlmMoeDsaForCausalLM",
+        "GlmLoopForConditionalGeneration",
         "Glm4MoeForCausalLM",
         "Glm4MoeLiteForCausalLM",
         "MistralLarge3ForCausalLM",
@@ -1855,7 +1857,12 @@ def _moe_runner_fusion_disable(view: Any) -> dict:
             "FlashInfer CuteDSL MoE is enabled. --disable-shared-experts-fusion is automatically set."
         )
         return {"disable_shared_experts_fusion": True}
-    if runner in ("flashinfer_trtllm", "experimental_sgl_trtllm"):
+    if runner in (
+        "flashinfer_trtllm",
+        "experimental_sgl_trtllm",
+        "flashinfer_trtllm_fp8_block_decode",
+        "flashinfer_trtllm_mxfp8_decode",
+    ):
         logger.warning(
             "FlashInfer TRTLLM MoE is enabled. --disable-shared-experts-fusion is automatically set."
         )

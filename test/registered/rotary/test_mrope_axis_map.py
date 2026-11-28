@@ -88,6 +88,31 @@ class TestMRopeAxisMap(CustomTestCase):
         want = [0, 1, 2] * 8 + [1, 1, 2, 1, 1, 2, 2, 2]
         self.assertEqual(rope.axis_map.tolist(), want)
 
+    def test_cos_sin_rows_selects_each_lane_by_axis(self):
+        for section, rotary_dim, interleaved, glm in (
+            ([8, 12, 12], 64, True, True),
+            ([11, 11, 10], 64, True, False),
+            ([24, 20, 20], 128, False, False),
+        ):
+            with self.subTest(section=section, interleaved=interleaved, glm=glm):
+                rope = build_mrope(section, rotary_dim, interleaved, glm)
+                positions = torch.randint(0, 64, (3, 9))
+                cos, sin = rope.cos_sin_cache[positions].chunk(2, dim=-1)
+                rows = rope.cos_sin_rows(positions)
+                self.assertEqual(rows.dtype, torch.float32)
+                torch.testing.assert_close(
+                    rows,
+                    torch.cat(
+                        (
+                            select_by_axis(cos, rope.axis_map),
+                            select_by_axis(sin, rope.axis_map),
+                        ),
+                        dim=-1,
+                    ),
+                    atol=0,
+                    rtol=0,
+                )
+
     def test_only_glm_reaches_the_older_kernels(self):
         self.assertIsNone(
             build_mrope([24, 20, 20], 128, interleaved=True)._legacy_axis_map

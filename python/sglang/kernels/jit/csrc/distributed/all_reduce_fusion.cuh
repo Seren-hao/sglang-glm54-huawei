@@ -12,6 +12,7 @@
 // The rank-local finalize never materializes in global memory: each thread
 // computes one 16B vector of it and pushes it straight into every peer's push
 // slot with unicast `st.relaxed.sys` stores, so no multicast mapping is needed.
+// kFp8G128 adds DeepGEMM's 1x128 FP8 activation quant of the norm output.
 //
 // Push-plane protocol (see include/sgl_kernel/distributed/communicator.cuh):
 //   * every rank owns 2 phases x kWorldSize slots of `slot_bytes`; a round
@@ -35,6 +36,7 @@
 #include <sgl_kernel/vec.cuh>
 #include <sgl_kernel/warp.cuh>
 
+#include <sgl_kernel/deepseek_v4/fp8_utils.cuh>
 #include <sgl_kernel/distributed/communicator.cuh>
 #include <sgl_kernel/distributed/ptx.cuh>
 
@@ -89,10 +91,15 @@ struct MoeFinalizeAllReduceParams {
   bf16_t* normalized = nullptr;
   fp8_e4m3_t* quantized = nullptr;
   uint8_t* scales = nullptr;
+  uint32_t scale_col_bytes = 0;  // kFp8G128: byte stride between packed-group columns
   // kNorm only: residual_out = bf16(reduced + add_residual), normalized in fp32
   const bf16_t* add_residual = nullptr;
   bf16_t* residual_out = nullptr;
   float norm_weight_offset = 0.0f;  // 1.0 for Gemma RMSNorm
+  // kTopK == 0, one-shot only: the producer kernel (fp8_block_gemv_push) already
+  // pushed this rank's [T, kHiddenDim] partial into every peer's slot for this epoch,
+  // so stage 1 is skipped and the kernel only polls, reduces and runs the epilogue.
+  bool pre_pushed = false;
 };
 
 template <uint32_t kHiddenDim, uint32_t kWorldSize, typename WeightT>
@@ -129,6 +136,41 @@ SGL_DEVICE void mhc_quant_vec(
     const uint32_t g = hvec / 4;
     const uint32_t off = (g / 4) * 512 + ((token % 32) * 4 + (token / 32) % 4) * 4 + g % 4;
     params.scales[off] = sf;
+  }
+}
+
+/// kFp8G128: per-token 1x128 FP8 quant of the bf16 norm output with UE8M0
+/// scales packed four to an int32, column-major and TMA-aligned (DeepGEMM's
+/// activation layout), bit-identical to per_token_group_quant's packed16 path.
+/// A 128-group is 16 consecutive threads' vectors.
+template <uint32_t kHiddenDim, uint32_t kWorldSize, typename WeightT>
+SGL_DEVICE void fp8_g128_quant_vec(
+    const MoeFinalizeAllReduceParams<kWorldSize, WeightT>& params,
+    const StageVec& value,
+    uint32_t token,
+    uint32_t hvec) {
+  using namespace device;
+  using deepseek_v4::fp8::cast_to_ue8m0;
+  using deepseek_v4::fp8::inv_scale_ue8m0;
+  bf16x2_t amax2 = math::abs(value[0]);
+#pragma unroll
+  for (uint32_t j = 1; j < 4; ++j) {
+    amax2 = math::max(amax2, math::abs(value[j]));
+  }
+  const auto amax2_f = cast<fp32x2_t>(warp::reduce_max<16>(amax2));
+  const float amax = math::max(math::max(amax2_f.x, amax2_f.y), 1e-10f);
+  const auto exp = cast_to_ue8m0(amax * (1.0f / DTypeTrait<fp8_e4m3_t>::kFloatMax));
+  const float quant_scale = inv_scale_ue8m0(exp);
+  const auto scale2 = cast<bf16x2_t>(fp32x2_t{quant_scale, quant_scale});
+  AlignedVector<fp8x2_e4m3_t, 4> q;
+#pragma unroll
+  for (uint32_t j = 0; j < 4; ++j) {
+    q[j] = static_cast<fp8x2_e4m3_t>(__hmul2(value[j], scale2));
+  }
+  q.store(params.quantized + static_cast<int64_t>(token) * kHiddenDim, hvec);
+  if (hvec % 16 == 0) {
+    const uint32_t g = hvec / 16;
+    params.scales[(g / 4) * params.scale_col_bytes + token * 4 + g % 4] = static_cast<uint8_t>(exp);
   }
 }
 
@@ -321,7 +363,8 @@ template <
     bool kCollapse = false,
     bool kTwoShot = false,
     uint32_t kVecs = 1,
-    bool kGatedShared = false>
+    bool kGatedShared = false,
+    bool kFp8G128 = false>
 __global__ __launch_bounds__(RowClusterTrait<kHiddenDim, kClusterSize, kVecs>::kBlockSize)
     __cluster_dims__(1, kClusterSize, 1) void moe_finalize_all_reduce_kernel(
         const __grid_constant__ MoeFinalizeAllReduceParams<kWorldSize, WeightT> params) {
@@ -378,6 +421,7 @@ __global__ __launch_bounds__(RowClusterTrait<kHiddenDim, kClusterSize, kVecs>::k
 #pragma unroll
   for (uint32_t v = 0; v < kVecs; ++v) {
     vid[v] = row_idx * kRowVecs + hvec + v * kBlockSize;
+    if (params.pre_pushed) continue;
     StageVec staged;
     if constexpr (kTopK == 0) {
       staged = plain_vec<kHiddenDim, kUsePDL>(params, row_idx, hvec + v * kBlockSize);
@@ -539,6 +583,7 @@ __global__ __launch_bounds__(RowClusterTrait<kHiddenDim, kClusterSize, kVecs>::k
       }
       ptx::st_global_16B(out, kMhc ? params.normalized : params.out, vid[v]);
       if constexpr (kQuant) mhc_quant_vec<kHiddenDim>(params, out, row_idx, hvec);
+      if constexpr (kFp8G128) fp8_g128_quant_vec<kHiddenDim>(params, out, row_idx, hvec + v * kBlockSize);
     }
   }
   PDLTriggerSecondary<kUsePDL>();
@@ -573,7 +618,8 @@ template <
     bool kMhc = false,
     bool kQuant = false,
     bool kCollapse = false,
-    bool kGatedShared = false>
+    bool kGatedShared = false,
+    bool kFp8G128 = false>
 struct MoeFinalizeAllReduceKernel {
  private:
   static_assert(std::is_same_v<WeightT, bf16_t> || std::is_same_v<WeightT, fp32_t>);
@@ -596,7 +642,8 @@ struct MoeFinalizeAllReduceKernel {
       kCollapse,
       kTwoShot,
       kVecs,
-      kGatedShared>;
+      kGatedShared,
+      kFp8G128>;
   static constexpr bool kTwoVecsFit = Trait::kRowVecs % (kClusterSize * 2 * device::kWarpThreads) == 0;
 
  public:
@@ -682,7 +729,9 @@ struct MoeFinalizeAllReduceKernel {
       TensorView residual_out,
       double weight_offset,
       bool two_shot,
-      int64_t vecs_per_thread) {
+      int64_t vecs_per_thread,
+      std::optional<TensorView> quantized,
+      std::optional<TensorView> scales) {
     static_assert(!kMhc && kTopK != 0);
     run_impl(
         ref,
@@ -700,8 +749,8 @@ struct MoeFinalizeAllReduceKernel {
         std::nullopt,
         std::nullopt,
         std::nullopt,
-        std::nullopt,
-        std::nullopt,
+        quantized,
+        scales,
         add_residual,
         residual_out,
         weight_offset,
@@ -720,7 +769,9 @@ struct MoeFinalizeAllReduceKernel {
       std::optional<TensorView> residual_out,
       double weight_offset,
       bool two_shot,
-      int64_t vecs_per_thread) {
+      int64_t vecs_per_thread,
+      std::optional<TensorView> quantized,
+      std::optional<TensorView> scales) {
     static_assert(!kMhc && kTopK == 0);
     run_impl(
         ref,
@@ -738,13 +789,54 @@ struct MoeFinalizeAllReduceKernel {
         std::nullopt,
         std::nullopt,
         std::nullopt,
-        std::nullopt,
-        std::nullopt,
+        quantized,
+        scales,
         add_residual,
         residual_out,
         weight_offset,
         two_shot,
         vecs_per_thread);
+  }
+
+  /// run_plain on a partial fp8_block_gemv_push already pushed: `out` gives the shape
+  /// and receives the result; nothing is read from a partial tensor.
+  static void run_plain_prepushed(
+      CommunicatorRef ref,
+      TensorView out,
+      std::optional<TensorView> norm_weight,
+      double eps,
+      std::optional<TensorView> add_residual,
+      std::optional<TensorView> residual_out,
+      double weight_offset,
+      int64_t vecs_per_thread,
+      std::optional<TensorView> quantized,
+      std::optional<TensorView> scales) {
+    static_assert(!kMhc && kTopK == 0);
+    run_impl(
+        ref,
+        out,
+        out,
+        out,
+        out,
+        std::nullopt,
+        norm_weight,
+        eps,
+        false,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        quantized,
+        scales,
+        add_residual,
+        residual_out,
+        weight_offset,
+        false,
+        vecs_per_thread,
+        std::nullopt,
+        true);
   }
 
   /// Finalize + all-reduce + HC=4 post; original reduced output is retained.
@@ -872,7 +964,8 @@ struct MoeFinalizeAllReduceKernel {
       double weight_offset = 0.0,
       bool two_shot = false,
       int64_t vecs_per_thread = 1,
-      std::optional<TensorView> shared_gate = std::nullopt) {
+      std::optional<TensorView> shared_gate = std::nullopt,
+      bool pre_pushed = false) {
     using namespace host;
     const auto& comm = *ref.get();
     const auto& push = comm.get_push_obj();
@@ -943,6 +1036,26 @@ struct MoeFinalizeAllReduceKernel {
           .with_device<kDLCUDA>(device)
           .verify(scales.value());
     }
+    uint32_t scale_col_bytes = 0;
+    if constexpr (kFp8G128) {
+      static_assert(!kMhc && !kQuant && kHiddenDim % 512 == 0);
+      CHECK_HOST(norm_weight.has_value() && quantized.has_value() && scales.has_value())
+          << "the fp8 group quant is part of the norm epilogue";
+      TensorMatcher({T, kHiddenDim})
+          .with_strides({kHiddenDim, 1})
+          .with_dtype<fp8_e4m3_t>()
+          .with_device<kDLCUDA>(device)
+          .verify(quantized.value());
+      const auto& sf = scales.value();
+      const int64_t padded_rows = (T.unwrap() + 3) / 4 * 4;
+      CHECK_HOST(
+          sf.dim() == 2 && sf.size(0) == T.unwrap() && sf.size(1) == kHiddenDim / 512 && sf.stride(0) == 1 &&
+          sf.stride(1) == padded_rows && sf.dtype().code == kDLInt && sf.dtype().bits == 32)
+          << "scales must be the TMA-aligned column-major packed UE8M0 int32 [T, H / 512] view";
+      scale_col_bytes = static_cast<uint32_t>(padded_rows * 4);
+    } else {
+      CHECK_HOST(kQuant || !quantized.has_value()) << "module built without an fp8 group-quant epilogue";
+    }
     if constexpr (kMhc) {
       static_assert(kHiddenDim == 5120);
       if (norm_weight.has_value() || kCollapse) {
@@ -991,11 +1104,14 @@ struct MoeFinalizeAllReduceKernel {
         .normalized = normalized.has_value() ? static_cast<bf16_t*>(normalized.value().data_ptr()) : nullptr,
         .quantized = quantized.has_value() ? static_cast<fp8_e4m3_t*>(quantized.value().data_ptr()) : nullptr,
         .scales = scales.has_value() ? static_cast<uint8_t*>(scales.value().data_ptr()) : nullptr,
+        .scale_col_bytes = scale_col_bytes,
         .add_residual =
             add_residual.has_value() ? static_cast<const bf16_t*>(add_residual.value().data_ptr()) : nullptr,
         .residual_out = add_residual.has_value() ? static_cast<bf16_t*>(residual_out.value().data_ptr()) : nullptr,
         .norm_weight_offset = static_cast<float>(weight_offset),
+        .pre_pushed = pre_pushed,
     };
+    CHECK_HOST(!pre_pushed || (kTopK == 0 && !two_shot && !kMhc)) << "a pre-pushed partial is one-shot and plain";
 
     const auto has_shared = shared_output.has_value();
     const auto has_norm = norm_weight.has_value();

@@ -80,6 +80,14 @@ class LinkerMLADedupBroadcaster(MLAHostDedupBroadcaster):
             if indices.is_cuda:
                 indices.record_stream(device_module.current_stream())
             for buffers in self.buffers[name]:
-                self._bcast_layer(
-                    buffers, self.kv_staging, indices, buffers[layer].shape[1], layer
-                )
+                # Packed MTP attaches multiple physical buffers to one target
+                # transfer layer. Broadcast every buffer before releasing it.
+                layers = (layer,) if isinstance(layer, int) else layer
+                for physical_layer in layers:
+                    self._bcast_layer(
+                        buffers,
+                        self.kv_staging,
+                        indices,
+                        buffers[physical_layer].shape[1],
+                        physical_layer,
+                    )

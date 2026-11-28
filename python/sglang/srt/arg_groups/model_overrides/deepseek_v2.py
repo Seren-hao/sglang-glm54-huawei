@@ -67,6 +67,7 @@ def _reject_unsupported_hyv4_flash(cfg: Any) -> None:
     "PixtralForConditionalGeneration",
     "GlmMoeDsaForCausalLM",
     "Glm5NextForConditionalGeneration",
+    "GlmLoopForConditionalGeneration",
     "HYV4ForCausalLM",
     "HYV4ForCausalLMNextN",
     "HYV4FlashForConditionalGeneration",
