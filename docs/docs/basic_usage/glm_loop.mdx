@@ -180,6 +180,21 @@ other sizes and devices retain their existing communication paths. Few-row
 projection and sparse-attention tuning follows the local attention shape.
 The sparse decode path retains BF16 queries within its existing row limit.
 
+The DP ranks run each MoE layer together: a rank's expert GEMMs wait for the
+tokens of every other rank, so each layer takes as long as its most loaded
+rank's attention plus the MoE. The default `--load-balance-method auto` places
+new requests round-robin across the ranks of a non-disaggregated server,
+whatever they already hold. `--load-balance-method total_tokens` places each
+one on the rank with the fewest KV-cache tokens in use plus queued, which keeps
+the ranks' decode attention, which grows with the KV tokens each rank reads,
+closer together under long-context traffic. On eight B300 GPUs in DEP8 with
+block-FP8 MegaMoE prefill and the EP decode MoE, 64 AgentX agentic sessions
+(prompts of about 80,000 tokens, `--max-running-requests 64`, 900 seconds)
+completed 350 requests in place of 301 with `total_tokens`, at 236 in place of
+201 output tokens per second, a mean inter-token latency of 201 in place of
+252 ms and a mean time to first token of 63.1 in place of 71.7 seconds (two
+`total_tokens` runs against one `round_robin` run).
+
 The prefill chunk limit is divided by the attention DP size: 65536 resolves to
 8192 tokens per rank in DEP8. The sparse attention path writes workspace-sized
 chunks into one output allocation, so this configuration can retain the default
