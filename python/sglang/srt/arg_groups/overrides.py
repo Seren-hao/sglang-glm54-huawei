@@ -944,6 +944,26 @@ _DEEPSEEK_FAMILY_ARCHS = frozenset(
 )
 
 
+def _is_glm_loop_ep1_mxfp8_decode_default(
+    *,
+    model_arch: str,
+    quantization: Any,
+    quant_cfg: Any,
+    view: Any,
+) -> bool:
+    if model_arch != "GlmLoopForConditionalGeneration" or quantization != "fp8":
+        return False
+    if getattr(view, "tp_size", 1) <= 1 or getattr(view, "ep_size", 1) != 1:
+        return False
+    if envs.SGLANG_OPT_TRTLLM_MOE_BLOCK_FP8_AS_MXFP8.get() is False:
+        return False
+    raw_cfg = quant_cfg.to_dict() if hasattr(quant_cfg, "to_dict") else quant_cfg
+    if not isinstance(raw_cfg, dict):
+        return False
+    block_size = raw_cfg.get("weight_block_size")
+    return isinstance(block_size, (list, tuple)) and list(block_size) == [128, 128]
+
+
 @register_post_process
 def _deepseek_moe_quant_resolution(view: Any) -> dict:
     """Resolve DeepSeek MoE quantization after DSA has read the input quantization."""
@@ -954,7 +974,13 @@ def _deepseek_moe_quant_resolution(view: Any) -> dict:
     overrides: Dict[str, Any] = {}
     if get_platform().is_sm100:
         quant_method = get_quantization_config(hf_config)
-        quant_cfg = getattr(hf_config, "quantization_config", None) or {}
+        quant_cfg = (
+            getattr(hf_config, "quantization_config", None)
+            or getattr(
+                getattr(hf_config, "text_config", None), "quantization_config", None
+            )
+            or {}
+        )
         config_groups = quant_cfg.get("config_groups", {})
         group0 = config_groups.get("group_0", {})
         weights_cfg = group0.get("weights", {})
@@ -1006,15 +1032,26 @@ def _deepseek_moe_quant_resolution(view: Any) -> dict:
                 or quantization is None
             )
         ):
-            overrides["moe_runner_backend"] = "flashinfer_trtllm"
-            if is_kimi_k2_k25_thinking_int4:
+            if _is_glm_loop_ep1_mxfp8_decode_default(
+                model_arch=model_arch,
+                quantization=quantization,
+                quant_cfg=quant_cfg,
+                view=view,
+            ):
+                overrides["moe_runner_backend"] = "flashinfer_trtllm_mxfp8_decode"
                 logger.info(
-                    "Use flashinfer_trtllm as MoE runner backend on Blackwell for Kimi K2 / K2.5 thinking int4"
+                    "Use flashinfer_trtllm_mxfp8_decode as MoE runner backend on sm100 for GlmLoopForConditionalGeneration (ep=1)"
                 )
             else:
-                logger.info(
-                    "Use flashinfer_trtllm as MoE runner backend on sm100 for DeepseekV3ForCausalLM"
-                )
+                overrides["moe_runner_backend"] = "flashinfer_trtllm"
+                if is_kimi_k2_k25_thinking_int4:
+                    logger.info(
+                        "Use flashinfer_trtllm as MoE runner backend on Blackwell for Kimi K2 / K2.5 thinking int4"
+                    )
+                else:
+                    logger.info(
+                        "Use flashinfer_trtllm as MoE runner backend on sm100 for DeepseekV3ForCausalLM"
+                    )
         if (
             model_arch in ["LongcatFlashForCausalLM", "LongcatFlashForCausalLMNextN"]
             and view.fp8_gemm_runner_backend == "auto"

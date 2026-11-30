@@ -15,6 +15,7 @@ from sglang.kernels.ops.attention.glm_loop_sparse_decode import (
     sparse_mla_decode,
 )
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import quantize_k_cache
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa import dsa_loop
 from sglang.srt.layers.attention.dsa.dsa_loop import (
     TRTLLM_SPLIT_DECODE_MAX_ROWS,
@@ -90,7 +91,8 @@ class TestGlmLoopAttention(CustomTestCase):
         self.device = torch.device("cuda")
         self.backend = DeepseekSparseAttnBackend.__new__(DeepseekSparseAttnBackend)
         self.backend.device = self.device
-        self.backend.device_sm_major = torch.cuda.get_device_capability()[0]
+        self.backend.device_capability = torch.cuda.get_device_capability()
+        self.backend.device_sm_major = self.backend.device_capability[0]
         self.backend._loop_window_offsets = {}
         self.backend.physical_page_size = 64
         self.backend.kv_cache_dim = 576
@@ -717,6 +719,44 @@ class TestGlmLoopAttention(CustomTestCase):
                     )
         self.kv = bf16_kv
         self.layer.loop_prefix_layer_id = 0
+
+    @_requires_flashmla_packed_extra
+    def test_packed_split_decode_compact_slots_match_remapped_indices(self):
+        """Each bank uses its own staging row stride and masks only negative slots."""
+        self.backend.dsa_kv_cache_store_fp8 = True
+        self.backend.loop_split_decode_workspace = SparseDecodeWorkspace()
+        self.layer.tp_q_head_num = 64
+        self.layer.v_head_dim = 512
+        self.kv = [
+            quantize_k_cache(kv.view(-1, 64, 1, 576)).flatten(0, 1) for kv in self.kv
+        ]
+        batch, query, prefix, _, _ = self._inputs(ForwardMode.TARGET_VERIFY, 64)
+        prefix[0, :3] = torch.tensor([0, -1, 1], device=self.device)
+        prefix[-1].fill_(-1)
+        compact = envs.SGLANG_ENABLE_GLM_LOOP_COMPACT_KV_DECODE
+
+        def run(enabled):
+            with compact.override(enabled):
+                return forward_split_decode(
+                    self.backend,
+                    layer=self.layer,
+                    forward_batch=batch,
+                    q=query,
+                    prefix_slots=prefix,
+                    sm_scale=256**-0.5,
+                )
+
+        for prefix_layer in (None, 0):
+            with self.subTest(prefix_layer=prefix_layer):
+                self.layer.loop_prefix_layer_id = prefix_layer
+                expected = run(False)
+                actual = run(
+                    None if self.backend.device_capability == (10, 0) else True
+                )
+                torch.testing.assert_close(
+                    actual.view(torch.int16), expected.view(torch.int16)
+                )
+                self.assertEqual(actual[-1].count_nonzero().item(), 0)
 
     def test_flashmla_split_decode_equals_one_softmax(self):
         """At 64 heads (attention DP) the split decode runs FlashMLA's sparse
@@ -1413,6 +1453,84 @@ class TestGlmLoopAttention(CustomTestCase):
                 self.assertTrue(torch.equal(key, reference[1]))
                 self.assertEqual(padded[:, :8, :512].count_nonzero().item(), 0)
                 self.assertEqual(padded[:, 8:].count_nonzero().item(), 0)
+
+
+class TestGlmLoopCompactKVDispatch(CustomTestCase):
+    def test_compact_kv_dispatch_guards(self):
+        from sglang.kernels.ops.attention import glm_loop_sparse_decode
+
+        compact = envs.SGLANG_ENABLE_GLM_LOOP_COMPACT_KV_DECODE
+        kv = torch.empty((64, 1, 656), dtype=torch.float8_e4m3fn)
+        q = torch.empty((2, 64, 576), dtype=torch.bfloat16)
+        indices = torch.zeros((2, 128), dtype=torch.int32)
+        strided_indices = torch.zeros((2, 256), dtype=torch.int32)[:, ::2]
+        valid_rows = torch.ones(2, dtype=torch.bool)
+        # capability, local heads, override, index layout, compact dispatch
+        cases = (
+            ((10, 0), 64, None, "contiguous", True),
+            ((10, 0), 64, False, "contiguous", False),
+            ((10, 3), 64, None, "contiguous", False),
+            ((10, 3), 64, True, "contiguous", True),
+            ((9, 0), 64, True, "contiguous", False),
+            ((10, 0), 16, None, "contiguous", False),
+            ((10, 0), 16, True, "contiguous", True),
+            ((10, 0), 64, None, "strided prefix", False),
+            ((10, 0), 64, True, "strided current", False),
+        )
+        for capability, heads, override, layout, expected in cases:
+            with self.subTest(
+                capability=capability, heads=heads, override=override, layout=layout
+            ):
+                backend = SimpleNamespace(
+                    device_capability=capability,
+                    device_sm_major=capability[0],
+                    dsa_kv_cache_store_fp8=True,
+                    kv_layers=SimpleNamespace(
+                        read=lambda _: SimpleNamespace(key=lambda: kv)
+                    ),
+                    loop_split_decode_workspace=None,
+                    loop_fused_fp8_decode=False,
+                )
+                layer = SimpleNamespace(
+                    layer_id=1,
+                    loop_prefix_layer_id=0,
+                    tp_q_head_num=heads,
+                    v_head_dim=512,
+                )
+                prefix = strided_indices if layout == "strided prefix" else indices
+                current = strided_indices if layout == "strided current" else indices
+                with (
+                    compact.override(override),
+                    mock.patch.object(
+                        dsa_loop,
+                        "_current_bank_window",
+                        return_value=(current, valid_rows, None),
+                    ),
+                    mock.patch.object(
+                        dsa_loop, "dequant_selected", return_value=(kv, indices)
+                    ) as dequant,
+                    mock.patch.object(
+                        glm_loop_sparse_decode, "sparse_mla_decode"
+                    ) as decode,
+                ):
+                    if override is None:
+                        compact.clear()
+                    forward_split_decode(
+                        backend,
+                        layer=layer,
+                        forward_batch=None,
+                        q=q,
+                        prefix_slots=prefix,
+                        sm_scale=256**-0.5,
+                    )
+                self.assertEqual(decode.call_args.kwargs["compact_kv"], expected)
+                self.assertEqual(
+                    [
+                        call.kwargs["keep_physical_slots"]
+                        for call in dequant.call_args_list
+                    ],
+                    [expected, expected],
+                )
 
 
 if __name__ == "__main__":

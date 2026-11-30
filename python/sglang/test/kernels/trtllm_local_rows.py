@@ -3,12 +3,17 @@ import torch
 from sglang.kernels.ops.quantization.fp8_kernel import per_token_group_quant_fp8
 
 
-def make_fp8_moe_inputs(rows, hidden=6144, intermediate=2048, offset=0, seed=0):
+def make_fp8_moe_inputs(
+    rows, hidden=6144, intermediate=2048, offset=0, seed=0, local_num_experts=32
+):
     from flashinfer.fused_moe.core import RoutingMethodType
 
     gen = torch.Generator(device="cuda").manual_seed(seed)
     weights = []
-    for shape in ((32, 2 * intermediate, hidden), (32, hidden, intermediate)):
+    for shape in (
+        (local_num_experts, 2 * intermediate, hidden),
+        (local_num_experts, hidden, intermediate),
+    ):
         weight = (torch.randn(shape, device="cuda", generator=gen) * 0.3).to(
             torch.float8_e4m3fn
         )
@@ -42,7 +47,7 @@ def make_fp8_moe_inputs(rows, hidden=6144, intermediate=2048, offset=0, seed=0):
         topk_group=None,
         intermediate_size=intermediate,
         local_expert_offset=offset,
-        local_num_experts=32,
+        local_num_experts=local_num_experts,
         routed_scaling_factor=1.0,
         routing_method_type=RoutingMethodType.TopK,
         use_shuffled_weight=False,

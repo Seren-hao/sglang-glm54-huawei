@@ -106,6 +106,7 @@ def _split_kernel(
     TILES_B: tl.constexpr,
     BLOCK_H: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    COMPACT_KV: tl.constexpr,
 ):
     """grid = (rows, head_blocks, SPLITS_A + SPLITS_B); one (row, head block, split),
     each split ``TILES_*`` tiles of ``BLOCK_K`` keys of its bank."""
@@ -120,12 +121,14 @@ def _split_kernel(
         idx_row = idx_a_ptr + t * stride_ia
         tiles = TILES_A
         tile_start = s * TILES_A
+        keys_per_query = SPLITS_A * TILES_A * BLOCK_K
     else:
         kv_ptr = kv_b_ptr
         stride_k = stride_kb
         idx_row = idx_b_ptr + t * stride_ib
         tiles = TILES_B
         tile_start = (s - SPLITS_A) * TILES_B
+        keys_per_query = SPLITS_B * TILES_B * BLOCK_K
 
     h_offs = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
     h_mask = h_offs < H
@@ -148,8 +151,12 @@ def _split_kernel(
 
     k_offs = tl.arange(0, BLOCK_K)
     for j in tl.range(tile_start, tile_start + tiles, num_stages=3):
-        slot = tl.load(idx_row + j * BLOCK_K + k_offs)
+        key = j * BLOCK_K + k_offs
+        slot = tl.load(idx_row + key)
         valid = slot >= 0
+        if COMPACT_KV:
+            # The index supplies the mask. Dequantized rows follow query/key order.
+            slot = t * keys_per_query + key
         kv_base = kv_ptr + tl.where(valid, slot, 0).to(tl.int64)[:, None] * stride_k
         kv0 = tl.load(kv_base + g[None, :], mask=valid[:, None], other=0.0)
         kv1 = tl.load(kv_base + (_G + g)[None, :], mask=valid[:, None], other=0.0)
@@ -294,11 +301,14 @@ def sparse_mla_decode(
     valid_rows: Optional[torch.Tensor] = None,
     q_rope: Optional[torch.Tensor] = None,
     fused_fp8: bool = False,
+    compact_kv: bool = False,
 ) -> torch.Tensor:
     """``[rows, num_heads, d_v]`` bf16: one softmax over bank a (and bank b).
 
     ``fused_fp8`` runs an fp8 KV cache on the fused CUDA kernels
     (``glm_loop_fp8_sparse_decode``) where they apply; the split-K below serves the rest.
+    With ``compact_kv``, the BF16 KV banks contain one row per index in query/key
+    order; the original indices still mark masked keys.
     """
     if q_rope is None:
         q_rope = q[..., d_v:]
@@ -324,6 +334,9 @@ def sparse_mla_decode(
     d_tail = q_rope.shape[-1]
     assert d_v == 512 and d_tail == 64 and kv_a.shape[-1] == d_v + d_tail
     assert idx_a.dtype == torch.int32 and idx_a.stride(-1) == 1
+    if compact_kv:
+        assert kv_a.dtype == torch.bfloat16 and kv_a.shape[0] == idx_a.numel()
+        assert kv_b is None or (idx_b is not None and kv_b.shape[0] == idx_b.numel())
     topk_a = idx_a.shape[1]
     topk_b = 0 if idx_b is None else idx_b.shape[1]
     assert topk_a % _BLOCK_K == 0 and topk_b % _BLOCK_K == 0, (topk_a, topk_b)
@@ -372,6 +385,7 @@ def sparse_mla_decode(
         TILES_B=topk_b // _BLOCK_K // splits_b if splits_b else 0,
         BLOCK_H=block_h,
         BLOCK_K=_BLOCK_K,
+        COMPACT_KV=compact_kv,
         num_warps=num_warps,
         num_stages=2,
     )

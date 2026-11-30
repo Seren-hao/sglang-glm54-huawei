@@ -34,6 +34,12 @@ from sglang.srt.layers.moe.mega_moe_sm90 import (
 )
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+    is_in_breakable_cuda_graph,
+)
+from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+    is_in_tc_piecewise_cuda_graph,
+)
 from sglang.srt.models.deepseek_common.utils import _device_sm
 from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
 from sglang.srt.runtime_context import get_forward
@@ -315,16 +321,30 @@ def forward_mega_moe(
     fused_shared = moe.mega_shared_l1_weights is not None and not (
         num_tokens > 0 and _use_ep_fp8_block(moe, num_tokens)
     )
+    is_capture = get_is_capture_mode()
+    eager_fork = (
+        not is_capture
+        and not fused_shared
+        and moe.num_fused_shared_experts == 0
+        and not is_in_breakable_cuda_graph()
+        and not is_in_tc_piecewise_cuda_graph()
+    )
     fork_mega_moe = (
         moe.alt_stream is not None
-        and (fused_shared or moe.num_fused_shared_experts == 0)
         and num_tokens > 0
-        and get_is_capture_mode()
+        and (
+            (is_capture and (fused_shared or moe.num_fused_shared_experts == 0))
+            or eager_fork
+        )
     )
 
     if fork_mega_moe:
         current_stream = torch.cuda.current_stream()
         moe.alt_stream.wait_stream(current_stream)
+        if not is_capture:
+            hidden_states.record_stream(moe.alt_stream)
+            if input_ids_global is not None:
+                input_ids_global.record_stream(moe.alt_stream)
         mega_stream_ctx = torch.cuda.stream(moe.alt_stream)
     else:
         mega_stream_ctx = nullcontext()
@@ -368,6 +388,8 @@ def forward_mega_moe(
         )
 
     if fork_mega_moe:
+        if not is_capture:
+            y.record_stream(current_stream)
         current_stream.wait_stream(moe.alt_stream)
 
     if shared_output is not None:

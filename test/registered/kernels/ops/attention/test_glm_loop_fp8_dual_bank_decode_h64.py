@@ -178,13 +178,14 @@ def test_pdl_reads_what_the_previous_kernel_writes(
 
 
 @pytest.mark.parametrize(
-    "rows,splits,tile_keys,stages", [(64, 2, 128, 2), (128, 1, 128, 2)]
+    "rows,splits,tile_keys,stages",
+    [(64, 2, 128, 2), (128, 1, 128, 2), (256, 1, 128, 2)],
 )
-def test_high_bs_cuda_graph_replay(rows, splits, tile_keys, stages):
-    gen = torch.Generator(device="cuda").manual_seed(900 + rows + splits)
-    call = _call(rows=rows, dual=True, gen=gen)
+@pytest.mark.parametrize("dual", [False, True])
+def test_high_bs_cuda_graph_replay(rows, splits, tile_keys, stages, dual):
+    gen = torch.Generator(device="cuda").manual_seed(900 + rows + splits + int(dual))
+    call = _call(rows=rows, dual=dual, gen=gen)
     run = dict(sm_scale=SM_SCALE, splits=splits, tile_keys=tile_keys, stages=stages)
-    # Warm up JIT module and cached scratch before capture.
     sparse_mla_dual_bank_decode_fp8_h64(**run, **call)
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
@@ -195,13 +196,17 @@ def test_high_bs_cuda_graph_replay(rows, splits, tile_keys, stages):
             torch.float8_e4m3fn
         )
     )
-    call["valid_rows"][0] = False
-    call["valid_rows"][-1] = False
+    if dual:
+        call["valid_rows"][0] = False
+        call["valid_rows"][-1] = False
     graph.replay()
     torch.cuda.synchronize()
-    assert (out[0] == 0).all()
-    assert (out[-1] == 0).all()
-    _assert_close(out[1:-1], _reference(call)[1:-1])
+    if dual:
+        assert (out[0] == 0).all()
+        assert (out[-1] == 0).all()
+        _assert_close(out[1:-1], _reference(call)[1:-1])
+    else:
+        _assert_close(out, _reference(call))
 
 
 def test_high_bs_dispatch_bounds():

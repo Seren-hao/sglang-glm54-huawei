@@ -14,23 +14,19 @@
  * limitations under the License.
  */
 
-// Adapted from FlashInfer 0.7.3: visit the local permuted rows without changing FP8 arithmetic.
-// Included after FlashInfer defines the DeepSeek activation traits and controls.
+// Adapted from FlashInfer 0.7.3/0.7.4: visit contiguous permuted rows with 8-lane
+// 16B vectorized loads/stores (32 subwarps/CTA) while preserving bit-exact FP8 arithmetic.
 namespace sglang {
 
 namespace activation = ::moe::dev::activation;
 
+constexpr int kLocalRowsActThreads = 256;
+constexpr int kLocalRowsActSubwarpSize = 8;
+constexpr int kLocalRowsActSubwarps = kLocalRowsActThreads / kLocalRowsActSubwarpSize;
+
 template <typename KernelParams>
 __global__ void activationDeepSeekLocalRowsKernel(KernelParams params) {
   using Type = typename KernelParams::Type;
-  int32_t constexpr NumTokensPerCta = KernelParams::NumTokensPerCta;
-  using KernelTraits = activation::KernelTraits<NumTokensPerCta>;
-  using MaxOp = typename KernelTraits::MaxOp;
-  using PackedType = typename KernelTraits::PackedType;
-  using BlockReduce = cub::BlockReduce<PackedType, activation::DEEP_SEEK_ACTIVATION_NUM_THREADS_PER_CTA>;
-
-  __shared__ float s_scaleOutArr[NumTokensPerCta];
-  __shared__ typename BlockReduce::TempStorage tempStorage;
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   if constexpr (KernelParams::UsePdl) {
@@ -40,102 +36,98 @@ __global__ void activationDeepSeekLocalRowsKernel(KernelParams params) {
 #endif
 
   float constexpr E4m3MaxVal{448.f};
-
   int32_t const totalNumPaddedTokens = params.totalNumPaddedTokens[0];
-  float scale1Arr[NumTokensPerCta];
-  float scale2Arr[NumTokensPerCta];
-  float dataX1Arr[NumTokensPerCta];
-  float dataX2Arr[NumTokensPerCta];
-  float outArr[NumTokensPerCta];
-  float absOutArr[NumTokensPerCta];
-  int32_t permutedIdxArr[NumTokensPerCta];
+  int32_t const halfInner = params.innerDim / 2;
+  int32_t const numScaleBlocks = (halfInner + 127) / 128;
+  int32_t const halfScaleBlocks = halfInner / 128;
+  int32_t const subwarpId = threadIdx.x >> 3;
+  int32_t const sublane = threadIdx.x & 7;
+  bool const alignedVec = (sizeof(Type) == 1) && (halfInner % 16 == 0) &&
+                          ((reinterpret_cast<uintptr_t>(params.inPtr) & 15u) == 0u) &&
+                          ((reinterpret_cast<uintptr_t>(params.outPtr) & 15u) == 0u);
 
-  for (int32_t tokenCtaIdx = blockIdx.y * NumTokensPerCta; tokenCtaIdx < totalNumPaddedTokens;
-       tokenCtaIdx += gridDim.y * NumTokensPerCta) {
-    for (int32_t hiddenIdx = threadIdx.x + blockDim.x * blockIdx.x; hiddenIdx < params.innerDim / 2;
-         hiddenIdx += blockDim.x * gridDim.x) {
+  for (int32_t tokenCtaIdx = blockIdx.y * kLocalRowsActSubwarps; tokenCtaIdx < totalNumPaddedTokens;
+       tokenCtaIdx += gridDim.y * kLocalRowsActSubwarps) {
+    int32_t const permutedIdx = tokenCtaIdx + subwarpId;
+    bool const validRow = permutedIdx < totalNumPaddedTokens;
+
+    for (int32_t blockIdx128 = blockIdx.x; blockIdx128 < numScaleBlocks; blockIdx128 += gridDim.x) {
+      int32_t const hiddenBase = blockIdx128 * 128 + sublane * 16;
+      int64_t const scale1Idx = (int64_t)permutedIdx + (int64_t)totalNumPaddedTokens * blockIdx128;
+      int64_t const scale2Idx = (int64_t)permutedIdx + (int64_t)totalNumPaddedTokens * (blockIdx128 + halfScaleBlocks);
+
+      float outVals[16];
+      float localMax = 0.0f;
+
+      if (validRow) {
+        float const scale1 = params.inDqSfsPtr[scale1Idx];
+        float const scale2 = params.inDqSfsPtr[scale2Idx];
+        if (alignedVec && hiddenBase + 16 <= halfInner) {
+          if constexpr (sizeof(Type) == 1) {
+            int64_t const baseIdx = (int64_t)permutedIdx * params.innerDim + hiddenBase;
+            uint4 const raw1 = *reinterpret_cast<uint4 const*>(params.inPtr + baseIdx);
+            uint4 const raw2 = *reinterpret_cast<uint4 const*>(params.inPtr + baseIdx + halfInner);
+            Type const* v1 = reinterpret_cast<Type const*>(&raw1);
+            Type const* v2 = reinterpret_cast<Type const*>(&raw2);
 #pragma unroll
-      for (int32_t tokenInCtaIdx = 0; tokenInCtaIdx < NumTokensPerCta; tokenInCtaIdx++) {
-        scale1Arr[tokenInCtaIdx] = 0.0f;
-        scale2Arr[tokenInCtaIdx] = 0.0f;
-        dataX1Arr[tokenInCtaIdx] = 0.0f;
-        dataX2Arr[tokenInCtaIdx] = 0.0f;
-        outArr[tokenInCtaIdx] = 0.0f;
-        absOutArr[tokenInCtaIdx] = 0.0f;
-        permutedIdxArr[tokenInCtaIdx] = -1;
-      }
-#pragma unroll
-      for (int32_t tokenInCtaIdx = 0; tokenInCtaIdx < NumTokensPerCta; tokenInCtaIdx++) {
-        int32_t const tokenIdx = tokenCtaIdx + tokenInCtaIdx;
-        if (tokenIdx >= totalNumPaddedTokens) {
-          break;
-        }
-
-        int32_t const permutedIdx = tokenIdx;
-        permutedIdxArr[tokenInCtaIdx] = permutedIdx;
-        if (permutedIdx == -1) {
-          continue;
-        }
-
-        int64_t const baseIdx = (int64_t)permutedIdx * params.innerDim + hiddenIdx;
-
-        int64_t const scale1Idx = (int64_t)permutedIdx + (int64_t)totalNumPaddedTokens * (hiddenIdx / 128);
-        int64_t const scale2Idx =
-            (int64_t)permutedIdx + (int64_t)totalNumPaddedTokens * ((hiddenIdx / 128) + (params.innerDim / 2 / 128));
-
-        scale1Arr[tokenInCtaIdx] = params.inDqSfsPtr[scale1Idx];
-        scale2Arr[tokenInCtaIdx] = params.inDqSfsPtr[scale2Idx];
-        dataX1Arr[tokenInCtaIdx] = static_cast<float>(params.inPtr[baseIdx]);
-        dataX2Arr[tokenInCtaIdx] = static_cast<float>(params.inPtr[baseIdx + params.innerDim / 2]);
-      }
-
-#pragma unroll
-      for (int32_t tokenInCtaIdx = 0; tokenInCtaIdx < NumTokensPerCta; tokenInCtaIdx++) {
-        float x1 = scale1Arr[tokenInCtaIdx] * dataX1Arr[tokenInCtaIdx];
-        float x2 = scale2Arr[tokenInCtaIdx] * dataX2Arr[tokenInCtaIdx];
-        int32_t const permutedIdx = permutedIdxArr[tokenInCtaIdx];
-        float out = permutedIdx == -1 ? activation::silu(x2) * x1 : activation::gatedSilu(params, permutedIdx, x1, x2);
-        outArr[tokenInCtaIdx] = out;
-        absOutArr[tokenInCtaIdx] = fabsf(out);
-      }
-
-      auto absOutPacked = activation::packedTypeFromArray<PackedType, NumTokensPerCta>(absOutArr);
-      auto aMaxPacked = BlockReduce(tempStorage).Reduce(absOutPacked, MaxOp{});
-      auto aMaxArr = activation::arrayFromPackedType<PackedType, NumTokensPerCta>(aMaxPacked);
-
-#pragma unroll
-      for (int32_t tokenInCtaIdx = 0; tokenInCtaIdx < NumTokensPerCta; tokenInCtaIdx++) {
-        if (threadIdx.x == 0) {
-          auto const tokenIdx = tokenCtaIdx + tokenInCtaIdx;
-          if (tokenIdx >= totalNumPaddedTokens) {
-            break;
+            for (int i = 0; i < 16; ++i) {
+              float const x1 = scale1 * static_cast<float>(v1[i]);
+              float const x2 = scale2 * static_cast<float>(v2[i]);
+              float const o = activation::gatedSilu(params, permutedIdx, x1, x2);
+              outVals[i] = o;
+              localMax = fmaxf(localMax, fabsf(o));
+            }
           }
-          int32_t const permutedIdx = permutedIdxArr[tokenInCtaIdx];
-          if (permutedIdx == -1) {
-            continue;
+        } else {
+#pragma unroll
+          for (int i = 0; i < 16; ++i) {
+            int32_t const h = hiddenBase + i;
+            if (h < halfInner) {
+              int64_t const baseIdx = (int64_t)permutedIdx * params.innerDim + h;
+              float const x1 = scale1 * static_cast<float>(params.inPtr[baseIdx]);
+              float const x2 = scale2 * static_cast<float>(params.inPtr[baseIdx + halfInner]);
+              float const o = activation::gatedSilu(params, permutedIdx, x1, x2);
+              outVals[i] = o;
+              localMax = fmaxf(localMax, fabsf(o));
+            } else {
+              outVals[i] = 0.0f;
+            }
           }
-          float scaleOut = fmaxf(aMaxArr[tokenInCtaIdx] / E4m3MaxVal, std::numeric_limits<float>::min());
-          s_scaleOutArr[tokenInCtaIdx] = scaleOut;
-          int64_t const scaleOut_idx =
-              (int64_t)permutedIdxArr[tokenInCtaIdx] + (int64_t)totalNumPaddedTokens * (hiddenIdx / 128);
-          params.outDqSfsPtr[scaleOut_idx] = scaleOut;
         }
       }
-      __syncthreads();
 
 #pragma unroll
-      for (int32_t tokenInCtaIdx = 0; tokenInCtaIdx < NumTokensPerCta; tokenInCtaIdx++) {
-        auto const tokenIdx = tokenCtaIdx + tokenInCtaIdx;
-        if (tokenIdx >= totalNumPaddedTokens) {
-          break;
+      for (int offset = kLocalRowsActSubwarpSize / 2; offset > 0; offset >>= 1) {
+        localMax = fmaxf(localMax, __shfl_xor_sync(0xffffffffu, localMax, offset));
+      }
+
+      if (validRow) {
+        float const scaleOut = fmaxf(localMax / E4m3MaxVal, std::numeric_limits<float>::min());
+        if (sublane == 0) {
+          params.outDqSfsPtr[scale1Idx] = scaleOut;
         }
-        int32_t const permutedIdx = permutedIdxArr[tokenInCtaIdx];
-        if (permutedIdx == -1) {
-          continue;
+
+        if (alignedVec && hiddenBase + 16 <= halfInner) {
+          if constexpr (sizeof(Type) == 1) {
+            uint4 outPacked;
+            Type* vo = reinterpret_cast<Type*>(&outPacked);
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+              vo[i] = static_cast<Type>(outVals[i] / scaleOut);
+            }
+            int64_t const outIdx = (int64_t)permutedIdx * halfInner + hiddenBase;
+            *reinterpret_cast<uint4*>(params.outPtr + outIdx) = outPacked;
+          }
+        } else {
+#pragma unroll
+          for (int i = 0; i < 16; ++i) {
+            int32_t const h = hiddenBase + i;
+            if (h < halfInner) {
+              int64_t const outIdx = (int64_t)permutedIdx * halfInner + h;
+              params.outPtr[outIdx] = static_cast<Type>(outVals[i] / scaleOut);
+            }
+          }
         }
-        float const scaleOut = s_scaleOutArr[tokenInCtaIdx];
-        int64_t const outIdx = (int64_t)permutedIdx * (params.innerDim / 2) + hiddenIdx;
-        params.outPtr[outIdx] = static_cast<Type>(outArr[tokenInCtaIdx] / scaleOut);
       }
     }
   }

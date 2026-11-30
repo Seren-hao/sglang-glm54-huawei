@@ -768,12 +768,13 @@ struct Cta {
     }
   }
 
-  /// Single-split epilogue: normalize O directly from TMEM into global output, skipping smem staging and merge.
-  SGL_DEVICE void drain_o_direct(uint32_t tmem_lane_id, uint32_t tmem, int first_column, int end_column) {
+  SGL_DEVICE void
+  drain_o_direct(uint32_t tmem_lane_id, uint32_t tmem, int first_column, int end_column, uint32_t drain_tid) {
     const uint32_t head = tmem_lane_id % kHeads, half = tmem_lane_id / kHeads;
     const uint32_t tmem_lane = tmem + ((tmem_lane_id & ~31u) << 16);
     const float inv_sum = smem.merge_weight[0][head];
-    bf16_t* out_row = params.out + row * params.out_row_stride + head * kValueDim;
+    bf16_t* staged = reinterpret_cast<bf16_t*>(&smem.kv[0][0]);
+    bf16_t* staged_row = staged + head * kStagedRowElems;
 #pragma unroll 1
     for (int column = first_column; column < end_column; column += 64) {
       uint32_t o[64];
@@ -794,8 +795,17 @@ struct Cta {
         for (int e = 0; e < 4; ++e)
           pairs[e] = __floats2bfloat162_rn(
               __uint_as_float(o[j + 2 * e]) * inv_sum, __uint_as_float(o[j + 2 * e + 1]) * inv_sum);
-        *reinterpret_cast<uint4*>(out_row + first_dim + j) = packed;
+        *reinterpret_cast<uint4*>(staged_row + first_dim + j) = packed;
       }
+    }
+    device::ptx::bar_sync(kDrainBarrier, kDrainThreads);
+    bf16_t* out = params.out + row * params.out_row_stride;
+#pragma unroll 4
+    for (int i = drain_tid; i < kHeads * kOutputGroups; i += kDrainThreads) {
+      const int h = i / kOutputGroups;
+      const int d = 8 * (i % kOutputGroups);
+      *reinterpret_cast<uint4*>(out + h * kValueDim + d) =
+          *reinterpret_cast<const uint4*>(staged + h * kStagedRowElems + d);
     }
   }
 
@@ -957,7 +967,7 @@ __global__ void __launch_bounds__(kThreads, 1)
         smem.merge_weight[0][tid] = (row_valid && head_sum > 0.f) ? 1.f / head_sum : 0.f;
       }
       device::ptx::bar_sync(kDrainBarrier, kDrainThreads);
-      cta.drain_o_direct(tid, tmem, 0, 128);
+      cta.drain_o_direct(tid, tmem, 0, 128, tid);
     } else {
       cta.drain_o(tid, tmem, 0, 128);
       cta.publish_partial(tid, head_max, head_sum);
@@ -975,7 +985,7 @@ __global__ void __launch_bounds__(kThreads, 1)
     }
     if constexpr (kSplits == 1) {
       device::ptx::bar_sync(kDrainBarrier, kDrainThreads);
-      cta.drain_o_direct(32 * (warp % 4) + lane, tmem, 128, 256);
+      cta.drain_o_direct(32 * (warp % 4) + lane, tmem, 128, 256, 128 + (warp - kFirstLoaderWarp) * 32 + lane);
     } else {
       cta.drain_o(32 * (warp % 4) + lane, tmem, 128, 256);
       if constexpr (!CtaT::kMergeFromPeers) {

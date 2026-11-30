@@ -706,6 +706,9 @@ class Envs:
     # kernels (glm_loop_fp8_sparse_decode, SM100 / SM103 / SM107) instead of the Triton
     # split-K; a JIT toolchain older than CUDA 13.0 keeps the split-K.
     SGLANG_ENABLE_GLM_LOOP_FUSED_FP8_DECODE = EnvBool(True)
+    # Auto-enable compact KV staging addresses on SM100 at 64 heads per rank.
+    # Set 0 to use remapped indices, or 1 to opt in on other SM10x configurations.
+    SGLANG_ENABLE_GLM_LOOP_COMPACT_KV_DECODE = EnvBool(None)
     # GLM LoopLM at 64 query heads per rank (DP attention) on an fp8 KV cache: run the
     # decode-phase sparse MLA of up to 32 rows, both banks of a later cycle in one
     # launch and one softmax, on the tcgen05 kernel glm_loop_fp8_dual_bank_decode_h64

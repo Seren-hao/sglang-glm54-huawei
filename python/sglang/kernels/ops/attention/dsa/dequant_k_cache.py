@@ -169,12 +169,15 @@ def dequantize_k_cache_paged_dsa(
     quant_k_cache: torch.Tensor,
     page_table_1_flattened: torch.Tensor,
     group_size: int = 128,
+    *,
+    allow_negative_slots: bool = False,
 ) -> torch.Tensor:
     """
     De-quantize the k-cache with paged layout
     Args:
         quant_k_cache: [total_num_tokens, 1, dim_quant] or [num_blocks, block_size, 1, dim_quant], the quantized k-cache in paged layout; the blocks may lie further apart than block_size rows (`paged_layout`)
         page_table_1_flattened: [num_tokens], the flattened page_table_1 with the page indices in each requests concatenated together
+        allow_negative_slots: Read negative entries from the reserved slot zero.
     Returns:
         output: [num_tokens, 1, dim_nope + dim_rope], the de-quantized k-cache
     """
@@ -225,6 +228,7 @@ def dequantize_k_cache_paged_dsa(
         DIM_ROPE=dim_rope,
         TOKENS_PER_PROG=_DEQUANT_TOKENS_PER_PROG,
         PAGE_SIZE=page_size,
+        ALLOW_NEGATIVE_SLOTS=allow_negative_slots,
         num_warps=4,
     )
 
@@ -253,6 +257,7 @@ def _dequantize_k_cache_paged_kernel(
     DIM_ROPE: tl.constexpr,
     TOKENS_PER_PROG: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
+    ALLOW_NEGATIVE_SLOTS: tl.constexpr,
 ):
     """TOKENS_PER_PROG whole rows per program. Per element: fp8 -> f32, * f32
     tile scale, -> bf16 (nope); bf16 copy (rope). The dequant is elementwise,
@@ -262,6 +267,8 @@ def _dequantize_k_cache_paged_kernel(
     )
     is_real = offs_t < num_tokens
     paged = tl.load(page_table_1_ptr + offs_t, mask=is_real, other=0).to(tl.int64)
+    if ALLOW_NEGATIVE_SLOTS:
+        paged = tl.maximum(paged, 0)
     row_out = offs_t * output_stride_0
 
     # tl.arange needs a power of two; tiles past NUM_NOPE_BLOCKS are masked off.

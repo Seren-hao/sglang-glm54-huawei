@@ -170,6 +170,7 @@ class PrimsTSSparseMLA:
         extra_kv_cache: Optional[torch.Tensor] = None,
         extra_indices: Optional[torch.Tensor] = None,
         extra_lengths: Optional[torch.Tensor] = None,
+        out: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """q [rows, H, 576] E4M3; kv_cache raw rows viewable as [N, 576] E4M3;
         indices [rows, K] int32 cache rows (-1 holes); lengths [rows] int32 <= K.
@@ -177,10 +178,22 @@ class PrimsTSSparseMLA:
         output for a row with no keys).
 
         ``extra_*`` is a second pool read in the same softmax: its own raw rows,
-        [rows, W] row ids and [rows] lengths <= W.
+        [rows, W] row ids and [rows] lengths <= W. When ``out`` is provided, the
+        kernel writes directly into that contiguous BF16 ``[rows, H, 512]`` buffer.
         """
         rows, heads, _ = q.shape
-        out = torch.empty((rows, heads, 512), dtype=torch.bfloat16, device=q.device)
+        if out is None:
+            out = torch.empty((rows, heads, 512), dtype=torch.bfloat16, device=q.device)
+        elif (
+            out.shape != (rows, heads, 512)
+            or out.dtype != torch.bfloat16
+            or out.device != q.device
+            or not out.is_contiguous()
+        ):
+            raise ValueError(
+                f"Prims-TS output buffer must be contiguous bfloat16 {(rows, heads, 512)} "
+                f"on {q.device}; got {tuple(out.shape)} {out.dtype} on {out.device}"
+            )
         lse = torch.empty((rows, heads), dtype=torch.float32, device=q.device)
         for start in range(0, rows, SPARSE_MLA_MAX_ROWS_PER_LAUNCH):
             end = min(start + SPARSE_MLA_MAX_ROWS_PER_LAUNCH, rows)

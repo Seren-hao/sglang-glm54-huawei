@@ -241,6 +241,51 @@ class TestPrimsTsRowsPerLaunch(CustomTestCase):
         self.assertEqual(int(out[cap, 0, 0]), cap)
         self.assertEqual(int(lse[-1, 0]), 2 * cap)
 
+    def test_caller_supplied_out_reuses_buffer_and_validates(self):
+        rows, heads, width = 12, 4, 128
+        q = torch.zeros((rows, heads, DIM), dtype=FP8)
+        indices = torch.zeros((rows, width), dtype=torch.int32)
+        lengths = torch.zeros((rows,), dtype=torch.int32)
+        runner = PrimsTSSparseMLA(torch.device("cpu", 0))
+        buf = torch.empty((rows, heads, KV_LORA), dtype=torch.bfloat16)
+
+        def launch(**kw):
+            kw["out"].fill_(7.0)
+            kw["lse"].fill_(0.0)
+
+        with mock.patch.object(runner, "_launch", side_effect=launch):
+            out, _ = runner.forward(
+                q=q,
+                kv_cache=None,
+                indices=indices,
+                lengths=lengths,
+                sm_scale=1.0,
+                kv_scale=1.0,
+                out=buf,
+            )
+            self.assertEqual(out.data_ptr(), buf.data_ptr())
+            self.assertTrue(torch.all(buf == 7.0).item())
+            with self.assertRaisesRegex(ValueError, "Prims-TS output buffer"):
+                runner.forward(
+                    q=q,
+                    kv_cache=None,
+                    indices=indices,
+                    lengths=lengths,
+                    sm_scale=1.0,
+                    kv_scale=1.0,
+                    out=torch.empty((rows, heads, KV_LORA), dtype=torch.float32),
+                )
+            with self.assertRaisesRegex(ValueError, "Prims-TS output buffer"):
+                runner.forward(
+                    q=q,
+                    kv_cache=None,
+                    indices=indices,
+                    lengths=lengths,
+                    sm_scale=1.0,
+                    kv_scale=1.0,
+                    out=buf.transpose(0, 1),
+                )
+
 
 # CPU torch: no stream is capturing.
 @mock.patch.object(torch.cuda, "is_current_stream_capturing", new=lambda: False)

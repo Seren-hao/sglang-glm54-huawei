@@ -910,16 +910,34 @@ class DeepseekMLAForwardMixin:
                 )
 
         fuse_rope_for_trtllm_mla = self._fuse_rope_for_trtllm_mla(forward_batch)
-        if padded_query is not None and dsa_loop.fused_h64_prep_applies(
-            get_attn_backend(),
-            layer=self.attn_mqa,
-            forward_batch=forward_batch,
-            rows=q_pe.shape[0],
-            positions=positions,
-            rotary_emb=self.rotary_emb,
+        if (
+            self.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS
+            and not self.needs_unfused_mla_qkv
+            and not self._kv_cache_saved_early
+            and not self._q8kv8_qprep_overlap_pending
+            and cp_overlap is None
+            and born_q_backend is None
+            and fusion_plan is None
+            and llama_4_scaling is None
+            and k_nope is not None
+            and q_nope_out is not None
+            and q_nope_out.dtype
+            == q_pe.dtype
+            == k_nope.dtype
+            == k_pe.dtype
+            == torch.bfloat16
+            and dsa_loop.fused_h64_prep_applies(
+                get_attn_backend(),
+                layer=self.attn_mqa,
+                forward_batch=forward_batch,
+                rows=q_pe.shape[0],
+                positions=positions,
+                rotary_emb=self.rotary_emb,
+            )
         ):
             self._loop_mrope_deferred = True
-            q_nope_out = padded_query[..., : self.kv_lora_rank]
+            if padded_query is not None:
+                q_nope_out = padded_query[..., : self.kv_lora_rank]
         elif padded_query is not None:
             k_pe = self.rotary_emb.forward_into(
                 positions,

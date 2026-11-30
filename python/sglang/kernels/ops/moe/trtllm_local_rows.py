@@ -42,11 +42,15 @@ def _local_rows_module():
 
     LAUNCH_ACTIVATION(data, activationDeepSeekKernel, numTokensPerCta, grid,
                       DEEP_SEEK_ACTIVATION_NUM_THREADS_PER_CTA, 0, stream);"""
-    replacement = """    int const localGridY =
-        std::min(8192, (data.numTokens * data.topK + numTokensPerCta - 1) / numTokensPerCta);
+    replacement = """    int const localGridY = std::max(
+        1,
+        std::min(
+            8192,
+            (data.numTokens * data.topK + ::sglang::kLocalRowsActSubwarps - 1) /
+                ::sglang::kLocalRowsActSubwarps));
     const dim3 grid(gridSizeX, localGridY, 1);
-    LAUNCH_ACTIVATION(data, ::sglang::activationDeepSeekLocalRowsKernel, numTokensPerCta,
-                      grid, DEEP_SEEK_ACTIVATION_NUM_THREADS_PER_CTA, 0, stream);"""
+    LAUNCH_ACTIVATION(data, ::sglang::activationDeepSeekLocalRowsKernel, 1,
+                      grid, ::sglang::kLocalRowsActThreads, 0, stream);"""
     entry = "void run(Data const& data, void* stream) {"
     if source.count(launch) != 1 or source.count(entry) != 4:
         raise RuntimeError("Unsupported FlashInfer TRTLLM activation source layout")

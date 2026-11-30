@@ -5170,7 +5170,7 @@ class DeepseekSparseAttnBackend(
         prep = None
         if loop_mrope is not None:
             if fused_h64 and save_kv_cache:
-                prep = dsa_loop.FusedH64Prep(
+                prep = dsa_loop.FusedH64Prep.try_create(
                     self,
                     layer=layer,
                     forward_batch=forward_batch,
@@ -5180,7 +5180,7 @@ class DeepseekSparseAttnBackend(
                     k_pe=k_rope.squeeze(1),
                     loop_mrope=loop_mrope,
                 )
-            else:
+            if prep is None:
                 q_rope, k_rope = dsa_loop.rotate_deferred_mrope(
                     loop_mrope, q_rope, k_rope
                 )
@@ -5467,6 +5467,23 @@ class DeepseekSparseAttnBackend(
                     f"scale (k_scale={k_scale}); the raw FP8 MLA cache is stored "
                     "unscaled."
                 )
+            prims_attn_output = None
+            if (
+                is_prefill
+                and not (replicated_dcp or dcp_partial)
+                and not row_plan.q_pad_rows
+                and num_heads == layer.tp_q_head_num
+            ):
+                candidate = getattr(forward_batch, "_attn_output", None)
+                if (
+                    candidate is not None
+                    and candidate.dtype == torch.bfloat16
+                    and candidate.is_contiguous()
+                    and candidate.numel() == batch_size * num_heads * self.kv_lora_rank
+                ):
+                    prims_attn_output = candidate.view(
+                        batch_size, num_heads, self.kv_lora_rank
+                    )
             if layer.loop_prefix_layer_id is not None:
                 out = dsa_loop.forward_dual_bank_prims_ts(
                     self,
@@ -5476,6 +5493,7 @@ class DeepseekSparseAttnBackend(
                     prefix_slots=page_table_1,
                     prefix_lens=seq_lens,
                     sm_scale=layer.scaling,
+                    out=prims_attn_output,
                 )
                 return _restore_live_rows(out, row_plan)
             return self._forward_prims_ts(
@@ -5494,6 +5512,7 @@ class DeepseekSparseAttnBackend(
                 partial=replicated_dcp or dcp_partial,
                 clamp_lengths=not dcp_partial,
                 row_plan=row_plan,
+                out=prims_attn_output,
             )
 
         multi_ctas_kv_counter_buffer = self._multi_ctas_kv_counter_for(batch_size)
@@ -5623,6 +5642,7 @@ class DeepseekSparseAttnBackend(
         partial: bool,
         clamp_lengths: bool,
         row_plan: _RowPlan,
+        out: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         assert self._prims_ts is not None
         rows = q_all.shape[0]
@@ -5641,6 +5661,7 @@ class DeepseekSparseAttnBackend(
             lengths=lengths,
             sm_scale=layer.scaling,
             kv_scale=k_scale,
+            out=out,
         )
         out = _restore_live_rows(out, row_plan)
         if not partial:

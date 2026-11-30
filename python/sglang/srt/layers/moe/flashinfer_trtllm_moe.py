@@ -18,7 +18,7 @@ def _fp8_local_rows_available(
     """Whether block-FP8 experts on ``device`` can take the local-row kernel,
     whatever the batch size."""
     if (
-        local_num_experts >= num_experts
+        local_num_experts > num_experts
         or not envs.SGLANG_ENABLE_TRTLLM_MOE_LOCAL_ROWS.get()
         or use_shuffled_weight
     ):

@@ -358,6 +358,94 @@ class TestGlmLoopServerArgs(CustomTestCase):
         with self.assertRaises(ValueError):
             handle_encoder_disaggregation(epd_args(attn_dp_size=8))
 
+    def test_sm100_ep1_fp8_defaults_to_mxfp8_decode_and_honors_guards(self):
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+        from sglang.srt.arg_groups.overrides import _deepseek_moe_quant_resolution
+        from sglang.srt.environ import envs
+
+        fp8_block_cfg = {"quant_method": "fp8", "weight_block_size": [128, 128]}
+
+        def make_view(
+            *,
+            arch="GlmLoopForConditionalGeneration",
+            quant_cfg=fp8_block_cfg,
+            quantization=None,
+            tp_size=8,
+            ep_size=1,
+            moe_a2a_backend="none",
+            moe_runner_backend="auto",
+        ):
+            hf = SimpleNamespace(architectures=[arch], quantization_config=quant_cfg)
+            return ResolvedView(
+                SimpleNamespace(
+                    quantization=quantization,
+                    _quantization_explicitly_unset=False,
+                    tp_size=tp_size,
+                    ep_size=ep_size,
+                    moe_a2a_backend=moe_a2a_backend,
+                    moe_runner_backend=moe_runner_backend,
+                    _model_config=SimpleNamespace(hf_config=hf),
+                )
+            )
+
+        with (
+            override_platform(is_sm100=True),
+            envs.SGLANG_OPT_TRTLLM_MOE_BLOCK_FP8_AS_MXFP8.override(None),
+        ):
+            self.assertEqual(
+                _deepseek_moe_quant_resolution(make_view()),
+                {
+                    "quantization": "fp8",
+                    "moe_runner_backend": "flashinfer_trtllm_mxfp8_decode",
+                },
+            )
+            # Explicit --moe-runner-backend is never overridden.
+            for explicit in (
+                "flashinfer_trtllm",
+                "flashinfer_trtllm_fp8_block_decode",
+                "megamoe",
+            ):
+                with self.subTest(explicit=explicit):
+                    res = _deepseek_moe_quant_resolution(
+                        make_view(moe_runner_backend=explicit)
+                    )
+                    self.assertNotIn("moe_runner_backend", res)
+
+            # Non-matching topologies, quantizations, and sibling archs keep flashinfer_trtllm.
+            for label, kwargs in (
+                ("ep8", dict(ep_size=8)),
+                ("tp1", dict(tp_size=1)),
+                ("per_tensor_fp8", dict(quant_cfg={"quant_method": "fp8"})),
+                ("bf16", dict(quant_cfg=None)),
+                ("sibling_arch", dict(arch="Glm5NextForConditionalGeneration")),
+            ):
+                with self.subTest(case=label):
+                    res = _deepseek_moe_quant_resolution(make_view(**kwargs))
+                    self.assertEqual(res.get("moe_runner_backend"), "flashinfer_trtllm")
+
+            # A2A backends skip the no-a2a default path entirely.
+            self.assertNotIn(
+                "moe_runner_backend",
+                _deepseek_moe_quant_resolution(make_view(moe_a2a_backend="megamoe")),
+            )
+
+        # Explicit SGLANG_OPT_TRTLLM_MOE_BLOCK_FP8_AS_MXFP8=0 disables MXFP8 default.
+        with (
+            override_platform(is_sm100=True),
+            envs.SGLANG_OPT_TRTLLM_MOE_BLOCK_FP8_AS_MXFP8.override(False),
+        ):
+            self.assertEqual(
+                _deepseek_moe_quant_resolution(make_view()),
+                {"quantization": "fp8", "moe_runner_backend": "flashinfer_trtllm"},
+            )
+
+        # Non-SM100/SM103 platforms are unaffected.
+        with (
+            override_platform(is_sm100=False),
+            envs.SGLANG_OPT_TRTLLM_MOE_BLOCK_FP8_AS_MXFP8.override(None),
+        ):
+            self.assertEqual(_deepseek_moe_quant_resolution(make_view()), {})
+
 
 if __name__ == "__main__":
     unittest.main()
