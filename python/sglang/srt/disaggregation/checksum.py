@@ -6,7 +6,7 @@ import torch
 
 from sglang.srt.constants import is_health_check_request
 from sglang.srt.disaggregation.base.conn import StateType
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, MiniMaxSparseKVPool
 
