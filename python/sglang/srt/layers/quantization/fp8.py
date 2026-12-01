@@ -2523,7 +2523,17 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             self._process_mxfp8_moe_weights(
                 layer, quantize=not self.quant_config.is_checkpoint_fp8_serialized
             )
-            build_mega_moe_experts_weights(layer)
+            if (
+                envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_MXFP8_LAYOUT.get()
+                and get_platform().is_sm100
+            ):
+                from sglang.srt.layers.moe.mega_moe import (
+                    build_mega_moe_mxfp8_checkpoint_experts,
+                )
+
+                build_mega_moe_mxfp8_checkpoint_experts(layer)
+            else:
+                build_mega_moe_experts_weights(layer)
             return
         elif self.use_mxfp8 and get_moe_a2a_backend().is_flashinfer_megamoe():
             from sglang.srt.layers.moe.flashinfer_megamoe import (

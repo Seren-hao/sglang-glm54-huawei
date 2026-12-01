@@ -1369,6 +1369,18 @@ def build_mega_moe_block_fp8_experts_weights(experts, weight_block_size) -> None
     experts._mega_moe_no_fallback = True
 
 
+def build_mega_moe_mxfp8_checkpoint_experts(experts) -> None:
+    """MXFP8 checkpoint experts under SGLANG_OPT_DEEPGEMM_MEGA_MOE_MXFP8_LAYOUT: their per-32 UE8M0 scales already
+    are the layout's, so they are rewritten in place like the block-FP8 experts' expanded ones."""
+    _, n2, k = experts.w13_weight.shape
+    check_mega_moe_shapes(hidden=k, intermediate=n2 // 2, mma_type="fp8xfp8")
+    _build_mega_moe_mxfp8_layout_experts(
+        experts,
+        w13_sf=experts.w13_weight_scale_inv.data,
+        w2_sf=experts.w2_weight_scale_inv.data,
+    )
+
+
 def _build_mega_moe_mxfp8_layout_experts(experts, w13_sf, w2_sf) -> None:
     """Rewrite the experts in place into the FlashInfer trtllm-gen MXFP8 layout
     (up/gate interleaved and 32-row shuffled, UE8M0 scales in 128x4 atoms) and

@@ -1801,7 +1801,7 @@ class Envs:
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(2)
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
-    # Block-FP8 experts: rewrite them at load into the FlashInfer trtllm-gen MXFP8
+    # Block-FP8 or MXFP8 experts: rewrite them at load into the FlashInfer trtllm-gen MXFP8
     # layout and read that copy in place (DeepGEMM `row_shuffled`).
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_MXFP8_LAYOUT = EnvBool(False)
     # Block-FP8 experts: run MegaMoE's blockwise-128 FP8 recipe on the checkpoint's 128x128 block scales
