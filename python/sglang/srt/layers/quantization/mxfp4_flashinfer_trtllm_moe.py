@@ -12,6 +12,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.communication import ar_fusion
 from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.moe.utils import MoeRunnerBackend, RoutingMethodType
 from sglang.srt.layers.utils.common import set_weight_attrs
@@ -630,7 +631,6 @@ def register_fused_all_reduce_comm(
     global _fused_all_reduce_lease
     if _fused_all_reduce_lease is not None:
         return
-    from sglang.kernels.ops.communication import all_reduce_fusion
     from sglang.srt.distributed.device_communicators.symm_workspace import (
         V2_PUSH_SLOT,
         WorkspaceRequest,
@@ -658,7 +658,7 @@ def register_fused_all_reduce_comm(
         in_the_same_node_as(lease.group, source_rank=0)
     ):
         two_shot_min_tokens = multinode_two_shot_min_tokens
-    all_reduce_fusion.register_comm(
+    ar_fusion.register_comm(
         partial(lease.get_communicator, push_blocks=max_push_blocks),
         world_size=lease.world_size,
         two_shot_min_tokens=two_shot_min_tokens,
@@ -672,11 +672,9 @@ def can_fuse_all_reduce(num_tokens: int, hidden_dim: int) -> bool:
 
     The deferred-finalize handle type carries its own numeric contract (every
     producer folds the routed scaling; no consumer rescales)."""
-    from sglang.kernels.ops.communication import all_reduce_fusion
-
     lease = _fused_all_reduce_lease
     if lease is None or lease.world_size != get_parallel().tp_size:
         return False
-    return num_tokens <= 384 and all_reduce_fusion.fits_push_slot(
+    return num_tokens <= 384 and ar_fusion.fits_push_slot(
         lease.request.push_slot_bytes, num_tokens, hidden_dim
     )

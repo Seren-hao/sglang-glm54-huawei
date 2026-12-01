@@ -1,9 +1,9 @@
 // fp8_block_gemv whose epilogue also pushes the output tile into every peer's slot of
 // the CustomAllReduceV2 push plane (one-shot, this epoch), so the all-reduce that follows
-// (MoeFinalizeAllReduceKernel::run_plain_prepushed) only polls, reduces and normalizes.
+// (fused_all_reduce/push all_reduce_residual_norm_prepushed) only polls, reduces and normalizes.
 // The math, the bf16 rounding and `out` are fp8_block_gemv's; the pushed vectors are the
-// 16B row views run_plain would have loaded from `out` and pushed, so the reduced result
-// is bit-identical to fp8_block_gemv + all_reduce_residual_norm.
+// 16B row views the 1-shot Load prologue would have loaded from `out` and pushed, so the
+// reduced result is bit-identical to fp8_block_gemv + all_reduce_residual_norm.
 #include <sgl_kernel/vec.cuh>
 
 #include <sgl_kernel/distributed/communicator.cuh>

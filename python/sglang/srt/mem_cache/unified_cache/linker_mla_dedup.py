@@ -73,21 +73,19 @@ class LinkerMLADedupBroadcaster(MLAHostDedupBroadcaster):
 
     def broadcast_loaded_layer(self, layer_id, prepared):
         for name, pool in self.pools.items():
-            layer = pool.layer_mapping.get(layer_id)
-            if layer is None or name not in prepared:
+            mapped = pool.layer_mapping.get(layer_id)
+            if mapped is None or name not in prepared:
                 continue
             indices, _ = prepared[name]
             if indices.is_cuda:
                 indices.record_stream(device_module.current_stream())
-            for buffers in self.buffers[name]:
-                # Packed MTP attaches multiple physical buffers to one target
-                # transfer layer. Broadcast every buffer before releasing it.
-                layers = (layer,) if isinstance(layer, int) else layer
-                for physical_layer in layers:
+            # A packed draft maps extra buffers onto a target layer.
+            for index in [mapped] if isinstance(mapped, int) else mapped:
+                for buffers in self.buffers[name]:
                     self._bcast_layer(
                         buffers,
                         self.kv_staging,
                         indices,
-                        buffers[physical_layer].shape[1],
-                        physical_layer,
+                        buffers[index].shape[1],
+                        index,
                     )

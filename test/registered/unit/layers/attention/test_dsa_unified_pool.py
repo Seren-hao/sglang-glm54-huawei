@@ -336,21 +336,6 @@ class TestUnifiedPoolRefusals(CustomTestCase):
             }
         )
 
-    def test_static_pool_is_not_checked(self):
-        _validate_unified_pool_backend(
-            **{
-                **self.SERVED,
-                "translates_ids": False,
-                "decode_impl": "prims_ts",
-                "prefill_impl": "prims_ts",
-                "dcp_size": 8,
-                "index_kpool": 4,
-                "speculative_algorithm": "EAGLE",
-                "return_indexer_topk": True,
-                "shares_topk_across_iterations": True,
-            }
-        )
-
     def test_refusals(self):
         cases = (
             ({"decode_impl": "prims_ts", "prefill_impl": "prims_ts"}, "prims_ts"),

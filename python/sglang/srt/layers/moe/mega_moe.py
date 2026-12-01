@@ -613,6 +613,12 @@ def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
                     )
             buf = _mega_moe_buffer(module)
             buffers[id(buf)] = buf
+        elif callable(getattr(module, "mega_moe_buffer", None)) and (
+            is_mega_moe_experts_ready(module.experts)
+        ):
+            # A model-owned MoE block that sizes its own buffer.
+            buf = module.mega_moe_buffer()
+            buffers[id(buf)] = buf
     if envs.SGLANG_OPT_MEGA_MOE_FUSED_SHARED_EXPERT.get():
         num_fused = sum(
             isinstance(m, DeepseekV2MoE) and m.mega_shared_l1_weights is not None
