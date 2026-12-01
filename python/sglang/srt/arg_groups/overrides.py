@@ -952,16 +952,23 @@ def _is_glm_loop_ep1_mxfp8_decode_default(
     quant_cfg: Any,
     view: Any,
 ) -> bool:
-    if model_arch != "GlmLoopForConditionalGeneration" or quantization != "fp8":
+    if model_arch != "GlmLoopForConditionalGeneration" or quantization not in (
+        "fp8",
+        "mxfp8",
+    ):
         return False
     if getattr(view, "tp_size", 1) <= 1 or getattr(view, "ep_size", 1) != 1:
-        return False
-    if envs.SGLANG_OPT_TRTLLM_MOE_BLOCK_FP8_AS_MXFP8.get() is False:
         return False
     raw_cfg = quant_cfg.to_dict() if hasattr(quant_cfg, "to_dict") else quant_cfg
     if not isinstance(raw_cfg, dict):
         return False
     block_size = raw_cfg.get("weight_block_size")
+    if quantization == "mxfp8":
+        return block_size is None or (
+            isinstance(block_size, (list, tuple)) and list(block_size) == [1, 32]
+        )
+    if envs.SGLANG_OPT_TRTLLM_MOE_BLOCK_FP8_AS_MXFP8.get() is False:
+        return False
     return isinstance(block_size, (list, tuple)) and list(block_size) == [128, 128]
 
 
@@ -1028,7 +1035,7 @@ def _deepseek_moe_quant_resolution(view: Any) -> dict:
             and not model_arch.startswith("LongcatFlash")
             and (
                 quantization
-                in ["fp8", "modelopt_fp8", "modelopt_fp4", "modelopt_mixed"]
+                in ["fp8", "mxfp8", "modelopt_fp8", "modelopt_fp4", "modelopt_mixed"]
                 or is_kimi_k2_k25_thinking_int4
                 or quantization is None
             )

@@ -3188,7 +3188,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             localize_fp8_block_decode_experts(layer)
         elif (
             get_moe_runner_backend().is_flashinfer_trtllm_mxfp8_decode()
-            and self.block_fp8_as_mxfp8
+            and (self.block_fp8_as_mxfp8 or self.use_mxfp8)
             and self._owns_moe_runner
         ):
             from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (

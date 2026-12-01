@@ -2740,6 +2740,7 @@ class TestFlashinferMegaMoeConfig(CustomTestCase):
             "DeepseekV32ForCausalLM",
             "DeepseekV4ForCausalLM",
             "Glm4MoeForCausalLM",
+            "GlmLoopForConditionalGeneration",
             "GlmMoeDsaForCausalLM",
             "KimiK3ForConditionalGeneration",
             "KimiK3LinearForCausalLM",

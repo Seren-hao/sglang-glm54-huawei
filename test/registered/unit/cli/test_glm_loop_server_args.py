@@ -446,6 +446,96 @@ class TestGlmLoopServerArgs(CustomTestCase):
         ):
             self.assertEqual(_deepseek_moe_quant_resolution(make_view()), {})
 
+    def test_native_mxfp8_ep1_defaults_to_flashinfer_trtllm_mxfp8_decode(self):
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+        from sglang.srt.arg_groups.overrides import (
+            _deepseek_moe_quant_resolution,
+            _moe_runner_backend_quant_constraints,
+        )
+        from sglang.srt.environ import envs
+
+        mxfp8_cfg = {
+            "quant_method": "mxfp8",
+            "scale_fmt": "ue8m0",
+            "weight_block_size": [1, 32],
+        }
+
+        def make_view(
+            *,
+            quant_cfg=mxfp8_cfg,
+            tp_size=8,
+            ep_size=1,
+            moe_a2a_backend="none",
+            moe_runner_backend="auto",
+        ):
+            hf = SimpleNamespace(
+                architectures=["GlmLoopForConditionalGeneration"],
+                quantization_config=quant_cfg,
+            )
+            return ResolvedView(
+                SimpleNamespace(
+                    quantization=None,
+                    _quantization_explicitly_unset=False,
+                    tp_size=tp_size,
+                    ep_size=ep_size,
+                    moe_a2a_backend=moe_a2a_backend,
+                    moe_runner_backend=moe_runner_backend,
+                    _model_config=SimpleNamespace(hf_config=hf),
+                )
+            )
+
+        with override_platform(is_cuda=True, is_sm100=True, is_hip=False, is_npu=False):
+            for cfg in (mxfp8_cfg, {"quant_method": "mxfp8", "scale_fmt": "ue8m0"}):
+                self.assertEqual(
+                    _deepseek_moe_quant_resolution(make_view(quant_cfg=cfg)),
+                    {
+                        "quantization": "mxfp8",
+                        "moe_runner_backend": "flashinfer_trtllm_mxfp8_decode",
+                    },
+                )
+            self.assertEqual(
+                _moe_runner_backend_quant_constraints(
+                    SimpleNamespace(
+                        quantization="mxfp8",
+                        moe_a2a_backend="none",
+                        moe_runner_backend="flashinfer_trtllm_mxfp8_decode",
+                    )
+                ),
+                {},
+            )
+            with envs.SGLANG_OPT_TRTLLM_MOE_BLOCK_FP8_AS_MXFP8.override(False):
+                self.assertEqual(
+                    _deepseek_moe_quant_resolution(make_view()),
+                    {
+                        "quantization": "mxfp8",
+                        "moe_runner_backend": "flashinfer_trtllm_mxfp8_decode",
+                    },
+                )
+            for label, kwargs in (
+                ("ep8", dict(ep_size=8)),
+                ("tp1", dict(tp_size=1)),
+                (
+                    "bad_block_size",
+                    dict(
+                        quant_cfg={
+                            "quant_method": "mxfp8",
+                            "weight_block_size": [1, 64],
+                        }
+                    ),
+                ),
+            ):
+                with self.subTest(case=label):
+                    self.assertEqual(
+                        _deepseek_moe_quant_resolution(make_view(**kwargs)).get(
+                            "moe_runner_backend"
+                        ),
+                        "flashinfer_trtllm",
+                    )
+            self.assertNotIn(
+                "moe_runner_backend",
+                _deepseek_moe_quant_resolution(make_view(moe_a2a_backend="megamoe")),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

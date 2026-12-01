@@ -232,6 +232,7 @@ MXFP8_MOE_RUNNER_BACKEND_CHOICES = [
     "deep_gemm",
     "flashinfer_megamoe",
     "flashinfer_trtllm",
+    "flashinfer_trtllm_mxfp8_decode",
     "flashinfer_trtllm_routed",
 ]
 
