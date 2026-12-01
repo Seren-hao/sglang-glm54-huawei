@@ -77,10 +77,11 @@ def mega_moe_needs_token_budget(
         "modelopt_fp4",
         "minimax_m3_nvfp4",
     ) or "FP4" in str(hf_quant_config.get("quant_algo", ""))
-    # Block-FP8 experts are rebuilt with per-32 UE8M0 scales on SM100: no fallback.
-    block_fp8_experts = get_platform().is_sm100 and list(
-        hf_quant_config.get("weight_block_size") or []
-    ) == [128, 128]
+    # Block-FP8 and MXFP8 experts are rebuilt into the mega layout on SM100: no fallback.
+    block_fp8_experts = get_platform().is_sm100 and (
+        quantization == "mxfp8"
+        or list(hf_quant_config.get("weight_block_size") or []) == [128, 128]
+    )
     return (
         model_arch in MEGA_MOE_NO_FALLBACK_ARCHS or nvfp4_experts or block_fp8_experts
     )

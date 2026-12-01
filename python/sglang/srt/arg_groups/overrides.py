@@ -1913,8 +1913,25 @@ def _moe_runner_backend_quant_constraints(view: Any) -> dict:
 
         if view.moe_a2a_backend == "flashinfer_megamoe":
             mxfp8_default = "flashinfer_megamoe"
+        elif view.moe_a2a_backend in ("megamoe", "deepep", "deepep_v2"):
+            mxfp8_default = "triton" if is_gfx95_mxfp8 else "deep_gemm"
         else:
             mxfp8_default = "triton" if is_gfx95_mxfp8 else "flashinfer_trtllm"
+
+        if view.moe_a2a_backend in (
+            "megamoe",
+            "deepep",
+            "deepep_v2",
+        ) and moe_runner_backend in (
+            "flashinfer_trtllm",
+            "flashinfer_trtllm_routed",
+            "flashinfer_trtllm_mxfp8_decode",
+        ):
+            raise ValueError(
+                f"--moe-a2a-backend {view.moe_a2a_backend} is incompatible with "
+                f"--moe-runner-backend {moe_runner_backend} for mxfp8 quantization; "
+                f"use --moe-runner-backend {mxfp8_default}."
+            )
 
         if moe_runner_backend == "auto":
             moe_runner_backend = mxfp8_default

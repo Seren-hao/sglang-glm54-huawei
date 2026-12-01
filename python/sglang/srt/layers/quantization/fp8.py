@@ -2985,7 +2985,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         if (
             get_moe_runner_backend().is_flashinfer_trtllm()
             or get_moe_runner_backend().is_flashinfer_trtllm_routed()
-        ):
+        ) and not get_moe_a2a_backend().is_megamoe():
             from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
                 align_mxfp8_moe_weights_for_flashinfer_trtllm,
             )
