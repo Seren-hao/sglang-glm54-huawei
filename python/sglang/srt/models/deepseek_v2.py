@@ -718,6 +718,9 @@ class DeepseekV2MoE(nn.Module):
         self._deferred_finalize_max_tokens = (
             envs.SGLANG_MOE_DEFERRED_FINALIZE_MAX_TOKENS.get()
         )
+        self._deferred_finalize_max_tokens_explicit = (
+            envs.SGLANG_MOE_DEFERRED_FINALIZE_MAX_TOKENS.is_set()
+        )
 
         n_shared_experts = (
             0 if config.n_shared_experts is None else int(config.n_shared_experts)
@@ -1321,8 +1324,9 @@ class DeepseekV2MoE(nn.Module):
                 else self.experts.supports_routed_deferred_finalize
             )
             and (
-                self._deferred_finalize_max_tokens <= 0
-                or hidden_states.shape[0] <= self._deferred_finalize_max_tokens
+                self._effective_deferred_finalize_max_tokens() <= 0
+                or hidden_states.shape[0]
+                <= self._effective_deferred_finalize_max_tokens()
             )
         )
         # NOTE: if `return_moe_output`, always try to defer finalize
@@ -1438,6 +1442,15 @@ class DeepseekV2MoE(nn.Module):
             return vision_topk(self, router_logits, input_ids_global)
         return self.topk(hidden_states, router_logits, **topk_kwargs)
 
+    def _effective_deferred_finalize_max_tokens(self) -> int:
+        if (
+            not self._deferred_finalize_max_tokens_explicit
+            and self.experts.runner_backend is not None
+            and self.experts.runner_backend.is_flashinfer_trtllm_mxfp8_decode()
+        ):
+            return 32768
+        return self._deferred_finalize_max_tokens
+
     def _finalize_normal_output(
         self,
         final_hidden_states: torch.Tensor,
@@ -1539,7 +1552,38 @@ class DeepseekV2MoE(nn.Module):
                 self.experts.dispatcher.register_post_combine_hook(_post_combine_hook)
             )
 
-        if pre_quant_input is not None:
+        deferred_finalize_max_tokens = self._effective_deferred_finalize_max_tokens()
+        deferred_finalize = (
+            _is_cuda
+            and hidden_states.shape[0] > 0
+            and self.experts.runner_backend is not None
+            and self.experts.runner_backend.is_flashinfer_trtllm_mxfp8_decode()
+            and not skip_shared_experts
+            and not self._fuse_shared_experts_inside_sbo
+            and not self._shared_expert_tp1
+            and self.num_fused_shared_experts == 0
+            and not return_moe_output
+            and not leave_output_sum
+            and not get_forward().defer_moe_finalize
+            and not isinstance(self.experts.quant_method, KTEPWrapperMethod)
+            and (
+                self.experts.supports_deferred_finalize
+                if topk_output.format == TopKOutputFormat.BYPASSED
+                else self.experts.supports_routed_deferred_finalize
+            )
+            and (
+                deferred_finalize_max_tokens <= 0
+                or hidden_states.shape[0] <= deferred_finalize_max_tokens
+            )
+        )
+
+        if deferred_finalize:
+            final_hidden_states = self.experts.forward_deferred_finalize(
+                hidden_states,
+                topk_output,
+                pre_quant_input=pre_quant_input,
+            )
+        elif pre_quant_input is not None:
             final_hidden_states = self.experts(
                 hidden_states,
                 topk_output,
@@ -1580,12 +1624,22 @@ class DeepseekV2MoE(nn.Module):
                 shared_is_replicated=self._shared_expert_tp1,
             )
 
-        final_hidden_states = maybe_fuse_routed_scale_and_shared_add(
-            self.experts,
-            final_hidden_states,
-            None if self._shared_expert_tp1 else shared_output,
-            self.routed_scaling_factor,
-        )
+        if deferred_finalize:
+            from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+                finalize_flashinfer_trtllm_deferred_output,
+            )
+
+            final_hidden_states = finalize_flashinfer_trtllm_deferred_output(
+                final_hidden_states,
+                shared_output,
+            )
+        else:
+            final_hidden_states = maybe_fuse_routed_scale_and_shared_add(
+                self.experts,
+                final_hidden_states,
+                None if self._shared_expert_tp1 else shared_output,
+                self.routed_scaling_factor,
+            )
         return self._finalize_normal_output(final_hidden_states, shared_output)
 
     def _adds_replicated_output(self) -> bool:

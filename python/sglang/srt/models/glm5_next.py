@@ -1985,6 +1985,8 @@ class Glm5NextForConditionalGeneration(nn.Module):
         )
 
     def autotune_prefill_kernels(self, num_tokens: int, *, dtype: torch.dtype) -> int:
+        from sglang.srt.layers.moe.topk import TopKOutputFormat
+
         seen = set()
         for module in self.model.modules():
             if not isinstance(module, Glm5NextMoE):
@@ -2000,8 +2002,25 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 device=experts.w13_weight.device,
             )
             router_logits = module.gate(hidden_states)
-            experts(hidden_states, module.topk(hidden_states, router_logits))
-            del hidden_states, router_logits
+            topk_output = module.topk(hidden_states, router_logits)
+            experts(hidden_states, topk_output)
+            max_defer = module._effective_deferred_finalize_max_tokens()
+            supports_defer = (
+                experts.supports_deferred_finalize
+                if topk_output.format == TopKOutputFormat.BYPASSED
+                else experts.supports_routed_deferred_finalize
+            )
+            if (
+                experts.runner_backend is not None
+                and experts.runner_backend.is_flashinfer_trtllm_mxfp8_decode()
+                and module.shared_experts is not None
+                and not module._shared_expert_tp1
+                and module.num_fused_shared_experts == 0
+                and supports_defer
+                and (max_defer <= 0 or num_tokens <= max_defer)
+            ):
+                experts.forward_deferred_finalize(hidden_states, topk_output)
+            del hidden_states, router_logits, topk_output
         if envs.SGLANG_FLASHINFER_AUTOTUNE_EXTEND.get():
             return 0
         return len(seen)

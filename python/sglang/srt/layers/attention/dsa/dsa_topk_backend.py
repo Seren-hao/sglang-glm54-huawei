@@ -62,7 +62,8 @@ class DSATopKBackend(Enum):
         if self.is_sgl_kernel():
             from sgl_kernel import fast_topk_v2
 
-            return fast_topk_v2(score, lengths, topk, row_starts=row_starts)
+            score_f32 = score.float() if score.dtype == torch.bfloat16 else score
+            return fast_topk_v2(score_f32, lengths, topk, row_starts=row_starts)
         if self.is_torch():
             return _topk_unfused(
                 score,
@@ -130,6 +131,7 @@ class DSATopKBackend(Enum):
             and row_starts is None
             and batch_idx_list is None
             and 0 < topk <= 2048
+            and logits.dtype == torch.float32
             and paged_real_table is not None
             and lengths.shape[0] == logits.shape[0] == paged_real_table.shape[0]
         ):
@@ -214,8 +216,9 @@ class DSATopKBackend(Enum):
                     page_table_size_1 = attn_metadata.page_table_1[batch_idx_list]
                 else:
                     page_table_size_1 = attn_metadata.page_table_1
+                score_f32 = logits.float() if logits.dtype == torch.bfloat16 else logits
                 return fast_topk_transform_fused(
-                    score=logits,
+                    score=score_f32,
                     lengths=lengths,
                     page_table_size_1=page_table_size_1,
                     cu_seqlens_q=cu_seqlens_q_topk,
@@ -228,8 +231,9 @@ class DSATopKBackend(Enum):
                         "RAGGED topk_transform requires topk_indices_offset; "
                         "expected extend-without-speculative metadata."
                     )
+                score_f32 = logits.float() if logits.dtype == torch.bfloat16 else logits
                 return fast_topk_transform_ragged_fused(
-                    score=logits,
+                    score=score_f32,
                     lengths=lengths,
                     topk_indices_offset=topk_indices_offset,
                     topk=topk,

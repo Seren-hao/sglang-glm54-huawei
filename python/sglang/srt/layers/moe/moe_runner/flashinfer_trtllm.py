@@ -110,6 +110,21 @@ def finalize_flashinfer_trtllm_deferred_output(
     deferred_output: FlashInferTrtllmDeferredFinalizeOutput,
     shared_output: Optional[torch.Tensor],
 ) -> torch.Tensor:
+    out = None
+    if is_symmetric_memory_enabled() and is_allocation_symmetric():
+        num_tokens = deferred_output.expert_weights.shape[0]
+        hidden_dim = (
+            shared_output.shape[1]
+            if shared_output is not None
+            else deferred_output.gemm2_out.shape[1]
+        )
+        with use_symmetric_memory(get_parallel().tp_group, disabled=False):
+            out = torch.empty(
+                num_tokens,
+                hidden_dim,
+                dtype=torch.bfloat16,
+                device=deferred_output.gemm2_out.device,
+            )
     return moe_finalize_fuse_shared(
         deferred_output.gemm2_out,
         deferred_output.expanded_idx_to_permuted_idx,
@@ -117,6 +132,7 @@ def finalize_flashinfer_trtllm_deferred_output(
         shared_output,
         deferred_output.top_k,
         enable_pdl=trtllm_moe_enable_pdl(deferred_output.expert_weights.shape[0]),
+        out=out,
     )
 
 

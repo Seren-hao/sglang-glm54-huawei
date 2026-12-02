@@ -196,3 +196,76 @@ def bf16_bmm_small_m_with_decode_prep(
         skip_loc,
     )
     return out
+
+
+_MXFP8_SHAPE_CONFIGS = {
+    (16, 256, 512): (8, 2),
+    (32, 256, 512): (8, 2),
+    (64, 256, 512): (8, 2),
+}
+
+
+@cache_once
+def _jit_bmm_mxfp8_module(
+    m: int,
+    k: int,
+    num_warps: int,
+    chunks_per_warp: int,
+) -> Module:
+    if not _is_sm90_cuda_device(torch.device("cuda")):
+        raise RuntimeError("bf16_bmm_small_m_mxfp8 requires SM90+")
+    params = (m, k, num_warps, chunks_per_warp, is_arch_support_pdl())
+    args = make_cpp_args(*params)
+    return load_jit(
+        "bf16_bmm_small_m_mxfp8",
+        *args,
+        cuda_files=["gemm/bf16_bmm_small_m.cuh"],
+        cuda_wrappers=[("run", f"Bf16BmmSmallMMxfp8<{args}>::run")],
+        extra_cuda_cflags=["-O3"],
+    )
+
+
+def can_use_bf16_bmm_small_m_mxfp8(x: torch.Tensor, w: torch.Tensor) -> bool:
+    if (
+        not x.is_cuda
+        or not w.is_cuda
+        or x.device != w.device
+        or not _is_sm90_cuda_device(x.device)
+        or x.dtype != torch.bfloat16
+        or w.dtype != torch.bfloat16
+        or x.ndim != 3
+        or w.ndim != 3
+    ):
+        return False
+    m, h, k = x.shape
+    if not 1 <= m <= MAX_ROWS or w.shape[0] != h or w.shape[1] != k:
+        return False
+    n = w.shape[2]
+    cfg = _MXFP8_SHAPE_CONFIGS.get((h, n, k))
+    if cfg is None or cfg[0] < m or n % 32 != 0:
+        return False
+    if x.stride(2) != 1 or (x.stride(0) * 2) % 16 != 0 or (x.stride(1) * 2) % 16 != 0:
+        return False
+    if x.data_ptr() % 16 != 0 or w.data_ptr() % 16 != 0:
+        return False
+    return w.stride(1) == 1 and w.stride(2) == k
+
+
+def bf16_bmm_small_m_mxfp8(
+    x: torch.Tensor,
+    w: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    m, h, k = x.shape
+    n = w.shape[2]
+    cfg = _MXFP8_SHAPE_CONFIGS.get((h, n, k))
+    if cfg is None:
+        raise ValueError(
+            f"Unsupported bf16_bmm_small_m_mxfp8 shape: M={m}, H={h}, N={n}, K={k}"
+        )
+    total_cols = h * n
+    n_col_blocks = ((total_cols // 32) + 3) // 4
+    q_out = torch.empty((m, total_cols), dtype=torch.float8_e4m3fn, device=x.device)
+    scales_out = torch.empty(128 * n_col_blocks * 4, dtype=torch.uint8, device=x.device)
+    w_t = w.transpose(1, 2)
+    _jit_bmm_mxfp8_module(m, k, *cfg).run(x, w_t, q_out, scales_out)
+    return q_out, scales_out

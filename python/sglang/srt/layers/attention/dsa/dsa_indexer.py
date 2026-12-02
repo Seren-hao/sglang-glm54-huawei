@@ -2128,8 +2128,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if (
             self.use_exact_fused_indexer_topk
             and not self.fp4_index_k
-            and not bf16_logits
-            and max_seq_len >= 196608
+            and not use_bf16_indexer_logits()
+            and max_seq_len >= (393216 if mx_logits else 196608)
             and isinstance(metadata, DSAIndexerMetadata)
             and not metadata.force_unfused_topk
             and not get_is_capture_mode()

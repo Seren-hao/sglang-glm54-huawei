@@ -9,7 +9,9 @@ import torch
 from sglang.kernels.ops.attention.mla_qk_prep import absorbed_bmm_concat_cast_q_fp8
 from sglang.kernels.ops.gemm.bf16_bmm_small_m import (
     bf16_bmm_small_m,
+    bf16_bmm_small_m_mxfp8,
     can_use_bf16_bmm_small_m,
+    can_use_bf16_bmm_small_m_mxfp8,
 )
 from sglang.kernels.ops.layernorm.norm import (
     can_use_dual_rmsnorm_mxfp8_g32,
@@ -177,7 +179,11 @@ def _finish_absorb_output(module, attn_bmm_output, attention_output_gate, topk_i
     push = getattr(module, "o_proj_push", None)
     # Armed by the decoder layer (custom_all_reduce_fusion.oproj_push_scope); the push
     # GEMV takes bf16 rows only, so any other dtype keeps o_proj and the plain reduce.
-    if push is not None and attn_bmm_output.dtype == torch.bfloat16:
+    if (
+        push is not None
+        and isinstance(attn_bmm_output, torch.Tensor)
+        and attn_bmm_output.dtype == torch.bfloat16
+    ):
         module.o_proj_push = None
         output = push(attn_bmm_output)
     else:
@@ -1498,6 +1504,36 @@ class DeepseekMLAForwardMixin:
             from sglang.srt.lora.dense import mla_correction
 
             _kvb_v = mla_correction.prepare_v_correction(self, attn_output)
+
+        use_o_proj_mxfp8 = (
+            attention_output_gate is None
+            and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+            and kv_b_lora is None
+            and getattr(self, "o_proj_push", None) is None
+            and not getattr(self, "_kimi_split_gguf_kv_b", False)
+            and not self.use_deep_gemm_bmm
+            and not _is_musa
+            and self.w_vc.dtype == torch.bfloat16
+        )
+        if use_o_proj_mxfp8:
+            from sglang.srt.layers.quantization.mxfp8_input import (
+                Mxfp8SwizzledInput,
+                accepts_mxfp8_swizzled_input,
+            )
+            from sglang.srt.model_executor.runner import get_is_capture_mode
+
+            if (
+                get_is_capture_mode()
+                and not is_batch_invariant_mode_enabled()
+                and accepts_mxfp8_swizzled_input(self.o_proj)
+                and can_use_bf16_bmm_small_m_mxfp8(attn_output, self.w_vc)
+            ):
+                attn_bmm_output = Mxfp8SwizzledInput(
+                    *bf16_bmm_small_m_mxfp8(attn_output, self.w_vc)
+                )
+                return _finish_absorb_output(
+                    self, attn_bmm_output, attention_output_gate, topk_indices
+                )
 
         attn_bmm_output = self.project_mla_values(attn_output, zero_allocator)
         if _SGLANG_EXPERIMENTAL_LORA_OPTI:

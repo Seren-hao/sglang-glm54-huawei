@@ -632,8 +632,21 @@ class FusedMoE(torch.nn.Module):
             self.runner_backend is not None
             and self.runner_backend.is_flashinfer_trtllm()
         )
+        fp8_block_mxfp8_deferred = (
+            deferred_finalize_enabled
+            and fp8_block
+            and self.runner_backend is not None
+            and self.runner_backend.is_flashinfer_trtllm_mxfp8_decode()
+            and get_moe_a2a_backend().is_none()
+        )
         self.supports_deferred_finalize = (
-            on_trtllm and (nvfp4_deferred or qwen35_fp8_deferred or qwen4_bf16_deferred)
+            on_trtllm
+            and (
+                nvfp4_deferred
+                or qwen35_fp8_deferred
+                or qwen4_bf16_deferred
+                or fp8_block_mxfp8_deferred
+            )
         ) or packed_nvfp4_routed_deferred
         # The routed kernel defers the same way; the standard dispatcher passes
         # the deferred triple through, an A2A combine cannot.

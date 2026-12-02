@@ -288,17 +288,64 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
     return False
 
 
-def should_fuse_mega_moe_shared_experts(moe: DeepseekV2MoE) -> bool:
-    # DeepGEMM's in-kernel shared expert takes FP8 weights on SM100 fp8xfp4 only.
+def _has_canonical_shared_weight_layout(linear) -> bool:
+    weight = getattr(linear, "weight", None)
+    if weight is None or weight.ndim != 2:
+        return False
+    if getattr(weight, "is_shuffled", False) or getattr(
+        linear, "aiter_bpreshuffled", False
+    ):
+        return False
+    qm = getattr(linear, "quant_method", None)
+    backend = getattr(qm, "mxfp8_dense_backend", None)
+    if backend is not None and backend.is_flashinfer_trtllm():
+        return bool(
+            getattr(linear, "keep_plain_weight_layout", False)
+            or getattr(linear, "weight_mxfp8_shuffled", None) is not None
+        )
+    if (
+        getattr(linear, "weight_scale_inv_shuffled", None) is not None
+        and getattr(linear, "weight_mxfp8_shuffled", None) is None
+    ):
+        return False
+    return True
+
+
+def _is_localized_routed_weights(experts) -> bool:
+    w13 = getattr(experts, "w13_weight", None)
+    w2 = getattr(experts, "w2_weight", None)
     return (
-        get_moe_a2a_backend().is_megamoe()
-        and getattr(moe.experts, "_mega_moe_weights_built", False)
-        and is_sm100_supported()
-        and _mega_moe_mma_type(moe.experts) == "fp8xfp4"
-        and moe.shared_experts_is_fp8
-        and moe.shared_experts_weight_block_size is not None
-        and moe.shared_experts_weight_block_size[1] % 32 == 0
+        w13 is None
+        or w13.ndim != 3
+        or (w2 is not None and w2.ndim != 3)
+        or _is_mega_moe_localization_enabled()
     )
+
+
+def should_fuse_mega_moe_shared_experts(moe: DeepseekV2MoE) -> bool:
+    # DeepGEMM's in-kernel shared expert takes canonical FP8 weights on SM100 gate_up_block8 layouts.
+    mma_type = _mega_moe_mma_type(moe.experts)
+    layout = getattr(moe.experts, "_mega_moe_weight_layout", None)
+    se = moe.shared_experts
+    if (
+        not get_moe_a2a_backend().is_megamoe()
+        or not getattr(moe.experts, "_mega_moe_weights_built", False)
+        or not is_sm100_supported()
+        or mma_type not in ("fp8xfp4", "fp8xfp8")
+        or layout not in (None, "gate_up_block8")
+        or moe.experts._mega_moe_blockwise_128
+        or se is None
+        or moe.num_fused_shared_experts != 0
+        or not moe.shared_experts_is_fp8
+        or moe.shared_experts_weight_block_size is None
+        or moe.shared_experts_weight_block_size[1] % 32 != 0
+        or not _has_canonical_shared_weight_layout(getattr(se, "gate_up_proj", None))
+        or not _has_canonical_shared_weight_layout(getattr(se, "down_proj", None))
+    ):
+        return False
+    if mma_type == "fp8xfp8" and _is_localized_routed_weights(moe.experts):
+        return False
+    return True
 
 
 def forward_mega_moe(
@@ -588,6 +635,22 @@ def _blockwise_shared_weights(module):
     )
 
 
+_FUSED_SHARED_WEIGHT_UPDATE_ERROR = (
+    "Online weight updates are not supported while MegaMoE fused shared-expert "
+    "derived weights are active: captured CUDA graphs and MegaMoE buffers retain "
+    "copied shared weights. Reload the model, or restart with "
+    "SGLANG_OPT_MEGA_MOE_FUSED_SHARED_EXPERT=0 where that env var controls fusion."
+)
+
+
+def _mark_fused_shared_weight_cache_error(target) -> None:
+    if (
+        target is not None
+        and getattr(target, "_derived_weight_cache_error", None) is None
+    ):
+        target._derived_weight_cache_error = _FUSED_SHARED_WEIGHT_UPDATE_ERROR
+
+
 def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
     """Allocate the MegaMoE symmetric buffers before the KV cache is sized, so the
     KV budget charges them like the weights rather than the runtime slack."""
@@ -596,6 +659,7 @@ def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
     from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
 
     buffers = {}
+    shared_cache = {}
     for module in model.modules():
         if isinstance(module, DeepseekV2MoE) and is_mega_moe_experts_ready(
             module.experts
@@ -607,10 +671,41 @@ def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
                 and module.mega_shared_l1_weights is None
             ):
                 shared = _blockwise_shared_weights(module)
+                derived_shared_copy = False
+                if (
+                    shared is None
+                    and should_fuse_mega_moe_shared_experts(module)
+                    and not _is_localized_routed_weights(module.experts)
+                ):
+                    se = module.shared_experts
+                    _, n2, k = module.experts.w13_weight.shape
+                    gu, dn = se.gate_up_proj, se.down_proj
+                    if (
+                        gu.bias is None
+                        and dn.bias is None
+                        and _has_canonical_shared_weight_layout(gu)
+                        and _has_canonical_shared_weight_layout(dn)
+                        and gu.weight.shape[1] == k
+                        and gu.weight.shape[0] % n2 == 0
+                        and dn.weight.shape == (k, gu.weight.shape[0] // 2)
+                    ):
+                        skey = (gu.weight.data_ptr(), dn.weight.data_ptr())
+                        shared = shared_cache.get(skey)
+                        if shared is None:
+                            shared = build_mega_moe_shared_weights(se)
+                            shared_cache[skey] = shared
+                        derived_shared_copy = True
                 if shared is not None:
                     module.mega_shared_l1_weights, module.mega_shared_l2_weights = (
                         shared
                     )
+                    if derived_shared_copy:
+                        _mark_fused_shared_weight_cache_error(module)
+            elif (
+                module.mega_shared_l1_weights is not None
+                and should_fuse_mega_moe_shared_experts(module)
+            ):
+                _mark_fused_shared_weight_cache_error(module)
             buf = _mega_moe_buffer(module)
             buffers[id(buf)] = buf
         elif callable(getattr(module, "mega_moe_buffer", None)) and (
@@ -1459,6 +1554,7 @@ def build_mega_moe_shared_weights(
         gate_up_proj.weight.data = gate_up_proj.weight.data.new_empty(0)
         down_proj.weight.data = down_proj.weight.data.new_empty(0)
         torch.cuda.empty_cache()
+    _mark_fused_shared_weight_cache_error(shared_experts)
     return l1, l2
 
 
@@ -1490,7 +1586,7 @@ def _transform_mega_moe_shared_sf(linear) -> torch.Tensor:
     from sglang.srt.layers.quantization.fp8_utils import inverse_transform_scale_ue8m0
 
     n, k = linear.weight.shape
-    sf = linear.weight_scale_inv.data
+    sf = _mega_moe_sf_as_fp32(linear.weight_scale_inv.data)
     if sf.dtype == torch.int32:
         # Requantized for the DeepGEMM linear runner.
         sf = inverse_transform_scale_ue8m0(sf, mn=n)[:, : k // 128]

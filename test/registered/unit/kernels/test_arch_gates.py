@@ -242,6 +242,14 @@ def test_glm_loop_small_m_selectors_require_cuda_sm90(monkeypatch, runtime, expe
     )
     assert bf16_bmm_small_m.can_use_bf16_bmm_small_m(x_bmm, w_bmm) is expected
 
+    x_bmm_mx = _FakeTensor((1, 16, 512), dtype=torch.bfloat16, device=dev)
+    w_bmm_mx = _FakeTensor(
+        (16, 512, 256), dtype=torch.bfloat16, device=dev, strides=(131072, 1, 512)
+    )
+    assert (
+        bf16_bmm_small_m.can_use_bf16_bmm_small_m_mxfp8(x_bmm_mx, w_bmm_mx) is expected
+    )
+
     hidden = _FakeTensor((4, 6144), dtype=torch.bfloat16, device=dev)
     residual = _FakeTensor((4, 6144), dtype=torch.bfloat16, device=dev)
     cycle_input = _FakeTensor((4, 6144), dtype=torch.bfloat16, device=dev)
@@ -285,6 +293,22 @@ def test_bf16_bmm_small_m_rejects_non_cuda_or_mismatched_weight_device(monkeypat
     )
     assert not bf16_bmm_small_m.can_use_bf16_bmm_small_m(x, w_cpu)
     assert not bf16_bmm_small_m.can_use_bf16_bmm_small_m(x, w_other)
+
+    x_mx = _FakeTensor((1, 16, 512), dtype=torch.bfloat16, device=dev0)
+    w_mx_cpu = _FakeTensor(
+        (16, 512, 256),
+        dtype=torch.bfloat16,
+        device=torch.device("cpu"),
+        strides=(131072, 1, 512),
+    )
+    w_mx_other = _FakeTensor(
+        (16, 512, 256),
+        dtype=torch.bfloat16,
+        device=torch.device("cuda:1"),
+        strides=(131072, 1, 512),
+    )
+    assert not bf16_bmm_small_m.can_use_bf16_bmm_small_m_mxfp8(x_mx, w_mx_cpu)
+    assert not bf16_bmm_small_m.can_use_bf16_bmm_small_m_mxfp8(x_mx, w_mx_other)
 
 
 @pytest.mark.parametrize(

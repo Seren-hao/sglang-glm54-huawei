@@ -10,8 +10,10 @@ import torch
 from sglang.kernels.ops.attention.glm_loop_decode_prep import glm_loop_decode_prep
 from sglang.kernels.ops.gemm.bf16_bmm_small_m import (
     bf16_bmm_small_m,
+    bf16_bmm_small_m_mxfp8,
     bf16_bmm_small_m_with_decode_prep,
     can_use_bf16_bmm_small_m,
+    can_use_bf16_bmm_small_m_mxfp8,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -137,6 +139,34 @@ def test_bf16_bmm_small_m_with_decode_prep_bit_exact(m, h):
     assert torch.equal(bmm_got, bmm_ref)
     assert torch.equal(q_out_got, q_out_ref)
     assert torch.equal(kv_got.view(torch.uint8), kv_ref.view(torch.uint8))
+
+
+@_requires_sm90
+@pytest.mark.parametrize("h", [16, 32, 64])
+@pytest.mark.parametrize("m", [1, 4, 8])
+def test_bf16_bmm_small_m_mxfp8_bit_exact(m, h):
+    from flashinfer import mxfp8_quantize
+
+    device = torch.device("cuda")
+    k, n = 512, 256
+    g = torch.Generator(device=device).manual_seed(3030 + m * 37 + h)
+    x = (torch.randn(m, h, k, device=device, generator=g) * 0.5).to(torch.bfloat16)
+    w = (
+        (torch.randn(h, n, k, device=device, generator=g) * 0.1)
+        .to(torch.bfloat16)
+        .contiguous()
+        .transpose(1, 2)
+    )
+    assert can_use_bf16_bmm_small_m_mxfp8(x, w)
+
+    bf16_ref = bf16_bmm_small_m(x, w, config=(8, 2, 2)).reshape(m, h * n)
+    q_ref, sf_ref = mxfp8_quantize(bf16_ref, is_sf_swizzled_layout=True, alignment=32)
+    q_got, sf_got = bf16_bmm_small_m_mxfp8(x, w)
+    torch.cuda.synchronize()
+    assert torch.equal(q_got.view(torch.uint8), q_ref.view(torch.uint8))
+    assert torch.equal(
+        sf_got.view(torch.uint8).reshape(-1), sf_ref.view(torch.uint8).reshape(-1)
+    )
 
 
 if __name__ == "__main__":
