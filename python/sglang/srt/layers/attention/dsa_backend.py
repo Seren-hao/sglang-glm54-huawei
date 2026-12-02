@@ -579,6 +579,9 @@ class DSAMetadata:
     # Under a captured graph, views of the backend's own buffer, refilled
     # before every replay.
     window_locs: Optional[Dict[str, torch.Tensor]] = None
+    # Source out_cache_loc tensor for in-graph static-SWA window translation
+    # (valid only inside the active CUDA graph capture that produced it).
+    window_locs_src: Optional[torch.Tensor] = None
 
 
 @torch.compile
@@ -948,11 +951,13 @@ class DeepseekSparseAttnBackend(
         topk=0,
         speculative_num_steps=0,
         seed_dsa_topk_from_draft_extend: bool = False,
+        is_multistep_draft: bool = False,
     ):
         super().__init__()
         self._is_draft_worker = model_runner.is_draft_worker
         self._skip_prefill = skip_prefill
         self._verify_mask: Optional[VerifyMask] = None
+        self._is_multistep_draft = is_multistep_draft
         self.forward_metadata: DSAMetadata
         self.device = model_runner.device
         assert isinstance(model_runner.page_size, int)
@@ -1797,6 +1802,18 @@ class DeepseekSparseAttnBackend(
                 max_num_tokens, dtype=torch.int64, device=self.device
             )
 
+    def _has_static_swa_window_pool(self) -> bool:
+        if getattr(self, "_is_multistep_draft", False):
+            return False
+        if self.runner_ids is not None and self.runner_ids.window_sub_pools:
+            return False
+        pool = getattr(self, "token_to_kv_pool", None)
+        return (
+            pool is not None
+            and hasattr(pool, "WINDOW_SUB_POOL")
+            and getattr(pool, "full_to_swa_index_mapping", None) is not None
+        )
+
     def _set_window_write_locs(self, forward_batch: ForwardBatch, in_capture: bool):
         """Point the graph's metadata at this replay's window write ids, held
         in the capture's own buffer."""
@@ -1813,6 +1830,29 @@ class DeepseekSparseAttnBackend(
                 in_capture=in_capture,
             ),
         )
+        object.__setattr__(metadata, "window_locs_src", None)
+
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
+        """Translate static-pool full->SWA write locs once per captured graph.
+
+        Running inside the captured CUDA graph (before layer 0) ensures every
+        replay reads the live ``out_cache_loc`` buffer on GPU while eliminating
+        redundant per-SWA-layer ``full_to_swa_index_mapping[loc]`` gathers.
+        """
+        if not self._has_static_swa_window_pool():
+            return
+        if not torch.cuda.is_current_stream_capturing():
+            return
+        if dsa_loop._is_in_piecewise_or_breakable_cuda_graph():
+            return
+        metadata = getattr(self, "forward_metadata", None)
+        ids = getattr(forward_batch, "out_cache_loc", None)
+        if metadata is None or ids is None or ids.ndim != 1:
+            return
+        pool = self.token_to_kv_pool
+        swa_loc = pool.translate_loc_from_full_to_swa(ids)
+        object.__setattr__(metadata, "window_locs", {pool.WINDOW_SUB_POOL: swa_loc})
+        object.__setattr__(metadata, "window_locs_src", ids)
 
     def _read_v2p(self) -> Optional[torch.Tensor]:
         """The full sub-pool's live virtual->physical page table when the ids
@@ -5984,6 +6024,7 @@ class DeepseekSparseAttnMultiStepBackend:
                     topk=self.topk,
                     speculative_num_steps=self.speculative_num_steps,
                     seed_dsa_topk_from_draft_extend=seed_dsa_topk_from_draft_extend,
+                    is_multistep_draft=True,
                 )
             )
 

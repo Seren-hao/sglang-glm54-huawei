@@ -155,29 +155,55 @@ struct Params {
 
 namespace ptx {
 
-SGL_DEVICE uint32_t e4m3x2_to_bf16x2(uint16_t v) {  // exact
-  uint32_t r;
 #if __CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2)
-  asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(v));
+inline constexpr bool kUseF16Mma = false;
 #else
-  // Before PTX ISA 9.2 there is no e4m3 -> bf16 conversion: widen to f16x2 (exact) and narrow
-  // to bf16x2, which is exact too, since every e4m3 value (3 mantissa bits, |x| <= 448, the
-  // smallest subnormal 2^-9) is a bf16 value.
-  uint32_t h;
-  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h) : "h"(v));
-  const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h));
-  const __nv_bfloat162 b = __float22bfloat162_rn(f);
-  r = *reinterpret_cast<const uint32_t*>(&b);
+inline constexpr bool kUseF16Mma = true;
 #endif
+
+SGL_DEVICE uint32_t e4m3x2_to_mma_x2(uint16_t v) {  // exact
+  uint32_t r;
+  if constexpr (!kUseF16Mma) {
+#if __CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2)
+    asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(v));
+#endif
+  } else {
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(v));
+  }
   return r;
 }
 
+SGL_DEVICE uint32_t bf16x2_to_mma_x2(uint32_t b) {
+  if constexpr (!kUseF16Mma) {
+    return b;
+  } else {
+    const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b));
+    const __half2 h = __float22half2_rn(f);
+    return *reinterpret_cast<const uint32_t*>(&h);
+  }
+}
+
+SGL_DEVICE uint16_t float_to_prob_u16(float p) {
+  if constexpr (!kUseF16Mma) {
+    return __bfloat16_as_ushort(__float2bfloat16_rn(p));
+  } else {
+    return __half_as_ushort(__float2half_rn(p));
+  }
+}
+
 SGL_DEVICE void
-mma_m16n8k16_bf16(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
-  asm volatile(
-      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+mma_m16n8k16_kv(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+  if constexpr (!kUseF16Mma) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+  } else {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+  }
 }
 
 SGL_DEVICE void ldmatrix_x4(uint32_t addr, uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3) {
@@ -248,13 +274,13 @@ SGL_DEVICE void mbar_wait(uint64_t* bar, uint32_t parity) {
 
 }  // namespace ptx
 
-// The low / high fp8 pair of a 32-bit word as a bf16x2 MMA operand.
+// The low / high fp8 pair of a 32-bit word as an MMA operand (bf16x2 on CUDA 13.2+, f16x2 on CUDA 13.0-13.1).
 SGL_DEVICE uint32_t fp8_lo(uint32_t w) {
-  return ptx::e4m3x2_to_bf16x2(static_cast<uint16_t>(w));
+  return ptx::e4m3x2_to_mma_x2(static_cast<uint16_t>(w));
 }
 
 SGL_DEVICE uint32_t fp8_hi(uint32_t w) {
-  return ptx::e4m3x2_to_bf16x2(static_cast<uint16_t>(w >> 16));
+  return ptx::e4m3x2_to_mma_x2(static_cast<uint16_t>(w >> 16));
 }
 
 // One key per tile row, contiguous (one bulk copy per row), addressed in 16-byte chunks. Rows
@@ -290,6 +316,7 @@ struct SharedStorage {
   float warp_max[kWarps][kHeads];
   float warp_sum[kWarps][kHeads];
   uint8_t row_valid[kKvBuffers][kTileRows];
+  uint8_t warp_has_valid[kWarps];
   // 16-head kernel: Q A-fragments, [k-step][lane] = {a0, a1, a2, a3}.
   uint4 q_frag[kHeads == 8 ? 1 : kQkSteps][32];
   // The bf16 query rows, padded by 16 bytes (16-head kernel: staged for the fragment reorder).
@@ -413,7 +440,8 @@ struct CtaContext {
         device::ptx::mbar_arrive(&smem.kv_bar[buffer]);
       }
     }
-    if (!has_key) {
+    const bool warp_has_any = __any_sync(0xffffffffu, has_key);
+    if (!has_key && warp_has_any) {
 #pragma unroll
       for (int j = 0; j < KvLayout::kChunksPerRow / 2; ++j)
         *reinterpret_cast<uint4*>(dst + 16 * ((tid & 1) + 2 * j)) = make_uint4(0, 0, 0, 0);
@@ -505,10 +533,12 @@ __global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h8_kernel(const __
   const int tid = cta.tid, warp = cta.warp, lane = cta.lane;
   const int lane_group = cta.lane_group, lane_in_group = cta.lane_in_group;
 
-  // Index loads before the barrier init.
+  // Initialize cluster barriers while the primary kernel (e.g. decode_prep) finishes under PDL,
+  // then wait before touching global memory.
+  cta.init_barriers();
+  device::PDLWaitPrimary<true>();
   const int slot0 = cta.num_tiles > 0 ? cta.load_slot(0) : -1;
   const int slot1 = cta.num_tiles > 1 ? cta.load_slot(1) : -1;
-  cta.init_barriers();
   // The query, once per CTA: lanes 0..15 of warp 0 bulk-copy head h's latent (1024 B) and RoPE
   // (128 B) parts on q_bar.
   if (warp == 0) {
@@ -538,8 +568,15 @@ __global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h8_kernel(const __
 #pragma unroll
   for (int J = 0; J < 9; ++J) {
     const uint4* src = reinterpret_cast<const uint4*>(&smem.q_staging[lane_group][64 * J + 16 * lane_in_group]);
-    reinterpret_cast<uint4*>(q_regs[4 * J])[0] = src[0];
-    reinterpret_cast<uint4*>(q_regs[4 * J])[1] = src[1];
+    const uint4 v0 = src[0], v1 = src[1];
+    q_regs[4 * J + 0][0] = ptx::bf16x2_to_mma_x2(v0.x);
+    q_regs[4 * J + 0][1] = ptx::bf16x2_to_mma_x2(v0.y);
+    q_regs[4 * J + 1][0] = ptx::bf16x2_to_mma_x2(v0.z);
+    q_regs[4 * J + 1][1] = ptx::bf16x2_to_mma_x2(v0.w);
+    q_regs[4 * J + 2][0] = ptx::bf16x2_to_mma_x2(v1.x);
+    q_regs[4 * J + 2][1] = ptx::bf16x2_to_mma_x2(v1.y);
+    q_regs[4 * J + 3][0] = ptx::bf16x2_to_mma_x2(v1.z);
+    q_regs[4 * J + 3][1] = ptx::bf16x2_to_mma_x2(v1.w);
   }
 
   // Online softmax state for heads 2 lane_in_group, +1 (the same in every lane with that
@@ -567,7 +604,10 @@ __global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h8_kernel(const __
     // Lane groups 2i and 2i + 1 share a 16-byte load phase: rows 4 apart keep it bank-conflict free.
     const int row_in_8 = (lane_group >> 1) | ((lane_group & 1) << 2);
     const int row_lo = 16 * warp + row_in_8, row_hi = row_lo + 8;
-    const bool warp_has_keys = warp < kPvWarps ? 16 * warp < keys_a : keys_b > 0;
+    const bool valid_lo = smem.row_valid[buffer][row_lo], valid_hi = smem.row_valid[buffer][row_hi];
+    const bool warp_has_keys =
+        (warp < kPvWarps ? 16 * warp < keys_a : keys_b > 0) && (__ballot_sync(0xffffffffu, valid_lo || valid_hi) != 0);
+    if (lane == 0) smem.warp_has_valid[warp] = warp_has_keys;
     if (warp_has_keys) {
       float score_part[4][4] = {};  // independent accumulators keep each MMA dependency chain short
 #pragma unroll
@@ -578,7 +618,7 @@ __global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h8_kernel(const __
         const uint32_t words_hi[4] = {k_hi.x, k_hi.y, k_hi.z, k_hi.w};
 #pragma unroll
         for (int i = 0; i < 4; ++i)
-          ptx::mma_m16n8k16_bf16(
+          ptx::mma_m16n8k16_kv(
               score_part[i],
               fp8_lo(words_lo[i]),
               fp8_lo(words_hi[i]),
@@ -592,7 +632,6 @@ __global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h8_kernel(const __
         score[e] = (score_part[0][e] + score_part[1][e]) + (score_part[2][e] + score_part[3][e]);
     }
     // score: [0] row_lo head 2t, [1] row_lo 2t+1, [2] row_hi 2t, [3] row_hi 2t+1 (t = lane_in_group).
-    const bool valid_lo = smem.row_valid[buffer][row_lo], valid_hi = smem.row_valid[buffer][row_hi];
     float logit[4];
     logit[0] = valid_lo ? score[0] * score_scale : kNegInf;
     logit[1] = valid_lo ? score[1] * score_scale : kNegInf;
@@ -622,30 +661,33 @@ __global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h8_kernel(const __
 #pragma unroll
       for (int w = 1; w < kWarps; ++w)
         tile_max = fmaxf(tile_max, smem.warp_max[w][head]);
-      const float new_max = fmaxf(run_max[c], tile_max);
+      const float new_max = tile == 0 ? tile_max : fmaxf(run_max[c], tile_max);
       const float exp_ref = new_max == kNegInf ? 0.f : new_max;
-      alpha[c] = exp2f(run_max[c] - exp_ref);  // exp2(-inf) = 0
+      alpha[c] = tile == 0 ? 0.f : exp2f(run_max[c] - exp_ref);  // exp2(-inf) = 0
       const float p_lo = exp2f(logit[c] - exp_ref), p_hi = exp2f(logit[2 + c] - exp_ref);
-      smem.probs[head][row_lo] = __bfloat16_as_ushort(__float2bfloat16_rn(p_lo));
-      smem.probs[head][row_hi] = __bfloat16_as_ushort(__float2bfloat16_rn(p_hi));
+      smem.probs[head][row_lo] = ptx::float_to_prob_u16(p_lo);
+      smem.probs[head][row_hi] = ptx::float_to_prob_u16(p_hi);
       // Running sums stay per lane (alpha is the same in every lane); summed after the loop.
-      run_sum[c] = run_sum[c] * alpha[c] + (p_lo + p_hi);
+      run_sum[c] = tile == 0 ? (p_lo + p_hi) : (run_sum[c] * alpha[c] + (p_lo + p_hi));
       run_max[c] = new_max;
     }
     __syncthreads();  // P visible to every warp
 
     // ---- P.V: O^T += V^T P^T for this warp's 64 output dims (warps 0..7) ----
+    if (tile > 0) {
 #pragma unroll
-    for (int m = 0; m < 4; ++m) {
-      out_acc[m][0] *= alpha[0];
-      out_acc[m][1] *= alpha[1];
-      out_acc[m][2] *= alpha[0];
-      out_acc[m][3] *= alpha[1];
+      for (int m = 0; m < 4; ++m) {
+        out_acc[m][0] *= alpha[0];
+        out_acc[m][1] *= alpha[1];
+        out_acc[m][2] *= alpha[0];
+        out_acc[m][3] *= alpha[1];
+      }
     }
-    // Rows without a key are zero with P = 0: no per-k-step skip.
+    // Skip 16-row slices whose keys are all masked (including empty bank-B on single-bank layers).
     if (warp < kPvWarps)
 #pragma unroll
       for (int k_step = 0; k_step < kTileRows / 16; ++k_step) {  // 16 tile rows per MMA
+        if (!smem.warp_has_valid[k_step]) continue;
         const int row0 = 16 * k_step;
         // B = P^T: rows (row0 + 2t, +1) and (row0 + 2t + 8, +9) of head lane_group.
         const uint32_t p_frag0 = *reinterpret_cast<const uint32_t*>(&smem.probs[lane_group][row0 + 2 * lane_in_group]);
@@ -666,9 +708,9 @@ __global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h8_kernel(const __
           // fp8_lo gives dim d over rows (r, r+1), fp8_hi dim d+1.
           const uint32_t d01_r01 = __byte_perm(v_r0, v_r1, 0x5140), d01_r89 = __byte_perm(v_r8, v_r9, 0x5140);
           const uint32_t d23_r01 = __byte_perm(v_r0, v_r1, 0x7362), d23_r89 = __byte_perm(v_r8, v_r9, 0x7362);
-          ptx::mma_m16n8k16_bf16(
+          ptx::mma_m16n8k16_kv(
               out_acc[2 * j], fp8_lo(d01_r01), fp8_hi(d01_r01), fp8_lo(d01_r89), fp8_hi(d01_r89), p_frag0, p_frag1);
-          ptx::mma_m16n8k16_bf16(
+          ptx::mma_m16n8k16_kv(
               out_acc[2 * j + 1], fp8_lo(d23_r01), fp8_hi(d23_r01), fp8_lo(d23_r89), fp8_hi(d23_r89), p_frag0, p_frag1);
         }
       }
@@ -715,6 +757,7 @@ __global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h8_kernel(const __
     cta.broadcast_max_sum(head_a, make_float4(run_max[0], sum_a, run_max[1], sum_b));
   }
   cta.merge_and_store();
+  device::PDLTriggerSecondary<true>();
 }
 
 /// \brief 16 heads per group: S = Q K^T and O = P V, the heads as the MMA's M.
@@ -741,6 +784,7 @@ __global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h16_kernel(const _
   uint4(*q_a_frag)[32] = reinterpret_cast<uint4(*)[32]>(&smem.q_frag[0][0]);
 
   cta.init_barriers();
+  device::PDLWaitPrimary<true>();
   cta.stage_query();
   if (cta.num_tiles > 0) cta.issue_tile(0);
 
@@ -762,7 +806,7 @@ __global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h16_kernel(const _
         const int k_step = 4 * (dim >> 6) + ((dim >> 2) & 3);
         const int dst_lane_in_group = (dim >> 4) & 3, hi_slot = (dim >> 1) & 1, upper_head = head >> 3;
         q_frag_words[(k_step * 32 + 4 * (head & 7) + dst_lane_in_group) * 4 + 2 * hi_slot + upper_head] =
-            *reinterpret_cast<const uint32_t*>(&smem.q_staging[head][dim]);
+            ptx::bf16x2_to_mma_x2(*reinterpret_cast<const uint32_t*>(&smem.q_staging[head][dim]));
       }
     }
   }
@@ -772,7 +816,7 @@ __global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h16_kernel(const _
   // that lane_group); run_sum covers only this warp's keys until the end.
   float run_max[2] = {kNegInf, kNegInf}, run_sum[2] = {0.f, 0.f};
   float out_acc[8][4] = {};  // N-tile 4q + j: dims 64 warp + 32q + 4x + j for column x
-  bf16_t* probs_bf16 = reinterpret_cast<bf16_t*>(&smem.probs[0][0]);
+  uint16_t* probs_u16 = &smem.probs[0][0];
 
   for (int tile = 0; tile < cta.num_tiles; ++tile) {
     const int keys_a = cta.bank_a_keys(tile), keys_b = cta.bank_b_keys(tile);
@@ -791,7 +835,9 @@ __global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h16_kernel(const _
     // Rows 4 apart per 16-byte load phase, as in the 8-head kernel: column 2t of N-tile nt is
     // then row 16 warp + 8 nt + t and column 2t + 1 is that row + 4.
     const int row_lo = 16 * warp + ((lane_group >> 1) | ((lane_group & 1) << 2)), row_hi = row_lo + 8;
-    const bool warp_has_keys = warp < kPvWarps ? 16 * warp < keys_a : keys_b > 0;
+    const bool warp_has_keys = (warp < kPvWarps ? 16 * warp < keys_a : keys_b > 0) &&
+                               (__ballot_sync(0xffffffffu, lane < 16 && smem.row_valid[buffer][16 * warp + lane]) != 0);
+    if (lane == 0) smem.warp_has_valid[warp] = warp_has_keys;
     if (warp_has_keys) {
       float score_part[2][2][4] = {};  // [nt][i & 1]: two independent chains per N-tile
 #pragma unroll
@@ -803,10 +849,8 @@ __global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h16_kernel(const _
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
           const uint4 qv = q_a_frag[4 * J + i][lane];
-          ptx::mma_m16n8k16_bf16(
-              score_part[0][i & 1], qv.x, qv.y, qv.z, qv.w, fp8_lo(words_lo[i]), fp8_hi(words_lo[i]));
-          ptx::mma_m16n8k16_bf16(
-              score_part[1][i & 1], qv.x, qv.y, qv.z, qv.w, fp8_lo(words_hi[i]), fp8_hi(words_hi[i]));
+          ptx::mma_m16n8k16_kv(score_part[0][i & 1], qv.x, qv.y, qv.z, qv.w, fp8_lo(words_lo[i]), fp8_hi(words_lo[i]));
+          ptx::mma_m16n8k16_kv(score_part[1][i & 1], qv.x, qv.y, qv.z, qv.w, fp8_lo(words_hi[i]), fp8_hi(words_hi[i]));
         }
       }
 #pragma unroll
@@ -858,8 +902,8 @@ __global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h16_kernel(const _
       for (int nt = 0; nt < 2; ++nt) {
         const float p0 = exp2f(logit[nt][2 * c] - exp_ref), p1 = exp2f(logit[nt][2 * c + 1] - exp_ref);
         p_sum += p0 + p1;
-        probs_bf16[head * kProbStride + 16 * warp + 8 * nt + lane_in_group] = __float2bfloat16_rn(p0);
-        probs_bf16[head * kProbStride + 16 * warp + 8 * nt + lane_in_group + 4] = __float2bfloat16_rn(p1);
+        probs_u16[head * kProbStride + 16 * warp + 8 * nt + lane_in_group] = ptx::float_to_prob_u16(p0);
+        probs_u16[head * kProbStride + 16 * warp + 8 * nt + lane_in_group + 4] = ptx::float_to_prob_u16(p1);
       }
 #pragma unroll
       for (int offset = 1; offset < 4; offset <<= 1)
@@ -877,11 +921,12 @@ __global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h16_kernel(const _
       out_acc[m][2] *= alpha[1];
       out_acc[m][3] *= alpha[1];
     }
-    const uint32_t probs_addr = device::ptx::to_shared(probs_bf16) + 2 * ((lane & 15) * kProbStride + 8 * (lane >> 4));
-    // Rows without a key are zero with P = 0: no per-k-step skip.
+    const uint32_t probs_addr = device::ptx::to_shared(probs_u16) + 2 * ((lane & 15) * kProbStride + 8 * (lane >> 4));
+    // Skip 16-row slices whose keys are all masked (including empty bank-B on single-bank layers).
     if (warp < kPvWarps)
 #pragma unroll
       for (int k_step = 0; k_step < kTileRows / 16; ++k_step) {
+        if (!smem.warp_has_valid[k_step]) continue;
         const int row0 = 16 * k_step;
         uint32_t a0, a1, a2, a3;
         ptx::ldmatrix_x4(probs_addr + 2 * row0, a0, a1, a2, a3);
@@ -898,10 +943,10 @@ __global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h16_kernel(const _
           // fp8_lo feeds N-tile j, fp8_hi N-tile j + 1.
           const uint32_t d01_r01 = __byte_perm(v_r0, v_r1, 0x5140), d01_r89 = __byte_perm(v_r8, v_r9, 0x5140);
           const uint32_t d23_r01 = __byte_perm(v_r0, v_r1, 0x7362), d23_r89 = __byte_perm(v_r8, v_r9, 0x7362);
-          ptx::mma_m16n8k16_bf16(out_acc[4 * q + 0], a0, a1, a2, a3, fp8_lo(d01_r01), fp8_lo(d01_r89));
-          ptx::mma_m16n8k16_bf16(out_acc[4 * q + 1], a0, a1, a2, a3, fp8_hi(d01_r01), fp8_hi(d01_r89));
-          ptx::mma_m16n8k16_bf16(out_acc[4 * q + 2], a0, a1, a2, a3, fp8_lo(d23_r01), fp8_lo(d23_r89));
-          ptx::mma_m16n8k16_bf16(out_acc[4 * q + 3], a0, a1, a2, a3, fp8_hi(d23_r01), fp8_hi(d23_r89));
+          ptx::mma_m16n8k16_kv(out_acc[4 * q + 0], a0, a1, a2, a3, fp8_lo(d01_r01), fp8_lo(d01_r89));
+          ptx::mma_m16n8k16_kv(out_acc[4 * q + 1], a0, a1, a2, a3, fp8_hi(d01_r01), fp8_hi(d01_r89));
+          ptx::mma_m16n8k16_kv(out_acc[4 * q + 2], a0, a1, a2, a3, fp8_lo(d23_r01), fp8_lo(d23_r89));
+          ptx::mma_m16n8k16_kv(out_acc[4 * q + 3], a0, a1, a2, a3, fp8_hi(d23_r01), fp8_hi(d23_r89));
         }
       }
   }
@@ -948,6 +993,7 @@ __global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h16_kernel(const _
     }
   }
   cta.merge_and_store();
+  device::PDLTriggerSecondary<true>();
 }
 
 }  // namespace device::glm_loop_fp8_decode
@@ -1106,7 +1152,7 @@ struct GlmLoopFp8SparseDecode {
       });
     }
     LaunchKernel(dim3{kCluster, 1, static_cast<uint32_t>(z)}, d::kThreads, device, kSmemBytes)
-        .config({.cluster_dim = dim3{kCluster}})(kKernel, params);
+        .config({.use_pdl = true, .cluster_dim = dim3{kCluster}})(kKernel, params);
   }
 };
 

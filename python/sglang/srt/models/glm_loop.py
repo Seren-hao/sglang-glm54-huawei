@@ -531,6 +531,10 @@ class GlmLoopDecoderLayer(Glm5NextDecoderLayer):
             and get_parallel().attn_dp_size == 1
             and (mode.is_decode_or_idle() or mode.is_target_verify())
         ):
+            from sglang.kernels.ops.elementwise.glm_loop_region_entry import (
+                can_use_glm_loop_region_entry,
+                glm_loop_region_entry,
+            )
             from sglang.srt.batch_invariant_ops.batch_invariant_ops import (
                 is_batch_invariant_mode_enabled,
             )
@@ -578,6 +582,35 @@ class GlmLoopDecoderLayer(Glm5NextDecoderLayer):
                     exported_hidden = complete_owed(exported_hidden)
             else:
                 exported_hidden = complete_owed(exported_hidden)
+            do_blend = self.layer_id != layout.first_cycle_start
+            do_gate = self.layer_id < layout.first_coda_slot
+            cycle_input = state.cycle_input if do_blend else None
+            beta_in = state.beta if do_blend else None
+            gate = (
+                self.loop_damp_gates[layout.cycle_index(self.layer_id)]
+                if do_gate
+                else None
+            )
+            gate_w = gate.weight if gate is not None else None
+            gate_b = gate.bias if gate is not None else None
+            if (
+                exported_hidden.shape[0] <= 16
+                and not is_batch_invariant_mode_enabled()
+                and can_use_glm_loop_region_entry(
+                    exported_hidden, residual, cycle_input, beta_in, gate_w, gate_b
+                )
+            ):
+                next_hidden, cycle_input_out, beta_out = glm_loop_region_entry(
+                    exported_hidden,
+                    residual=residual,
+                    cycle_input=cycle_input,
+                    beta_in=beta_in,
+                    gate_w=gate_w,
+                    gate_b=gate_b,
+                )
+                state.cycle_input = cycle_input_out
+                state.beta = beta_out
+                return residual_batch.set_written(next_hidden, forward_batch)
             if residual is not None:
                 exported_hidden = exported_hidden + residual
             hidden_states = stream.write(exported_hidden)

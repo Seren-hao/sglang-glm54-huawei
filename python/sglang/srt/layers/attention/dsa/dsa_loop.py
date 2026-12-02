@@ -35,6 +35,9 @@ from typing import TYPE_CHECKING, Dict, Optional
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsa.dsa_prefill_cuda_graph import (
+    _is_in_piecewise_or_breakable_cuda_graph,
+)
 from sglang.srt.layers.cp.utils import cp_shard_position_ids, is_cp_active
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
@@ -397,6 +400,57 @@ def run_split_prep(
         skip_loc=w.reserved_skip_index,
     )
     return q_pe_rotated
+
+
+def run_split_prep_with_wuk_bmm(
+    backend,
+    *,
+    layer: RadixAttention,
+    forward_batch: ForwardBatch,
+    q_nope: torch.Tensor,
+    w_kc: torch.Tensor,
+    q_pe: torch.Tensor,
+    k_nope: torch.Tensor,
+    k_pe: torch.Tensor,
+    rotary_emb,
+    positions: torch.Tensor,
+) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+    """Run W_UK small-M BF16 BMM and GLM LoopLM decode prep in one fused launch.
+
+    Returns ``(q_nope_out, q_pe_rotated)``, or None when the KV store does not resolve
+    to one plain e4m3 row scatter (leaving nothing written).
+    """
+    from sglang.kernels.ops.gemm.bf16_bmm_small_m import (
+        bf16_bmm_small_m_with_decode_prep,
+    )
+
+    rows = k_nope.shape[0]
+    w = _plain_row_write(
+        backend,
+        layer=layer,
+        forward_batch=forward_batch,
+        rows=rows,
+        nope_dim=512,
+        rope_dim=64,
+        device=k_nope.device,
+    )
+    if w is None or w.kv_buffer.shape[-1] < 576:
+        return None
+    q_pe_rotated = torch.empty(q_pe.shape, dtype=q_pe.dtype, device=q_pe.device)
+    q_nope_out = bf16_bmm_small_m_with_decode_prep(
+        q_nope,
+        w_kc,
+        kv_buffer=w.kv_buffer,
+        loc=w.loc,
+        k_nope=k_nope.reshape(rows, -1),
+        k_rope=k_pe.reshape(rows, -1),
+        q_rope=q_pe,
+        q_out=q_pe_rotated,
+        rotary_emb=rotary_emb,
+        positions=positions,
+        skip_loc=w.reserved_skip_index,
+    )
+    return q_nope_out, q_pe_rotated
 
 
 @functools.cache
@@ -1069,6 +1123,22 @@ def kv_write_loc(backend, *, layer: RadixAttention, loc: KVWriteLoc):
         )
         return replace(loc, window_locs={**(loc.window_locs or {}), **window_locs})
     pool = backend.token_to_kv_pool
+    metadata = getattr(backend, "forward_metadata", None)
+    if (
+        metadata is not None
+        and torch.cuda.is_current_stream_capturing()
+        and not _is_in_piecewise_or_breakable_cuda_graph()
+        and getattr(metadata, "window_locs_src", None) is loc.loc
+        and metadata.window_locs is not None
+        and pool.WINDOW_SUB_POOL in metadata.window_locs
+    ):
+        return replace(
+            loc,
+            window_locs={
+                **(loc.window_locs or {}),
+                pool.WINDOW_SUB_POOL: metadata.window_locs[pool.WINDOW_SUB_POOL],
+            },
+        )
     return replace(
         loc,
         window_locs={
@@ -1187,6 +1257,56 @@ def _current_bank_window(
     ):
         return shared.slots, shared.valid_rows, shared.lengths
     window = layer.loop_window
+    mode = forward_batch.forward_mode
+    runner_ids = backend.runner_ids
+    if (
+        (mode.is_decode_or_idle() or mode.is_target_verify())
+        and not is_cp_active(forward_batch)
+        and (runner_ids is None or not runner_ids.is_translating)
+    ):
+        tokens_per_req = (
+            forward_batch.spec_info.draft_token_num if mode.is_target_verify() else 1
+        )
+        in_window = _in_window_pool(backend, layer)
+        full_to_swa_map = (
+            getattr(backend.token_to_kv_pool, "full_to_swa_index_mapping", None)
+            if in_window
+            else None
+        )
+        if tokens_per_req > 0 and (not in_window or full_to_swa_map is not None):
+            from sglang.kernels.ops.attention.glm_loop_swa_window import (
+                build_glm_loop_swa_window,
+                can_use_glm_loop_swa_window,
+            )
+
+            if can_use_glm_loop_swa_window(
+                req_to_token=backend.req_to_token_pool.req_to_token,
+                req_pool_indices=forward_batch.req_pool_indices,
+                positions=forward_batch.positions,
+                out_cache_loc=forward_batch.out_cache_loc,
+                dtype=dtype,
+                full_to_swa_map=full_to_swa_map,
+            ):
+                slots, valid_rows, lengths = build_glm_loop_swa_window(
+                    req_to_token=backend.req_to_token_pool.req_to_token,
+                    req_pool_indices=forward_batch.req_pool_indices,
+                    positions=forward_batch.positions,
+                    out_cache_loc=forward_batch.out_cache_loc,
+                    num_rows=num_rows,
+                    window=window,
+                    tokens_per_req=tokens_per_req,
+                    dtype=dtype,
+                    leading_in_range=leading_in_range,
+                    full_to_swa_map=full_to_swa_map,
+                )
+                if shared is not None:
+                    shared.slots, shared.valid_rows, shared.lengths = (
+                        slots,
+                        valid_rows,
+                        lengths,
+                    )
+                    shared.leading_in_range = leading_in_range
+                return slots, valid_rows, lengths
     valid_rows = valid_query_rows(forward_batch, num_rows)
     positions = _padded_positions(
         local_query_rows(forward_batch, forward_batch.positions), num_rows

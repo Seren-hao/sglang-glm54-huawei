@@ -249,7 +249,14 @@ struct FusedKIndexerNormRopeStoreParams {
   float eps;
 };
 
-template <typename DType, typename PosT, bool kUsePDL, int32_t kPageBits, bool kHadamard, bool kNeoxStyle>
+template <
+    typename DType,
+    typename PosT,
+    bool kUsePDL,
+    int32_t kPageBits,
+    bool kHadamard,
+    bool kNeoxStyle,
+    bool kPow2Scale>
 K_INDEXER_KERNEL void fused_k_indexer_norm_rope_store(const __grid_constant__ FusedKIndexerNormRopeStoreParams params) {
   using namespace device;
 
@@ -349,7 +356,12 @@ K_INDEXER_KERNEL void fused_k_indexer_norm_rope_store(const __grid_constant__ Fu
   for (int i = 1; i < kVecSize; ++i)
     local_max = math::max(local_max, math::abs(data[i]));
   const auto abs_max = warp::reduce_max(local_max);
-  const auto scale = fmaxf(1e-4f, abs_max) / math::FP8_E4M3_MAX;
+  auto scale = fmaxf(1e-4f, abs_max) / math::FP8_E4M3_MAX;
+  if constexpr (kPow2Scale) {
+    // round up to a power of two: the MX MQA logits kernel reads it as four UE8M0 bytes
+    const uint32_t bits = __float_as_uint(scale);
+    scale = __uint_as_float(((bits >> 23) + ((bits & 0x7fffffu) != 0)) << 23);
+  }
   const auto inv_scale = 1.0f / scale;
 
   const auto index = static_cast<const int64_t*>(params.indices)[work_id];
@@ -366,7 +378,13 @@ K_INDEXER_KERNEL void fused_k_indexer_norm_rope_store(const __grid_constant__ Fu
   if (lane_id == 0) *reinterpret_cast<float*>(scale_ptr) = scale;
 }
 
-template <typename DType, bool kUsePDL, uint32_t kPageSize, bool kHadamard = false, bool kNeoxStyle = false>
+template <
+    typename DType,
+    bool kUsePDL,
+    uint32_t kPageSize,
+    bool kHadamard = false,
+    bool kNeoxStyle = false,
+    bool kPow2Scale = false>
 struct FusedKIndexerNormRopeStoreKernel {
   static constexpr int32_t kPageBits = std::countr_zero(kPageSize);
   static constexpr int64_t kPageBytes = 132ll * kPageSize;
@@ -374,7 +392,7 @@ struct FusedKIndexerNormRopeStoreKernel {
 
   template <typename PosT>
   static constexpr auto kernel =
-      fused_k_indexer_norm_rope_store<DType, PosT, kUsePDL, kPageBits, kHadamard, kNeoxStyle>;
+      fused_k_indexer_norm_rope_store<DType, PosT, kUsePDL, kPageBits, kHadamard, kNeoxStyle, kPow2Scale>;
 
   static void forward(
       const tvm::ffi::TensorView k_input,

@@ -182,6 +182,38 @@ def test_dispatch_runs_the_fused_kernel_only_for_fp8():
     torch.testing.assert_close(split_k.float(), ref, atol=5e-4, rtol=0)
 
 
+@pytest.mark.parametrize("heads", [8, 16])
+@pytest.mark.parametrize("dual", [False, True])
+def test_pdl_and_empty_warp_skip_match_reference_under_cuda_graph(heads, dual):
+    """PDL launch and empty-warp skipping stay exact with sparse/half-masked indices in CUDA graph."""
+    gen = torch.Generator(device="cuda").manual_seed(70 + heads + int(dual))
+    call = _call(rows=4, heads=heads, dual=dual, gen=gen)
+    # Mask the upper half of bank A so half of cluster ranks have all-empty warps.
+    call["idx_a"][:, TOPK // 2 :] = -1
+    if dual:
+        call["idx_b"][:, WINDOW // 2 :] = -1
+    ref = _reference(call)
+    out = torch.empty(4, heads, D_LATENT, dtype=torch.bfloat16, device="cuda")
+
+    def run_once():
+        # Write q_rope immediately before sparse decode to exercise PDL ordering.
+        call["q_rope"].mul_(1.0)
+        sparse_mla_decode_fp8(num_heads=heads, sm_scale=SM_SCALE, out=out, **call)
+
+    run_once()
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        run_once()
+    g.replay()
+    torch.cuda.synchronize()
+    first = out.clone()
+    g.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out, first)
+    torch.testing.assert_close(out.float(), ref, atol=5e-4, rtol=0)
+
+
 if __name__ == "__main__":
     import sys
 

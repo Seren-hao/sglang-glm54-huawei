@@ -287,6 +287,38 @@ benchmark seed:
 Full gsm8k with the checkpoint's sampling scores 95.5% with MegaMoE and the
 recorded placement.
 
+`SGLANG_DSA_INDEXER_MX_LOGITS=1` (off by default) scores the prefill indexer
+with DeepGEMM's MX kernel, `fp8_fp4_mqa_logits`, in place of `fp8_mqa_logits`.
+The MX kernel takes UE8M0 scales (one power-of-two byte per 32 values) and
+writes bf16 logits. The index K cache keeps its layout: the K store rounds each
+token's scale up to a power of two, which the prefill kernel reads as four
+UE8M0 bytes and decode reads as before. The cache keeps one scale per token
+rather than one per 32 values for two reasons. The indexer's Hadamard rotation
+spreads each key's values evenly over its 128 dimensions, so four per-32 scales
+would be nearly equal: on real indexer inputs, per-32 Q and K scales select the
+same top-2048 keys as this encoding (recall within 0.0003). Per-32 K scales
+would also move decode to DeepGEMM's MX paged kernel, which on one B300 is 2-14%
+slower than the current one at up to 8 requests per rank. On one B300 an indexer layer's scoring
+takes 104.7 in place of 133.1 us for an 8192-token prompt and 24.6 in place of
+29.7 ms for a 122880-token one. It needs sgl-deep-gemm 0.2.9 and does not
+support `--dcp-size > 1`. Measured with an MXFP8 checkpoint on the DEP8
+configuration above with `--moe-runner-backend megamoe`,
+`SGLANG_OPT_DEEPGEMM_MEGA_MOE_MXFP8_LAYOUT=1`,
+`SGLANG_USE_EP_FP8_BLOCK_DECODE_MOE=1`, `--cuda-graph-max-bs-decode 8` and
+`SGLANG_SIMULATE_ACC_LEN=2`, 32 requests at a time, two runs each:
+
+| | Default | `SGLANG_DSA_INDEXER_MX_LOGITS=1` |
+| --- | --- | --- |
+| 122880 in / 2048 out: output throughput | 788 / 787 tok/s | 797 / 797 tok/s |
+| 122880 in / 2048 out: mean time to first token | 34.70 / 34.96 s | 34.03 / 34.05 s |
+| 8192 in / 1024 out: output throughput | 1,753 / 1,748 tok/s | 1,764 / 1,743 tok/s |
+| 8192 in / 1024 out: mean time to first token | 3.27 / 3.28 s | 3.30 / 3.29 s |
+
+The KV pool is unchanged. With 8192-token prompts the time to first token is
+slightly longer although the kernel is faster; this has not been profiled. Full
+gsm8k with the checkpoint's sampling scores 97.5% either way, and RULER2 at 64K
+(600 problems, greedy, no thinking) 97.1% against 96.1% (one run each).
+
 GLM Loop skips autotuning the fixed TRTLLM MLA tactic, whose synthetic
 profiling buckets can exceed the LSE workspace. MoE autotuning remains enabled.
 

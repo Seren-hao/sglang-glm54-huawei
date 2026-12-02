@@ -1406,5 +1406,89 @@ class TestLoopHiSparsePrefixSlots(CustomTestCase):
         self.assertEqual(swapped_in_layers, [4, 5])
 
 
+class TestInGraphStaticSwaWindowLocs(CustomTestCase):
+    def test_in_graph_static_swa_translation_only_active_during_capture(self):
+        from sglang.srt.layers.attention.dsa import dsa_loop
+        from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
+        from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+
+        class _StaticPool:
+            WINDOW_SUB_POOL = "window_128"
+
+            def __init__(self):
+                self.full_to_swa_index_mapping = torch.tensor([0, 11, 22, 33, 44])
+                self.calls = 0
+
+            def translate_loc_from_full_to_swa(self, kv_indices: torch.Tensor):
+                self.calls += 1
+                return self.full_to_swa_index_mapping[kv_indices]
+
+        pool = _StaticPool()
+        backend = object.__new__(DeepseekSparseAttnBackend)
+        backend._is_multistep_draft = False
+        backend.runner_ids = None
+        backend.token_to_kv_pool = pool
+        backend.forward_metadata = SimpleNamespace(
+            window_locs=None, window_locs_src=None
+        )
+
+        out_loc = torch.tensor([1, 3, 2, 4])
+        fb = SimpleNamespace(out_cache_loc=out_loc)
+        layer = SimpleNamespace(layer_id=8)
+        fake_kv_layers = SimpleNamespace(plays=lambda layer_id, kind: True)
+
+        # During CUDA graph capture, translate runs once in init_forward_metadata_in_graph
+        # and every SWA layer reuses the graph-captured tensor.
+        with (
+            patch.object(DeepseekSparseAttnBackend, "kv_layers", new=fake_kv_layers),
+            patch("torch.cuda.is_current_stream_capturing", return_value=True),
+        ):
+            backend.init_forward_metadata_in_graph(fb)
+            self.assertEqual(pool.calls, 1)
+            r1 = dsa_loop.kv_write_loc(backend, layer=layer, loc=KVWriteLoc(out_loc))
+            r2 = dsa_loop.kv_write_loc(backend, layer=layer, loc=KVWriteLoc(out_loc))
+            self.assertEqual(pool.calls, 1)
+            self.assertTrue(
+                torch.equal(
+                    r1.window_locs["window_128"], torch.tensor([11, 33, 22, 44])
+                )
+            )
+            self.assertIs(r1.window_locs["window_128"], r2.window_locs["window_128"])
+            # Distinct tensor falls back to direct translation.
+            other = torch.tensor([4, 2, 1, 3])
+            r_other = dsa_loop.kv_write_loc(backend, layer=layer, loc=KVWriteLoc(other))
+            self.assertEqual(pool.calls, 2)
+            self.assertTrue(
+                torch.equal(
+                    r_other.window_locs["window_128"], torch.tensor([44, 22, 11, 33])
+                )
+            )
+
+        # Outside capture (eager / post-capture), cached window_locs is never reused.
+        with (
+            patch.object(DeepseekSparseAttnBackend, "kv_layers", new=fake_kv_layers),
+            patch("torch.cuda.is_current_stream_capturing", return_value=False),
+        ):
+            out_loc.copy_(torch.tensor([2, 4, 1, 3]))
+            r_eager = dsa_loop.kv_write_loc(
+                backend, layer=layer, loc=KVWriteLoc(out_loc)
+            )
+            self.assertEqual(pool.calls, 3)
+            self.assertTrue(
+                torch.equal(
+                    r_eager.window_locs["window_128"], torch.tensor([22, 44, 11, 33])
+                )
+            )
+
+        # Multistep draft backend never populates static SWA window_locs.
+        backend._is_multistep_draft = True
+        backend.forward_metadata = SimpleNamespace(
+            window_locs=None, window_locs_src=None
+        )
+        with patch("torch.cuda.is_current_stream_capturing", return_value=True):
+            backend.init_forward_metadata_in_graph(fb)
+            self.assertIsNone(backend.forward_metadata.window_locs)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

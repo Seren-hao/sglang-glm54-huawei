@@ -178,9 +178,9 @@ class DSATopKBackend(Enum):
             and (packed_extend_topk or not attn_metadata.prefill_cp_sharded)
             and 0 < topk <= 2048
             and lengths.shape[0] == logits.shape[0]
-            and logits.dtype == torch.float32
+            and logits.dtype in (torch.float32, torch.bfloat16)
             and logits.stride(1) == 1
-            and logits.stride(0) % 4 == 0
+            and logits.stride(0) * logits.element_size() % 16 == 0
             and row_starts is not None
             and row_to_batch is not None
             and row_to_batch.shape[0] == logits.shape[0]
@@ -435,11 +435,11 @@ def _topk_transform_v2_packed(
 
     num_rows = logits.shape[0]
     assert (
-        logits.dtype == torch.float32
+        logits.dtype in (torch.float32, torch.bfloat16)
         and logits.stride(1) == 1
-        and logits.stride(0) % 4 == 0
+        and logits.stride(0) * logits.element_size() % 16 == 0
     ), (
-        f"v2 top-k expects fp32 scores with unit row stride and 16B-aligned score_stride, got {logits.dtype=} {logits.stride()=}"
+        f"v2 top-k expects fp32 or bf16 scores with unit row stride and 16B-aligned score_stride, got {logits.dtype=} {logits.stride()=}"
     )
     assert 0 < topk <= 2048, f"v2 top-k supports 0 < topk <= 2048, got {topk=}"
 

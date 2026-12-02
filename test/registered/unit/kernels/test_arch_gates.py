@@ -11,8 +11,17 @@ import sglang.kernels.arch as arch_module
 from sglang.kernels.arch._cuda import CudaArch
 from sglang.kernels.arch._hip import HipArch
 from sglang.kernels.arch.base import DeviceArch
-from sglang.kernels.ops.attention import inkling2_decode_attention_sm90
-from sglang.kernels.ops.gemm import bf16_fp32, hopper_bf16_gemv
+from sglang.kernels.ops.attention import (
+    glm_loop_swa_window,
+    inkling2_decode_attention_sm90,
+)
+from sglang.kernels.ops.elementwise import glm_loop_region_entry
+from sglang.kernels.ops.gemm import (
+    bf16_bmm_small_m,
+    bf16_fp32,
+    bf16_gemv_small_m,
+    hopper_bf16_gemv,
+)
 from sglang.kernels.ops.moe import inkling2_moe_lowm_sm120
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -151,6 +160,150 @@ def test_inkling2_low_m_moe_is_family_12_only(fake_arch, arch, expected):
         device=torch.device("cuda"),
     )
     assert usable is expected
+
+
+class _FakeTensor:
+    def __init__(
+        self,
+        shape: tuple[int, ...],
+        *,
+        dtype: torch.dtype,
+        device: torch.device,
+        strides: tuple[int, ...] | None = None,
+        data_ptr: int = 1024,
+        contiguous: bool = True,
+    ):
+        self.shape = shape
+        self.ndim = len(shape)
+        self.dtype = dtype
+        self.device = device
+        self.is_cuda = device.type == "cuda"
+        if strides is None:
+            s: list[int] = []
+            acc = 1
+            for dim in reversed(shape):
+                s.append(acc)
+                acc *= dim
+            strides = tuple(reversed(s))
+        self._strides = strides
+        self._data_ptr = data_ptr
+        self._contiguous = contiguous
+
+    def stride(self, dim: int) -> int:
+        return self._strides[dim]
+
+    def data_ptr(self) -> int:
+        return self._data_ptr
+
+    def is_contiguous(self) -> bool:
+        return self._contiguous
+
+
+_CUDA_RUNTIMES = {
+    "sm80": ("12.8", None, True, (8, 0), torch.device("cuda:0")),
+    "sm89": ("12.8", None, True, (8, 9), torch.device("cuda:0")),
+    "hip": (None, "6.2", True, (9, 5), torch.device("cuda:0")),
+    "cpu_tensor": ("12.8", None, True, (10, 0), torch.device("cpu")),
+    "sm90": ("12.8", None, True, (9, 0), torch.device("cuda:0")),
+    "sm90_unindexed": ("12.8", None, True, (9, 0), torch.device("cuda")),
+    "sm100": ("12.8", None, True, (10, 0), torch.device("cuda:0")),
+    "sm103": ("13.0", None, True, (10, 3), torch.device("cuda:0")),
+}
+
+
+def _install_cuda_runtime(monkeypatch, name: str) -> torch.device:
+    cuda_ver, hip_ver, avail, cap, dev = _CUDA_RUNTIMES[name]
+    monkeypatch.setattr(torch.version, "cuda", cuda_ver)
+    monkeypatch.setattr(torch.version, "hip", hip_ver, raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: avail)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: cap)
+    return dev
+
+
+@pytest.mark.parametrize(
+    "runtime,expected",
+    [
+        ("sm80", False),
+        ("sm89", False),
+        ("hip", False),
+        ("cpu_tensor", False),
+        ("sm90", True),
+        ("sm90_unindexed", True),
+        ("sm100", True),
+        ("sm103", True),
+    ],
+)
+def test_glm_loop_small_m_selectors_require_cuda_sm90(monkeypatch, runtime, expected):
+    dev = _install_cuda_runtime(monkeypatch, runtime)
+
+    x_bmm = _FakeTensor((1, 8, 192), dtype=torch.bfloat16, device=dev)
+    w_bmm = _FakeTensor(
+        (8, 192, 512), dtype=torch.bfloat16, device=dev, strides=(98304, 1, 192)
+    )
+    assert bf16_bmm_small_m.can_use_bf16_bmm_small_m(x_bmm, w_bmm) is expected
+
+    hidden = _FakeTensor((4, 6144), dtype=torch.bfloat16, device=dev)
+    residual = _FakeTensor((4, 6144), dtype=torch.bfloat16, device=dev)
+    cycle_input = _FakeTensor((4, 6144), dtype=torch.bfloat16, device=dev)
+    beta_in = _FakeTensor((4, 1), dtype=torch.bfloat16, device=dev)
+    gate_w = _FakeTensor((1, 6144), dtype=torch.bfloat16, device=dev)
+    gate_b = _FakeTensor((1,), dtype=torch.bfloat16, device=dev)
+    assert (
+        glm_loop_region_entry.can_use_glm_loop_region_entry(
+            hidden, residual, cycle_input, beta_in, gate_w, gate_b
+        )
+        is expected
+    )
+
+    assert (
+        glm_loop_swa_window.can_use_glm_loop_swa_window(
+            req_to_token=_FakeTensor((16, 512), dtype=torch.int32, device=dev),
+            req_pool_indices=_FakeTensor((4,), dtype=torch.int32, device=dev),
+            positions=_FakeTensor((4,), dtype=torch.int64, device=dev),
+            out_cache_loc=_FakeTensor((4,), dtype=torch.int64, device=dev),
+            dtype=torch.int32,
+            full_to_swa_map=_FakeTensor((4097,), dtype=torch.int32, device=dev),
+        )
+        is expected
+    )
+
+
+def test_bf16_bmm_small_m_rejects_non_cuda_or_mismatched_weight_device(monkeypatch):
+    dev0 = _install_cuda_runtime(monkeypatch, "sm100")
+    x = _FakeTensor((1, 8, 192), dtype=torch.bfloat16, device=dev0)
+    w_cpu = _FakeTensor(
+        (8, 192, 512),
+        dtype=torch.bfloat16,
+        device=torch.device("cpu"),
+        strides=(98304, 1, 192),
+    )
+    w_other = _FakeTensor(
+        (8, 192, 512),
+        dtype=torch.bfloat16,
+        device=torch.device("cuda:1"),
+        strides=(98304, 1, 192),
+    )
+    assert not bf16_bmm_small_m.can_use_bf16_bmm_small_m(x, w_cpu)
+    assert not bf16_bmm_small_m.can_use_bf16_bmm_small_m(x, w_other)
+
+
+@pytest.mark.parametrize(
+    "runtime,expected",
+    [
+        ("sm80", False),
+        ("sm89", False),
+        ("hip", False),
+        ("cpu_tensor", False),
+        ("sm90", False),
+        ("sm100", True),
+        ("sm103", True),
+    ],
+)
+def test_bf16_gemv_small_m_requires_cuda_sm100(monkeypatch, runtime, expected):
+    dev = _install_cuda_runtime(monkeypatch, runtime)
+    x = _FakeTensor((1, 6144), dtype=torch.bfloat16, device=dev)
+    w = _FakeTensor((19360, 6144), dtype=torch.bfloat16, device=dev)
+    assert bf16_gemv_small_m.can_use_bf16_gemv_small_m(x, w) is expected
 
 
 if __name__ == "__main__":

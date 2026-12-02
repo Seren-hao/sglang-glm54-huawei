@@ -604,6 +604,36 @@ def use_bf16_indexer_logits() -> bool:
     return envs.SGLANG_DSA_INDEXER_BF16_LOGITS.get() and is_cuda()
 
 
+def use_mx_indexer_logits() -> bool:
+    return envs.SGLANG_DSA_INDEXER_MX_LOGITS.get() and is_cuda()
+
+
+def fp8_mqa_logits_mx(q_fp8, kv_fp8, weights, ks, ke, *, alloc_ctx=None):
+    """fp8_fp4_mqa_logits on today's indexer inputs: fp8 Q (its scale is in `weights`) gets unit UE8M0 scales, and
+    the K cache's power-of-two fp32 scale (SGLANG_DSA_INDEXER_MX_LOGITS) becomes its exponent byte for all 32-dim groups.
+    """
+    import deep_gemm
+
+    k_fp8, k_scale = kv_fp8
+    e = (k_scale.view(torch.int32) >> 23) & 0xFF
+    k_sf = e | (e << 8) | (e << 16) | (e << 24)
+    q_sf = torch.full(
+        q_fp8.shape[:2], 0x7F7F7F7F, dtype=torch.int32, device=q_fp8.device
+    )
+    num_kv = k_fp8.shape[0]
+    schedule_meta = deep_gemm.get_mqa_logits_metadata(ks, ke, num_kv, q_fp8.shape[1])
+    with alloc_ctx if alloc_ctx is not None else nullcontext():
+        return deep_gemm.fp8_fp4_mqa_logits(
+            (q_fp8, q_sf),
+            (k_fp8, k_sf),
+            weights.to(torch.bfloat16),
+            ks,
+            ke,
+            num_kv,
+            schedule_meta,
+        )
+
+
 def fp8_mqa_logits_bf16(q_fp8, kv_fp8, weights, ks, ke, *, alloc_ctx=None):
     import deep_gemm
 

@@ -1533,8 +1533,34 @@ class LogitsProcessor(nn.Module):
                 logits = tgemm.mm(hidden_states, lm_head.weight)
             else:
                 lhs = hidden_states.to(lm_head.weight.dtype)
-                if out is not None and out.dtype == lm_head.weight.dtype:
-                    logits = torch.matmul(lhs, lm_head.weight.T, out=out)
+                target_out = (
+                    out
+                    if (out is not None and out.dtype == lm_head.weight.dtype)
+                    else None
+                )
+                if (
+                    not self.do_tensor_parallel_all_gather_dp_attn
+                    and lhs.shape[0] == 1
+                    and lhs.is_cuda
+                    and lhs.dtype == torch.bfloat16
+                ):
+                    from sglang.kernels.ops.gemm.bf16_gemv_small_m import (
+                        bf16_gemv_small_m,
+                        can_use_bf16_gemv_small_m,
+                    )
+                    from sglang.srt.batch_invariant_ops.batch_invariant_ops import (
+                        is_batch_invariant_mode_enabled,
+                    )
+
+                    if (
+                        not is_batch_invariant_mode_enabled()
+                        and can_use_bf16_gemv_small_m(
+                            lhs, lm_head.weight, out=target_out
+                        )
+                    ):
+                        return bf16_gemv_small_m(lhs, lm_head.weight, out=target_out)
+                if target_out is not None:
+                    logits = torch.matmul(lhs, lm_head.weight.T, out=target_out)
                 else:
                     logits = torch.matmul(lhs, lm_head.weight.T)
         else:

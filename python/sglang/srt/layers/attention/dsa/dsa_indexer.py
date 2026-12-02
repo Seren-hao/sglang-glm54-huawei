@@ -54,6 +54,7 @@ from sglang.srt.layers.attention.dsa.paged_mqa_logits_backend import (
 from sglang.srt.layers.attention.dsa.utils import (
     aiter_can_use_preshuffle_paged_mqa,
     fp8_mqa_logits_bf16,
+    fp8_mqa_logits_mx,
     gfx950_fused_indexer_runtime_ok,
     gfx950_model_shape_supported,
     hadamard_preserved,
@@ -64,6 +65,7 @@ from sglang.srt.layers.attention.dsa.utils import (
     resolve_num_sms,
     resolve_paged_mqa_logits_metadata_fn,
     use_bf16_indexer_logits,
+    use_mx_indexer_logits,
 )
 from sglang.srt.layers.attention.graph_variants import DSA_DENSE
 from sglang.srt.layers.attention.mqa_logits_utils import (
@@ -1298,6 +1300,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     page_size,
                     hadamard=self.fused_indexer_hadamard,
                     neox_style=self.is_neox_style,
+                    pow2_scale=use_mx_indexer_logits(),
                 )
             return
 
@@ -1488,6 +1491,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         alloc_ctx=None,
     ) -> torch.Tensor:
         q_padded, w_padded, _ = self._pad_heads_for_deep_gemm(q_fp8, weights)
+        if use_mx_indexer_logits():
+            return fp8_mqa_logits_mx(
+                q_padded, kv_fp8, w_padded, ks, ke, alloc_ctx=alloc_ctx
+            )
         if use_bf16_indexer_logits():
             return fp8_mqa_logits_bf16(
                 q_padded, kv_fp8, w_padded, ks, ke, alloc_ctx=alloc_ctx
@@ -2089,7 +2096,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
             k_scale = k_scale.view(torch.float32).squeeze(-1)
             kv_fp8 = (k_fp8, k_scale)
-        bf16_logits = use_bf16_indexer_logits()
+        mx_logits = use_mx_indexer_logits()
+        bf16_logits = use_bf16_indexer_logits() or mx_logits
+        # MX logits are compressed: row i's column j is key ks[i] + j, so masks and top-k take zero row starts
+        logits_ks = torch.zeros_like(ks) if mx_logits else ks
 
         # Check if we need to chunk to avoid OOM
         seq_lens_expanded = metadata.get_seqlens_expanded()
@@ -2245,8 +2255,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             assert logits.shape[0] == len(seq_lens_expanded)
             assert logits.shape[1] == k_offset
 
-            self._mask_init_and_local_tokens(logits, seq_lens_expanded, ks)
-            raw_topk_result = metadata.topk_transform(logits, self.index_topk, ks=ks)
+            self._mask_init_and_local_tokens(logits, seq_lens_expanded, logits_ks)
+            raw_topk_result = metadata.topk_transform(
+                logits, self.index_topk, ks=logits_ks
+            )
             del logits
             topk_result[:q_offset] = raw_topk_result
             return topk_result
@@ -2347,7 +2359,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     )
 
             lengths_chunk = seq_lens_expanded[start:end]
-            self._mask_init_and_local_tokens(logits_chunk, lengths_chunk, ks[start:end])
+            self._mask_init_and_local_tokens(
+                logits_chunk, lengths_chunk, logits_ks[start:end]
+            )
 
             # RAGGED: use global offset; PAGED: construct local cu_seqlens_q per chunk
             if global_topk_offset is not None:
@@ -2364,7 +2378,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             raw_topk_chunk = metadata.topk_transform(
                 logits_chunk,
                 self.index_topk,
-                ks=ks[start:end],
+                ks=logits_ks[start:end],
                 cu_seqlens_q=cu_seqlens_q_chunk,
                 ke_offset=lengths_chunk,
                 batch_idx_list=batch_idx_chunk,
@@ -2708,9 +2722,15 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         out_cache_loc: torch.Tensor,
     ) -> None:
         dcp_size, dcp_rank = _index_k_dcp()
+        mx_logits = use_mx_indexer_logits()
+        assert not (mx_logits and dcp_size > 1), (
+            "SGLANG_DSA_INDEXER_MX_LOGITS does not support DCP index-K writes"
+        )
         if (
             _is_cuda
             and (not _is_fp8_fnuz)
+            # fused_store_index_k_cache's fp32 scales are not powers of two
+            and not mx_logits
             and can_use_dsa_fused_store(
                 key.dtype,
                 out_cache_loc.dtype,
@@ -2777,7 +2797,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         # Fallback: original path
         assert act_quant is not None
-        k_fp8, k_scale = act_quant(key, self.block_size, self.scale_fmt)
+        k_fp8, k_scale = act_quant(
+            key, self.block_size, "ue8m0" if mx_logits else self.scale_fmt
+        )
 
         if not out_cache_loc.is_contiguous():
             out_cache_loc = out_cache_loc.contiguous()

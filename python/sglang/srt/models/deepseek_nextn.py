@@ -288,6 +288,27 @@ class DeepseekModelNextN(nn.Module):
             )
         if isinstance(self.eh_proj, ReplicatedLinear):
             hidden_states, _ = self.eh_proj(eh_input)
+        elif (
+            isinstance(self.eh_proj, nn.Linear)
+            and self.eh_proj.bias is None
+            and eh_input.shape[0] == 1
+            and eh_input.is_cuda
+            and eh_input.dtype == torch.bfloat16
+        ):
+            from sglang.kernels.ops.gemm.bf16_gemv_small_m import (
+                bf16_gemv_small_m,
+                can_use_bf16_gemv_small_m,
+            )
+            from sglang.srt.batch_invariant_ops.batch_invariant_ops import (
+                is_batch_invariant_mode_enabled,
+            )
+
+            if not is_batch_invariant_mode_enabled() and can_use_bf16_gemv_small_m(
+                eh_input, self.eh_proj.weight
+            ):
+                hidden_states = bf16_gemv_small_m(eh_input, self.eh_proj.weight)
+            else:
+                hidden_states = self.eh_proj(eh_input)
         else:
             hidden_states = self.eh_proj(eh_input)
         return hidden_states

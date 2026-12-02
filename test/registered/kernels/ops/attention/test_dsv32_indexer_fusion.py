@@ -447,6 +447,43 @@ def test_wk_weights_tiny_gemm_matches_linear(rows):
     assert err <= 2 * lin_err + 1e-6, (err, lin_err)
 
 
+def test_k_store_pow2_scale():
+    """pow2_scale (SGLANG_DSA_INDEXER_MX_LOGITS): every stored scale is the smallest power of two
+    >= max(1e-4, amax) / 448, and the fp8 values are the bf16 key quantized by it."""
+    _skip_if_unavailable()
+    dev = "cuda"
+    B = 53
+    _, _, cos_sin_cache, positions = _make_inputs(B, seed=9)
+    weight = torch.randn(HEAD_DIM, dtype=torch.float32, device=dev)
+    bias = torch.randn(HEAD_DIM, dtype=torch.float32, device=dev)
+    key = torch.randn(B, HEAD_DIM, dtype=torch.bfloat16, device=dev) * 4
+    loc = torch.randperm(B * 4, device=dev)[:B].to(torch.int64)
+    num_pages = int(loc.max().item()) // PAGE_SIZE + 2
+    buf = torch.zeros(
+        num_pages, BYTES_PER_TOKEN * PAGE_SIZE, dtype=torch.uint8, device=dev
+    )
+    flags = dict(hadamard=True, neox_style=True)
+    fused_k_indexer_norm_rope_store(
+        key, buf, loc, weight, bias, EPS, cos_sin_cache, positions, PAGE_SIZE,
+        pow2_scale=True, **flags,
+    )  # fmt: skip
+    key_bf16 = fused_k_indexer_norm_rope(
+        key, weight, bias, EPS, cos_sin_cache, positions, **flags
+    ).float()
+    torch.cuda.synchronize()
+
+    page, off = loc // PAGE_SIZE, loc % PAGE_SIZE
+    values = buf[:, : HEAD_DIM * PAGE_SIZE].reshape(num_pages, PAGE_SIZE, HEAD_DIM)
+    scales = buf[:, HEAD_DIM * PAGE_SIZE :].contiguous().view(torch.float32)
+    got_scale = scales[page, off]
+    ref_scale = torch.exp2(
+        torch.ceil(torch.log2(key_bf16.abs().amax(-1).clamp(min=1e-4) / FP8_MAX))
+    )
+    assert torch.equal(got_scale, ref_scale)
+    ref_values = (key_bf16 / ref_scale[:, None]).to(torch.float8_e4m3fn)
+    assert torch.equal(values[page, off], ref_values.view(torch.uint8))
+
+
 if __name__ == "__main__":
     import sys
 
