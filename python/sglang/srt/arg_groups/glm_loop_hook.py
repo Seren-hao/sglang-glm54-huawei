@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.overrides import declare_resolution
+from sglang.srt.runtime_context import get_platform
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
@@ -153,6 +154,27 @@ def validate_glm_loop_server_args(server_args: ServerArgs, hf_config) -> None:
             "flashmla_kv reads the tile-scaled fp8 rows in place: pass "
             "--kv-cache-dtype fp8_e4m3 with --dsa-prefill-backend flashmla_sparse",
         )
+    platform = get_platform()
+    if platform.is_sm90 or platform.device_sm == 90:
+        for flag, backend in (
+            ("--dsa-prefill-backend", cfg.dsa_prefill_backend),
+            ("--dsa-decode-backend", cfg.dsa_decode_backend),
+        ):
+            if backend in ("trtllm", "prims_ts"):
+                reject(
+                    flag,
+                    backend,
+                    "trtllm and prims_ts sparse MLA require SM100/SM103; "
+                    "on Hopper (SM90) use flashmla_sparse",
+                )
+        if cfg.dsa_decode_backend == "flashmla_kv":
+            reject(
+                "--dsa-decode-backend",
+                cfg.dsa_decode_backend,
+                "FlashMLA packed fp8 dual-bank decode with an extra cache "
+                "requires SM100/SM103; on Hopper (SM90) use "
+                "--dsa-decode-backend flashmla_sparse",
+            )
     if fp8_packed:
         _validate_packed_fp8(cfg, reject)
 

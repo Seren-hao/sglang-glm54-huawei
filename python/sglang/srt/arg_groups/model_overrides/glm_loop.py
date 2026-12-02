@@ -57,17 +57,23 @@ def _use_sm103_h64_prims_ts_prefill(cfg: Any, text_config: Any) -> bool:
     return _prims_ts_available()
 
 
+def _is_hopper_sm90() -> bool:
+    platform = get_platform()
+    return platform.is_sm90 or platform.device_sm == 90
+
+
 @_register_for("GlmLoopForConditionalGeneration")
 def _glm_loop_overrides(server_args: Any, hf_config: Any) -> dict:
     """Default a repeated loop onto a route its dual-bank read runs on.
 
     The generic DSA defaults pair an fp8 KV cache with mixed backends on
     Blackwell; a later cycle's two-bank merge runs on flashmla_sparse with a
-    bf16 cache, or on trtllm/prims_ts with fp8. An explicit fp8 KV cache
-    defaults decode to trtllm and prefill to prims_ts on SM103 with >=64 local
-    heads (trtllm otherwise). The window sub-pool of the hybrid SWA layout is
-    sized at 0.1 of the full one. Explicit values are left alone;
-    ``glm_loop_hook`` rejects unsupported ones.
+    bf16 cache (or packed fp8 on Hopper SM90), or on trtllm/prims_ts with fp8
+    on SM100/SM103. An explicit fp8 KV cache defaults to flashmla_sparse on
+    SM90, and on SM100/SM103 defaults decode to trtllm and prefill to prims_ts
+    on SM103 with >=64 local heads (trtllm otherwise). The window sub-pool of
+    the hybrid SWA layout is sized at 0.1 of the full one. Explicit values are
+    left alone; ``glm_loop_hook`` rejects unsupported ones.
     """
     from sglang.srt.configs.glm_loop import glm_loop_window_slots, is_glm_loop_config
 
@@ -77,7 +83,11 @@ def _glm_loop_overrides(server_args: Any, hf_config: Any) -> dict:
     text_config = hf_config.text_config
     if text_config.loop_cycles <= 1:
         return {}
-    backend = "trtllm" if cfg.kv_cache_dtype == "fp8_e4m3" else "flashmla_sparse"
+    backend = (
+        "trtllm"
+        if cfg.kv_cache_dtype == "fp8_e4m3" and not _is_hopper_sm90()
+        else "flashmla_sparse"
+    )
     prefill_backend = (
         "prims_ts"
         if cfg.dsa_prefill_backend is None

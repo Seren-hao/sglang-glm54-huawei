@@ -100,6 +100,7 @@ class TestGlmLoopAttention(CustomTestCase):
         self.backend.loop_fused_h64_decode = False
         self.backend._trtllm_fused_q = False
         self.backend.kv_fp8_cast_on_write = False
+        self.backend.dsa_kv_cache_store_fp8 = False
         self.backend._sparse_row_caches = {}
         self.backend._prims_ts = PrimsTSSparseMLA(self.device)
         # A whole number of 64-token pages, as the trtllm kernel views the cache.

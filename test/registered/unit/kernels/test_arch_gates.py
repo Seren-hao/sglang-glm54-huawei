@@ -306,5 +306,29 @@ def test_bf16_gemv_small_m_requires_cuda_sm100(monkeypatch, runtime, expected):
     assert bf16_gemv_small_m.can_use_bf16_gemv_small_m(x, w) is expected
 
 
+@pytest.mark.parametrize(
+    "is_sm100,is_sm90,expected",
+    [
+        (False, True, False),
+        (True, False, True),
+    ],
+)
+def test_dsa_indexer_bf16_and_mx_logits_require_sm100(
+    monkeypatch, is_sm100, is_sm90, expected
+):
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.attention.dsa import utils as dsa_utils
+    from sglang.srt.runtime_context import override_platform
+
+    monkeypatch.setattr(dsa_utils, "is_cuda", lambda: True)
+    with (
+        envs.SGLANG_DSA_INDEXER_BF16_LOGITS.override(True),
+        envs.SGLANG_DSA_INDEXER_MX_LOGITS.override(True),
+        override_platform(is_sm100=is_sm100, is_sm90=is_sm90),
+    ):
+        assert dsa_utils.use_bf16_indexer_logits() is expected
+        assert dsa_utils.use_mx_indexer_logits() is expected
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

@@ -26,6 +26,7 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_memory,
     get_parallel,
+    get_platform,
     process_model_config,
 )
 from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip, is_musa, is_npu
@@ -601,11 +602,19 @@ def resolve_fp8_mqa_logits_fn():
 
 
 def use_bf16_indexer_logits() -> bool:
-    return envs.SGLANG_DSA_INDEXER_BF16_LOGITS.get() and is_cuda()
+    return (
+        envs.SGLANG_DSA_INDEXER_BF16_LOGITS.get()
+        and is_cuda()
+        and get_platform().is_sm100
+    )
 
 
 def use_mx_indexer_logits() -> bool:
-    return envs.SGLANG_DSA_INDEXER_MX_LOGITS.get() and is_cuda()
+    return (
+        envs.SGLANG_DSA_INDEXER_MX_LOGITS.get()
+        and is_cuda()
+        and get_platform().is_sm100
+    )
 
 
 def fp8_mqa_logits_mx(q_fp8, kv_fp8, weights, ks, ke, *, alloc_ctx=None):

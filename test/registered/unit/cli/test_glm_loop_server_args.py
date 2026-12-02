@@ -74,13 +74,20 @@ def make_server_args(**overrides):
     return args
 
 
-def resolve_and_validate(args, hf_config):
+def resolve_and_validate(args, hf_config, *, is_sm90=False, device_sm=100):
     """Stash the model declarations, then validate, in model_hook's order."""
-    with override_platform(is_npu=False, is_xpu=False, is_hip=False):
+    with override_platform(
+        is_npu=False,
+        is_xpu=False,
+        is_hip=False,
+        is_sm90=is_sm90,
+        is_sm100=not is_sm90,
+        device_sm=device_sm,
+    ):
         args._resolved_overrides = collect_model_override_declarations(
             "GlmLoopForConditionalGeneration", args, hf_config
         )
-    validate_glm_loop_server_args(args, hf_config)
+        validate_glm_loop_server_args(args, hf_config)
     return {
         key: value
         for _, fields in args._resolved_overrides
@@ -146,30 +153,75 @@ class TestGlmLoopServerArgs(CustomTestCase):
             )
 
     def test_recommended_deployment_is_accepted(self):
-        validate_glm_loop_server_args(make_server_args(), make_hf_config())
-        for overrides in (
-            dict(kv_cache_dtype="bf16"),
-            dict(dsa_prefill_backend="trtllm", dsa_decode_backend="trtllm"),
-            dict(dsa_decode_backend="trtllm"),
-            dict(
-                kv_cache_dtype="fp8_e4m3",
-                dsa_prefill_backend="trtllm",
-                dsa_decode_backend="trtllm",
-            ),
-            dict(
-                kv_cache_dtype="fp8_e4m3",
-                dsa_prefill_backend="prims_ts",
-                dsa_decode_backend="trtllm",
-            ),
-            # flashmla_sparse for both phases: the packed rows it dequantizes
-            dict(kv_cache_dtype="fp8_e4m3"),
-            # flashmla_kv decodes those packed rows in place
-            dict(kv_cache_dtype="fp8_e4m3", dsa_decode_backend="flashmla_kv"),
+        with override_platform(
+            is_npu=False,
+            is_xpu=False,
+            is_hip=False,
+            is_sm90=False,
+            is_sm100=True,
+            device_sm=100,
         ):
-            with self.subTest(**overrides):
-                validate_glm_loop_server_args(
-                    make_server_args(**overrides), make_hf_config()
-                )
+            validate_glm_loop_server_args(make_server_args(), make_hf_config())
+            for overrides in (
+                dict(kv_cache_dtype="bf16"),
+                dict(dsa_prefill_backend="trtllm", dsa_decode_backend="trtllm"),
+                dict(dsa_decode_backend="trtllm"),
+                dict(
+                    kv_cache_dtype="fp8_e4m3",
+                    dsa_prefill_backend="trtllm",
+                    dsa_decode_backend="trtllm",
+                ),
+                dict(
+                    kv_cache_dtype="fp8_e4m3",
+                    dsa_prefill_backend="prims_ts",
+                    dsa_decode_backend="trtllm",
+                ),
+                # flashmla_sparse for both phases: the packed rows it dequantizes
+                dict(kv_cache_dtype="fp8_e4m3"),
+                # flashmla_kv decodes those packed rows in place
+                dict(kv_cache_dtype="fp8_e4m3", dsa_decode_backend="flashmla_kv"),
+            ):
+                with self.subTest(**overrides):
+                    validate_glm_loop_server_args(
+                        make_server_args(**overrides), make_hf_config()
+                    )
+
+    def test_hopper_sm90_fp8_kv_defaults_and_rejections(self):
+        resolved = resolve_and_validate(
+            make_server_args(
+                kv_cache_dtype="fp8_e4m3",
+                dsa_prefill_backend=None,
+                dsa_decode_backend=None,
+            ),
+            make_hf_config(),
+            is_sm90=True,
+            device_sm=90,
+        )
+        self.assertEqual(resolved["dsa_prefill_backend"], "flashmla_sparse")
+        self.assertEqual(resolved["dsa_decode_backend"], "flashmla_sparse")
+
+        with override_platform(
+            is_npu=False,
+            is_xpu=False,
+            is_hip=False,
+            is_sm90=True,
+            is_sm100=False,
+            device_sm=90,
+        ):
+            for overrides in (
+                dict(dsa_prefill_backend="trtllm", dsa_decode_backend="trtllm"),
+                dict(
+                    kv_cache_dtype="fp8_e4m3",
+                    dsa_prefill_backend="prims_ts",
+                    dsa_decode_backend="trtllm",
+                ),
+                dict(kv_cache_dtype="fp8_e4m3", dsa_decode_backend="flashmla_kv"),
+            ):
+                with self.subTest(sm90_reject=overrides):
+                    with self.assertRaises(ValueError):
+                        validate_glm_loop_server_args(
+                            make_server_args(**overrides), make_hf_config()
+                        )
 
     def test_encoder_only_server_skips_the_language_model_checks(self):
         """An EPD encoder runs the vision tower alone, so nothing about the
@@ -543,12 +595,21 @@ class TestGlmLoopServerArgs(CustomTestCase):
             num_attention_heads=64, kv_lora_rank=512, qk_rope_head_dim=64
         )
 
-        def run(args, *, is_sm100=True, device_sm=103, has_prims_ts=True, hf=hf_d576):
+        def run(
+            args,
+            *,
+            is_sm100=True,
+            is_sm90=False,
+            device_sm=103,
+            has_prims_ts=True,
+            hf=hf_d576,
+        ):
             with (
                 override_platform(
                     is_npu=False,
                     is_xpu=False,
                     is_hip=False,
+                    is_sm90=is_sm90,
                     is_sm100=is_sm100,
                     device_sm=device_sm,
                 ),
@@ -560,7 +621,7 @@ class TestGlmLoopServerArgs(CustomTestCase):
                 args._resolved_overrides = collect_model_override_declarations(
                     "GlmLoopForConditionalGeneration", args, hf
                 )
-            validate_glm_loop_server_args(args, hf)
+                validate_glm_loop_server_args(args, hf)
             return {
                 key: value
                 for _, fields in args._resolved_overrides
@@ -639,11 +700,6 @@ class TestGlmLoopServerArgs(CustomTestCase):
             ),
             ("sm100_b200", dict(tp_size=8, attn_dp_size=8), dict(device_sm=100)),
             (
-                "hopper_sm90",
-                dict(tp_size=8, attn_dp_size=8),
-                dict(is_sm100=False, device_sm=90),
-            ),
-            (
                 "missing_prims_ts",
                 dict(tp_size=8, attn_dp_size=8),
                 dict(has_prims_ts=False),
@@ -661,6 +717,21 @@ class TestGlmLoopServerArgs(CustomTestCase):
                 )
                 self.assertEqual(resolved["dsa_prefill_backend"], "trtllm")
                 self.assertEqual(resolved["dsa_decode_backend"], "trtllm")
+
+        resolved_sm90 = run(
+            make_server_args(
+                kv_cache_dtype="fp8_e4m3",
+                tp_size=8,
+                attn_dp_size=8,
+                dsa_prefill_backend=None,
+                dsa_decode_backend=None,
+            ),
+            is_sm100=False,
+            is_sm90=True,
+            device_sm=90,
+        )
+        self.assertEqual(resolved_sm90["dsa_prefill_backend"], "flashmla_sparse")
+        self.assertEqual(resolved_sm90["dsa_decode_backend"], "flashmla_sparse")
 
         resolved_auto = run(
             make_server_args(
