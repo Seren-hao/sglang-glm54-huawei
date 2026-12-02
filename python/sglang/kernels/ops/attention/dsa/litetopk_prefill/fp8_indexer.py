@@ -101,14 +101,16 @@ def is_fp8_indexer_supported() -> bool:
 
 
 @cache_once
-def _jit_fp8_indexer_module(num_heads: int, kv_stages: int, q_stages: int) -> Module:
+def _jit_fp8_indexer_module(
+    num_heads: int, kv_stages: int, q_stages: int, exact_relu: bool = False
+) -> Module:
     if not is_fp8_indexer_supported():
         raise RuntimeError("fp8_indexer_candidates requires CUDA SM100")
     if num_heads not in FP8_INDEXER_NUM_HEADS:
         raise RuntimeError(
             f"num_heads must be one of {FP8_INDEXER_NUM_HEADS}, got {num_heads}"
         )
-    args = make_cpp_args(num_heads, kv_stages, q_stages)
+    args = make_cpp_args(num_heads, kv_stages, q_stages, exact_relu)
     return load_jit(
         "dsa_prefill_fp8_indexer",
         *args,
@@ -132,6 +134,7 @@ def fp8_indexer_candidates(
     kv_stages: int = DEFAULT_KV_STAGES,
     q_stages: int = DEFAULT_Q_STAGES,
     tail_chunks: Optional[int] = None,
+    exact_relu: bool = False,
     out: Optional[Fp8IndexerCandidates] = None,
 ) -> Fp8IndexerCandidates:
     """``q_fp8`` is ``[rows, heads, 128]`` with 32 or 64 heads, ``weights``
@@ -155,7 +158,7 @@ def fp8_indexer_candidates(
     on the dense path (DeepGEMM logits + top-k).
     """
     rows, num_heads = q_fp8.shape[:2]
-    module = _jit_fp8_indexer_module(num_heads, kv_stages, q_stages)
+    module = _jit_fp8_indexer_module(num_heads, kv_stages, q_stages, exact_relu)
     if dense_bound is None:
         dense_bound = topk
     num_blocks = -(-rows // FP8_INDEXER_BLOCK_ROWS[num_heads])

@@ -110,8 +110,24 @@ def _moe_residual_norm_fake(
     residual,
     norm_weight,
     eps,
+    prefetch_metadata=False,
 ):
     return torch.empty_like(residual), torch.empty_like(residual)
+
+
+def _moe_store_fake(
+    world_size,
+    gemm2_out,
+    expanded_idx_to_permuted_idx,
+    expert_weights,
+    shared_output,
+    prefetch_metadata=False,
+):
+    return torch.empty(
+        (expert_weights.shape[0], gemm2_out.shape[1]),
+        dtype=gemm2_out.dtype,
+        device=gemm2_out.device,
+    )
 
 
 @register_custom_op(
@@ -151,6 +167,7 @@ def moe_finalize_all_reduce_residual_norm(
     residual: torch.Tensor,
     norm_weight: torch.Tensor,
     eps: float,
+    prefetch_metadata: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """:func:`all_reduce_residual_norm` of the deferred MoE finalize, plus
     ``shared_output`` when given."""
@@ -167,6 +184,31 @@ def moe_finalize_all_reduce_residual_norm(
         cluster_size=get_cluster_size(hidden_size),
         two_shot=_two_shot(world_size, num_tokens),
         residual_out=torch.empty_like(residual),
+        prefetch_metadata=prefetch_metadata,
+    )
+
+
+@register_custom_op(
+    op_name="push_moe_finalize_all_reduce",
+    fake_impl=_moe_store_fake,
+)
+def moe_finalize_all_reduce(
+    world_size: int,
+    gemm2_out: torch.Tensor,
+    expanded_idx_to_permuted_idx: torch.Tensor,
+    expert_weights: torch.Tensor,
+    shared_output: Optional[torch.Tensor],
+    prefetch_metadata: bool = False,
+) -> torch.Tensor:
+    """1-shot deferred MoE finalize + all-reduce without residual or norm."""
+    return fused_all_reduce.push.moe_finalize_all_reduce(
+        _COMMS.get(world_size),
+        gemm2_out,
+        expanded_idx_to_permuted_idx,
+        expert_weights,
+        shared_output,
+        cluster_size=get_cluster_size(gemm2_out.shape[1]),
+        prefetch_metadata=prefetch_metadata,
     )
 
 
@@ -196,6 +238,7 @@ def _moe_residual_norm_fp8_fake(
     residual,
     norm_weight,
     eps,
+    prefetch_metadata=False,
 ):
     return _fp8_outputs(residual)
 
@@ -245,6 +288,7 @@ def moe_finalize_all_reduce_residual_norm_fp8(
     residual: torch.Tensor,
     norm_weight: torch.Tensor,
     eps: float,
+    prefetch_metadata: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """:func:`moe_finalize_all_reduce_residual_norm`, plus ``(quantized, scales)`` of
     the normed rows."""
@@ -263,6 +307,7 @@ def moe_finalize_all_reduce_residual_norm_fp8(
             two_shot=_two_shot(world_size, num_tokens),
             residual_out=torch.empty_like(residual),
             fp8_quant=True,
+            prefetch_metadata=prefetch_metadata,
         )
     )
 
@@ -287,6 +332,118 @@ def all_reduce_residual_norm_prepushed(
         eps,
         cluster_size=get_cluster_size(pushed.shape[1]),
         residual_out=torch.empty_like(residual),
+    )
+
+
+def _mxfp8_outputs(residual):
+    return (
+        torch.empty_like(residual),
+        torch.empty_like(residual),
+        *fused_all_reduce.push.mxfp8_g32_outputs(*residual.shape, residual.device),
+    )
+
+
+def _residual_norm_mxfp8_fake(world_size, partial, residual, norm_weight, eps):
+    return _mxfp8_outputs(residual)
+
+
+def _moe_residual_norm_mxfp8_fake(
+    world_size,
+    gemm2_out,
+    expanded_idx_to_permuted_idx,
+    expert_weights,
+    shared_output,
+    residual,
+    norm_weight,
+    eps,
+    prefetch_metadata=False,
+):
+    return _mxfp8_outputs(residual)
+
+
+@register_custom_op(
+    op_name="push_all_reduce_residual_norm_mxfp8", fake_impl=_residual_norm_mxfp8_fake
+)
+def all_reduce_residual_norm_mxfp8(
+    world_size: int,
+    partial: torch.Tensor,
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    num_tokens, hidden_size = partial.shape
+    return _flat(
+        fused_all_reduce.push.all_reduce_residual_norm(
+            _COMMS.get(world_size),
+            partial,
+            residual,
+            norm_weight,
+            eps,
+            cluster_size=get_cluster_size(hidden_size),
+            two_shot=_two_shot(world_size, num_tokens),
+            residual_out=torch.empty_like(residual),
+            mxfp8_quant=True,
+        )
+    )
+
+
+@register_custom_op(
+    op_name="push_all_reduce_residual_norm_prepushed_mxfp8",
+    fake_impl=_residual_norm_mxfp8_fake,
+)
+def all_reduce_residual_norm_prepushed_mxfp8(
+    world_size: int,
+    pushed: torch.Tensor,
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return _flat(
+        fused_all_reduce.push.all_reduce_residual_norm_prepushed(
+            _COMMS.get(world_size),
+            pushed,
+            residual,
+            norm_weight,
+            eps,
+            cluster_size=get_cluster_size(pushed.shape[1]),
+            residual_out=torch.empty_like(residual),
+            mxfp8_quant=True,
+        )
+    )
+
+
+@register_custom_op(
+    op_name="push_moe_finalize_all_reduce_residual_norm_mxfp8",
+    fake_impl=_moe_residual_norm_mxfp8_fake,
+)
+def moe_finalize_all_reduce_residual_norm_mxfp8(
+    world_size: int,
+    gemm2_out: torch.Tensor,
+    expanded_idx_to_permuted_idx: torch.Tensor,
+    expert_weights: torch.Tensor,
+    shared_output: Optional[torch.Tensor],
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    prefetch_metadata: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    num_tokens, hidden_size = residual.shape
+    return _flat(
+        fused_all_reduce.push.moe_finalize_all_reduce_residual_norm(
+            _COMMS.get(world_size),
+            gemm2_out,
+            expanded_idx_to_permuted_idx,
+            expert_weights,
+            shared_output,
+            residual,
+            norm_weight,
+            eps,
+            cluster_size=get_cluster_size(hidden_size),
+            two_shot=_two_shot(world_size, num_tokens),
+            residual_out=torch.empty_like(residual),
+            mxfp8_quant=True,
+            **({"prefetch_metadata": True} if prefetch_metadata else {}),
+        )
     )
 
 

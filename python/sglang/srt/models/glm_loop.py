@@ -524,7 +524,65 @@ class GlmLoopDecoderLayer(Glm5NextDecoderLayer):
         becomes the next region's written residual.
         """
         layout, state = self.loop_layout, self.loop_state
-        hidden_states = residual_batch.fold(hidden_states, forward_batch)
+        stream = residual_batch.stream_of(forward_batch)
+        mode = forward_batch.forward_mode
+        if (
+            (stream.pending is None or stream.pending.update.is_plain_add)
+            and get_parallel().attn_dp_size == 1
+            and (mode.is_decode_or_idle() or mode.is_target_verify())
+        ):
+            from sglang.srt.batch_invariant_ops.batch_invariant_ops import (
+                is_batch_invariant_mode_enabled,
+            )
+            from sglang.srt.layers.communication import ar_fusion
+            from sglang.srt.layers.layer_boundary.fusions.moe_finalize import (
+                MoeDeferredFinalize,
+            )
+            from sglang.srt.layers.layer_boundary.output import complete_owed
+            from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
+                can_fuse_all_reduce,
+            )
+            from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+                is_in_breakable_cuda_graph,
+            )
+
+            exported_hidden, residual = stream.export(hidden_states, takes_handoff=True)
+            if isinstance(exported_hidden, MoeDeferredFinalize):
+                tp = get_parallel().tp_size
+                hidden_dim = int(exported_hidden.routed_output.shape[-1])
+                if (
+                    tp > 1
+                    and exported_hidden.m <= 16
+                    and exported_hidden.routed_output.dtype == torch.bfloat16
+                    and (
+                        exported_hidden.gated_shared_output is None
+                        or exported_hidden.gated_shared_output.dtype == torch.bfloat16
+                    )
+                    and not is_in_breakable_cuda_graph()
+                    and not is_batch_invariant_mode_enabled()
+                    and ar_fusion.get_registered_comm(tp) is not None
+                    and ar_fusion.prepushed_one_shot(tp, exported_hidden.m)
+                    and can_fuse_all_reduce(exported_hidden.m, hidden_dim)
+                ):
+                    exported_hidden = ar_fusion.moe_finalize_all_reduce(
+                        world_size=tp,
+                        gemm2_out=exported_hidden.routed_output,
+                        expanded_idx_to_permuted_idx=exported_hidden.permuted_indices.reshape(
+                            -1
+                        ),
+                        expert_weights=exported_hidden.expert_weights,
+                        shared_output=exported_hidden.gated_shared_output,
+                        prefetch_metadata=exported_hidden.prefetch_metadata,
+                    )
+                else:
+                    exported_hidden = complete_owed(exported_hidden)
+            else:
+                exported_hidden = complete_owed(exported_hidden)
+            if residual is not None:
+                exported_hidden = exported_hidden + residual
+            hidden_states = stream.write(exported_hidden)
+        else:
+            hidden_states = residual_batch.fold(hidden_states, forward_batch)
 
         if self.layer_id != layout.first_cycle_start:
             hidden_states = blend_cycle_output(

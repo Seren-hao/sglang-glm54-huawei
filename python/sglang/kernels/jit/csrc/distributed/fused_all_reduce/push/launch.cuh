@@ -34,12 +34,16 @@ enum LaunchFlags : uint32_t {
   // A producer kernel (fp8_block_gemv_push) already pushed this rank's partial into this epoch's slots: the kernel
   // only polls, reduces and runs the epilogue (unicast 1-shot only).
   PRE_PUSHED = 8,
+  // Defer PDLWaitPrimary into FinalizeSum after loading routing metadata (caller promises no preceding AR on plane).
+  PREFETCH_METADATA = 16,
 };
 
 // Geometry, workspace and launch of the 1-shot kernel, or with `kTwoShot` the 2-shot kernel (which ignores
 // `kFlags`), for one (world size, hidden, cluster size, PDL).
 template <uint32_t kWorldSize, uint32_t kHiddenSize, uint32_t kClusterSize, bool kUsePDL, bool kTwoShot>
 struct PushLauncher {
+  static constexpr bool kPdl = kUsePDL;
+
   template <uint32_t kFlags, Prologue PrologueT, Epilogue EpilogueT>
   static void launch(
       CommunicatorRef comm,
@@ -64,6 +68,7 @@ struct PushLauncher {
     const auto launch = [&](auto kernel) {
       LaunchKernel(grid, Tile::kNumThreads, device).enable_pdl(kUsePDL)(kernel, params);
     };
+    constexpr bool kPrefetchMetadata = kFlags & PREFETCH_METADATA;
     if constexpr (kTwoShot) {
       constexpr auto kernel = fused_all_reduce_2shot<
           kWorldSize,
@@ -74,7 +79,8 @@ struct PushLauncher {
           /*kMulticast=*/false,
           /*kOccupancy=*/0,
           PrologueT,
-          EpilogueT>;
+          EpilogueT,
+          kPrefetchMetadata>;
       launch(kernel);
     } else {
       constexpr bool kTriggerAfterPush = kFlags & TRIGGER_AFTER_PUSH;
@@ -91,7 +97,8 @@ struct PushLauncher {
           kPrePushed,
           kOccupancy,
           PrologueT,
-          EpilogueT>;
+          EpilogueT,
+          kPrefetchMetadata>;
       launch(kernel);
     }
   }
@@ -122,17 +129,25 @@ void launch_finalize(
     TensorView expanded_idx_to_permuted_idx,
     TensorView expert_weights,
     Optional<TensorView> shared_output,
-    const typename Epi::Params& epi) {
+    const typename Epi::Params& epi,
+    bool prefetch_metadata = false) {
   using Mode = SharedExpertMode;
-  if (shared_output.has_value()) {
-    using Pro = FinalizeSum<kHiddenSize, kTopK, WeightT, Mode::ADD>;
-    const auto pro =
-        Pro::make_params(shape, gemm2_out, expanded_idx_to_permuted_idx, expert_weights, shared_output, {});
-    Launcher::template launch<kFlags, Pro, Epi>(comm, shape, pro, epi);
+  auto dispatch = [&]<uint32_t kF, bool kWaitMeta>() {
+    if (shared_output.has_value()) {
+      using Pro = FinalizeSum<kHiddenSize, kTopK, WeightT, Mode::ADD, kWaitMeta>;
+      const auto pro =
+          Pro::make_params(shape, gemm2_out, expanded_idx_to_permuted_idx, expert_weights, shared_output, {});
+      Launcher::template launch<kF, Pro, Epi>(comm, shape, pro, epi);
+    } else {
+      using Pro = FinalizeSum<kHiddenSize, kTopK, WeightT, Mode::NONE, kWaitMeta>;
+      const auto pro = Pro::make_params(shape, gemm2_out, expanded_idx_to_permuted_idx, expert_weights, {}, {});
+      Launcher::template launch<kF, Pro, Epi>(comm, shape, pro, epi);
+    }
+  };
+  if (prefetch_metadata) {
+    dispatch.template operator()<kFlags | PREFETCH_METADATA, Launcher::kPdl>();
   } else {
-    using Pro = FinalizeSum<kHiddenSize, kTopK, WeightT, Mode::NONE>;
-    const auto pro = Pro::make_params(shape, gemm2_out, expanded_idx_to_permuted_idx, expert_weights, {}, {});
-    Launcher::template launch<kFlags, Pro, Epi>(comm, shape, pro, epi);
+    dispatch.template operator()<kFlags, false>();
   }
 }
 

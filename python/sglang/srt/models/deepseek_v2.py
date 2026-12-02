@@ -44,6 +44,10 @@ from sglang.kernels.ops.activation.silu_and_mul_clamp import (
     silu_and_mul_clamp,
     silu_and_mul_contig_post_quant,
 )
+from sglang.kernels.ops.activation.silu_mul_mxfp8_cuda import (
+    can_use_silu_mul_mxfp8_cuda,
+    silu_mul_mxfp8_cuda,
+)
 from sglang.kernels.ops.quantization.fp8_kernel import (
     create_per_token_group_quant_fp8_output_scale,
 )
@@ -158,6 +162,10 @@ from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
     Mxfp8RoutedInputPreQuant,
     maybe_fuse_routed_scale_and_shared_add,
     routed_hidden_size,
+)
+from sglang.srt.layers.quantization.mxfp8_input import (
+    Mxfp8SwizzledInput,
+    accepts_mxfp8_swizzled_input,
 )
 from sglang.srt.layers.quantization.unquant import prefer_bf16_splitk_over_fused_a
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
@@ -499,7 +507,17 @@ class DeepseekV2MLP(nn.Module):
                 x = gate_up.new_empty((M, N // 2))
                 silu_and_mul_clamp(gate_up, x, float(self.swiglu_limit))
         else:
-            x = self.act_fn(gate_up)
+            if (
+                _is_cuda
+                and not get_forward().sp_active
+                and self.down_proj.input_is_parallel
+                and gate_up.shape[0] > 0
+                and accepts_mxfp8_swizzled_input(self.down_proj)
+                and can_use_silu_mul_mxfp8_cuda(gate_up)
+            ):
+                x = Mxfp8SwizzledInput(*silu_mul_mxfp8_cuda(gate_up))
+            else:
+                x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
 
@@ -2935,14 +2953,15 @@ class DeepseekV2DecoderLayer(nn.Module):
         input_layernorm: nn.Module,
         post_attention_layernorm: nn.Module,
         qkv_latent_func: Optional[Callable],
+        fusions=None,
         **modules,
     ):
         """The stage boundaries for this layer's norms; they choose their
         steps from them at construction. ``modules``: what this class's
         stage_facts binds the stages' output transforms to, if anything."""
-        fusions = None
         if (
-            not get_parallel().enable_prefill_cp
+            fusions is None
+            and not get_parallel().enable_prefill_cp
             and not self.is_nextn
             and _use_mnnvl_cutedsl_fusion()
         ):
@@ -3012,6 +3031,29 @@ class DeepseekV2DecoderLayer(nn.Module):
             and layer_id % config.moe_layer_freq == 0
         )
 
+    def _oproj_push_scope(self, forward_batch: ForwardBatch):
+        fusion = self.ffn_boundary.fusions
+        if fusion is None:
+            return nullcontext()
+        from functools import partial
+
+        from sglang.srt.layers.layer_boundary.fusions.custom_all_reduce_fusion import (
+            CustomAllReduceFusion,
+            oproj_push,
+            oproj_push_scope,
+        )
+
+        o_proj = getattr(self.self_attn, "o_proj", None)
+        if (
+            not isinstance(fusion, CustomAllReduceFusion)
+            or o_proj is None
+            or not fusion.ffn_input_takes_push(
+                self.ffn_boundary.plan, forward_batch, o_proj
+            )
+        ):
+            return nullcontext()
+        return oproj_push_scope(self.self_attn, partial(oproj_push, o_proj))
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -3032,33 +3074,36 @@ class DeepseekV2DecoderLayer(nn.Module):
             quant_format=self._resolve_gfx95_quant_format(),
         )
 
-        with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
-            if getattr(self.self_attn, "defer_cp_decode_attn_tp", False):
-                assert get_cp_decode_attn_tp_ctx().use_decode_attn_tp == (
-                    self.attn_boundary.plan.variant_for(forward_batch)
-                    is BatchVariant.ORDINARY
-                ), "CP decode weight dispatch disagrees with the boundary sum"
-            hidden_states = self.self_attn(
-                positions=positions,
-                hidden_states=hidden_states,
-                forward_batch=forward_batch,
-                zero_allocator=zero_allocator,
-                llama_4_scaling=llama_4_scaling,
-                input_on_attn_tp_slices=(self.attn_boundary.input_on_attn_tp_slices),
-                prev_topk_indices=prev_topk_indices,
+        with self._oproj_push_scope(forward_batch):
+            with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
+                if getattr(self.self_attn, "defer_cp_decode_attn_tp", False):
+                    assert get_cp_decode_attn_tp_ctx().use_decode_attn_tp == (
+                        self.attn_boundary.plan.variant_for(forward_batch)
+                        is BatchVariant.ORDINARY
+                    ), "CP decode weight dispatch disagrees with the boundary sum"
+                hidden_states = self.self_attn(
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    forward_batch=forward_batch,
+                    zero_allocator=zero_allocator,
+                    llama_4_scaling=llama_4_scaling,
+                    input_on_attn_tp_slices=(
+                        self.attn_boundary.input_on_attn_tp_slices
+                    ),
+                    prev_topk_indices=prev_topk_indices,
+                )
+            if isinstance(hidden_states, tuple):
+                hidden_states, topk_indices = hidden_states
+            else:
+                topk_indices = None
+            get_attn_tp_context().clear_attn_inputs()
+
+            maybe_prefetch_next_full_attention_kv(
+                forward_batch, next_full_attention_layer_id
             )
-        if isinstance(hidden_states, tuple):
-            hidden_states, topk_indices = hidden_states
-        else:
-            topk_indices = None
-        get_attn_tp_context().clear_attn_inputs()
 
-        maybe_prefetch_next_full_attention_kv(
-            forward_batch, next_full_attention_layer_id
-        )
-
-        hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+            hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+            hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
 
         if isinstance(self.mlp, DeepseekV2MLP):
             gemm_output_zero_allocator = None

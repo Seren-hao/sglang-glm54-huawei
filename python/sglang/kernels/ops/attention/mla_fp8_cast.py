@@ -19,6 +19,7 @@ def _mla_cast_fp8_kernel(
     k_nope,
     k_rope,
     q_progs,
+    k_tokens,
     q_nope_token_stride,
     q_nope_head_stride,
     q_rope_token_stride,
@@ -30,6 +31,7 @@ def _mla_cast_fp8_kernel(
     ROPE_DIM: tl.constexpr,
     BLOCK_H: tl.constexpr,
     Q_GROUPS: tl.constexpr,
+    BLOCK_K: tl.constexpr,
     CAST_K: tl.constexpr,
 ):
     # The fp32 -> e4m3 conversion rounds to nearest even and saturates to
@@ -66,16 +68,25 @@ def _mla_cast_fp8_kernel(
             mask=live,
         )
     else:
-        k_token = pid - q_progs
-        k_a = tl.load(k_nope + k_token * k_nope_token_stride + nope)
-        k_b = tl.load(k_rope + k_token * k_rope_token_stride + rope)
-        tl.store(
-            k_nope_out + k_token * NOPE_DIM + nope,
-            k_a.to(tl.float32).to(k_nope_out.dtype.element_ty),
+        k_tok = (pid - q_progs) * BLOCK_K + tl.arange(0, BLOCK_K)
+        k_live = k_tok[:, None] < k_tokens
+        k_a = tl.load(
+            k_nope + k_tok[:, None] * k_nope_token_stride + nope[None, :],
+            mask=k_live,
+        )
+        k_b = tl.load(
+            k_rope + k_tok[:, None] * k_rope_token_stride + rope[None, :],
+            mask=k_live,
         )
         tl.store(
-            k_rope_out + k_token * ROPE_DIM + rope,
+            k_nope_out + k_tok[:, None] * NOPE_DIM + nope[None, :],
+            k_a.to(tl.float32).to(k_nope_out.dtype.element_ty),
+            mask=k_live,
+        )
+        tl.store(
+            k_rope_out + k_tok[:, None] * ROPE_DIM + rope[None, :],
             k_b.to(tl.float32).to(k_rope_out.dtype.element_ty),
+            mask=k_live,
         )
 
 
@@ -201,10 +212,12 @@ def mla_cast_fp8(
     # One head row per program left the cast at half of HBM bandwidth on a
     # 16K-token, 64-head prefill; four reach it.
     block_h = 4
+    block_k = 4
     q_groups = triton.cdiv(heads, block_h)
     cast_k = not k_already_fp8 and k_tokens > 0
     q_progs = q_tokens * q_groups
-    total_progs = q_progs + (k_tokens if cast_k else 0)
+    k_progs = triton.cdiv(k_tokens, block_k) if cast_k else 0
+    total_progs = q_progs + k_progs
     if total_progs == 0:
         return q_out, k_nope_out, k_rope_out
     _mla_cast_fp8_kernel[(total_progs,)](
@@ -216,6 +229,7 @@ def mla_cast_fp8(
         k_nope,
         k_rope,
         q_progs,
+        k_tokens,
         q_nope.stride(0),
         q_nope.stride(1),
         q_rope.stride(0),
@@ -227,6 +241,7 @@ def mla_cast_fp8(
         ROPE_DIM=rope_dim,
         BLOCK_H=block_h,
         Q_GROUPS=q_groups,
+        BLOCK_K=block_k,
         CAST_K=cast_k,
         num_warps=4,
     )

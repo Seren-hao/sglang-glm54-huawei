@@ -10,7 +10,14 @@
 namespace sglang::host::distributed::push {
 
 // The partial is the `partial` tensor.
-template <uint32_t kWorldSize, uint32_t kHiddenSize, uint32_t kClusterSize, bool kUsePDL, bool kTwoShot, bool kFp8G128>
+template <
+    uint32_t kWorldSize,
+    uint32_t kHiddenSize,
+    uint32_t kClusterSize,
+    bool kUsePDL,
+    bool kTwoShot,
+    bool kFp8G128,
+    bool kMxfp8G32 = false>
 void all_reduce_residual_norm(
     CommunicatorRef comm,
     TensorView out,
@@ -23,15 +30,27 @@ void all_reduce_residual_norm(
     Optional<TensorView> scales) {
   using Launcher = PushLauncher<kWorldSize, kHiddenSize, kClusterSize, kUsePDL, kTwoShot>;
   using Pro = Load;
-  using Epi = ResidualRMSNorm<kHiddenSize, kFp8G128>;
+  using Epi = ResidualRMSNorm<kHiddenSize, kFp8G128, kMxfp8G32>;
   CallShape shape;
   const auto pro = Pro::make_params(shape, partial, kHiddenSize);
   const auto epi = Epi::make_params(shape, out, residual, residual_out, norm_weight, eps, quantized, scales);
+  if constexpr (!kTwoShot) {
+    if (shape.get_num_tokens() * kClusterSize <= 96) {
+      Launcher::template launch<ONE_WAVE | TRIGGER_AFTER_PUSH, Pro, Epi>(comm, shape, pro, epi);
+      return;
+    }
+  }
   Launcher::template launch<ONE_WAVE, Pro, Epi>(comm, shape, pro, epi);
 }
 
 // The partial is already in this epoch's slots (fp8_block_gemv_push, 1-shot); `out` only gives the shape.
-template <uint32_t kWorldSize, uint32_t kHiddenSize, uint32_t kClusterSize, bool kUsePDL, bool kFp8G128>
+template <
+    uint32_t kWorldSize,
+    uint32_t kHiddenSize,
+    uint32_t kClusterSize,
+    bool kUsePDL,
+    bool kFp8G128,
+    bool kMxfp8G32 = false>
 void all_reduce_residual_norm_prepushed(
     CommunicatorRef comm,
     TensorView out,
@@ -43,11 +62,15 @@ void all_reduce_residual_norm_prepushed(
     Optional<TensorView> scales) {
   using Launcher = PushLauncher<kWorldSize, kHiddenSize, kClusterSize, kUsePDL, /*kTwoShot=*/false>;
   using Pro = Load;
-  using Epi = ResidualRMSNorm<kHiddenSize, kFp8G128>;
+  using Epi = ResidualRMSNorm<kHiddenSize, kFp8G128, kMxfp8G32>;
   CallShape shape;
   const auto pro = Pro::make_params(shape, out, kHiddenSize);
   const auto epi = Epi::make_params(shape, out, residual, residual_out, norm_weight, eps, quantized, scales);
-  Launcher::template launch<ONE_WAVE | PRE_PUSHED, Pro, Epi>(comm, shape, pro, epi);
+  if (shape.get_num_tokens() * kClusterSize <= 96) {
+    Launcher::template launch<ONE_WAVE | PRE_PUSHED | TRIGGER_AFTER_PUSH, Pro, Epi>(comm, shape, pro, epi);
+  } else {
+    Launcher::template launch<ONE_WAVE | PRE_PUSHED, Pro, Epi>(comm, shape, pro, epi);
+  }
 }
 
 // The partial is the MoE finalize (+ `shared_output` when given).
@@ -59,7 +82,8 @@ template <
     bool kTwoShot,
     uint32_t kTopK,
     typename WeightT,
-    bool kFp8G128>
+    bool kFp8G128,
+    bool kMxfp8G32 = false>
 void moe_finalize_all_reduce_residual_norm(
     CommunicatorRef comm,
     TensorView out,
@@ -72,13 +96,21 @@ void moe_finalize_all_reduce_residual_norm(
     TensorView norm_weight,
     float eps,
     Optional<TensorView> quantized,
-    Optional<TensorView> scales) {
+    Optional<TensorView> scales,
+    bool prefetch_metadata = false) {
   using Launcher = PushLauncher<kWorldSize, kHiddenSize, kClusterSize, kUsePDL, kTwoShot>;
-  using Epi = ResidualRMSNorm<kHiddenSize, kFp8G128>;
+  using Epi = ResidualRMSNorm<kHiddenSize, kFp8G128, kMxfp8G32>;
   CallShape shape;
   const auto epi = Epi::make_params(shape, out, residual, residual_out, norm_weight, eps, quantized, scales);
+  if constexpr (!kTwoShot) {
+    if (shape.get_num_tokens() * kClusterSize <= 96) {
+      launch_finalize<Launcher, ONE_WAVE | TRIGGER_AFTER_PUSH, kHiddenSize, kTopK, WeightT, Epi>(
+          comm, shape, gemm2_out, expanded_idx_to_permuted_idx, expert_weights, shared_output, epi, prefetch_metadata);
+      return;
+    }
+  }
   launch_finalize<Launcher, ONE_WAVE, kHiddenSize, kTopK, WeightT, Epi>(
-      comm, shape, gemm2_out, expanded_idx_to_permuted_idx, expert_weights, shared_output, epi);
+      comm, shape, gemm2_out, expanded_idx_to_permuted_idx, expert_weights, shared_output, epi, prefetch_metadata);
 }
 
 }  // namespace sglang::host::distributed::push

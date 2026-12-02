@@ -240,6 +240,7 @@ class LogitsProcessorOutput:
     # When set, next_token_logits is this rank's [#seq, V / tp] vocabulary shard,
     # laid out as this VocabShard describes.
     next_token_logits_vocab_shard: Optional[Any] = None
+    next_token_sharded_argmax: Optional[torch.Tensor] = None
 
     # Post-norm last-layer hidden states of every token, kept under full capture
     # when `hidden_states` holds the aux hidden states
@@ -411,6 +412,7 @@ class LogitsMetadata:
 
     # TARGET_VERIFY: keep this batch's logits as vocabulary shards.
     verify_vocab_shards: bool = False
+    draft_vocab_shards: bool = False
 
     @classmethod
     def from_forward_batch(cls, forward_batch: ForwardBatch):
@@ -566,6 +568,7 @@ class LogitsProcessor(nn.Module):
         # full-vocabulary gather even when the runtime master switch is on.
         self.sharded_verify = False
         self._sharded_verify_temperature_keys = False
+        self.sharded_draft_topk1 = False
         self.final_logit_softcapping = getattr(
             self.config, "final_logit_softcapping", None
         )
@@ -621,6 +624,20 @@ class LogitsProcessor(nn.Module):
         """
         self.sharded_verify = self._sharded_verify_eligible
         self._sharded_verify_temperature_keys = temperature_keys
+
+    def enable_sharded_draft_topk1(self) -> None:
+        self.sharded_draft_topk1 = self._sharded_verify_eligible
+
+    def _batch_draft_vocab_shards(self, forward_batch: ForwardBatch) -> bool:
+        return (
+            self.sharded_draft_topk1
+            and forward_batch.draft_step_fold is None
+            and not forward_batch.return_logprob
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_draft_extend_v2()
+            )
+        )
 
     def verify_uses_vocab_shards(self, forward_batch: ForwardBatch) -> bool:
         """Whether this target verify keeps its logits as vocabulary shards.
@@ -691,8 +708,10 @@ class LogitsProcessor(nn.Module):
             multi_item_delimiter_indices = logits_metadata.multi_item_delimiter_indices
             token_indices_to_pool = logits_metadata.token_indices_to_pool
             verify_vocab_shards = self._batch_vocab_shards(logits_metadata)
+            draft_vocab_shards = self._batch_draft_vocab_shards(logits_metadata)
             logits_metadata = LogitsMetadata.from_forward_batch(logits_metadata)
             logits_metadata.verify_vocab_shards = verify_vocab_shards
+            logits_metadata.draft_vocab_shards = draft_vocab_shards
 
         # Autotune dummy run discards this output. `is False` not `not`: None
         # means no autotune pass, which must not skip. Placed before the MIS /
@@ -781,6 +800,8 @@ class LogitsProcessor(nn.Module):
 
         if not logits_metadata.extend_return_logprob:
             vocab_shard = self._verify_vocab_shard(lm_head, logits_metadata)
+            if vocab_shard is None:
+                vocab_shard = self._draft_vocab_shard(lm_head, logits_metadata)
             if vocab_shard is not None:
                 return LogitsProcessorOutput(
                     next_token_logits=self._get_shard_logits(
@@ -844,6 +865,31 @@ class LogitsProcessor(nn.Module):
             and not self.defer_verify_gather
             and logits_metadata.forward_mode.is_target_verify()
             and self.final_logit_softcapping is None
+            and isinstance(lm_head, VocabParallelEmbedding)
+            and lm_head.shard_indices.num_added_elements_padded == 0
+        ):
+            return None
+        from sglang.srt.speculative.sharded_verify import VocabShard
+
+        indices = lm_head.shard_indices
+        return VocabShard(
+            start=indices.org_vocab_start_index,
+            valid=indices.num_org_elements,
+            vocab_size=self.vocab_size,
+        )
+
+    def _draft_vocab_shard(
+        self, lm_head: VocabParallelEmbedding, logits_metadata: LogitsMetadata
+    ):
+        if not (
+            self.sharded_draft_topk1
+            and logits_metadata.draft_vocab_shards
+            and (
+                logits_metadata.forward_mode.is_decode()
+                or logits_metadata.forward_mode.is_draft_extend_v2()
+            )
+            and self.final_logit_softcapping is None
+            and self.beam_trie_output_head is None
             and isinstance(lm_head, VocabParallelEmbedding)
             and lm_head.shard_indices.num_added_elements_padded == 0
         ):

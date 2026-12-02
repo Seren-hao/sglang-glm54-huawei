@@ -11,12 +11,18 @@ import torch
 
 from sglang.kernels.ops.layernorm.norm import (
     can_use_rmsnorm_g128,
+    can_use_rmsnorm_mxfp8_g32,
     fused_add_rmsnorm,
     fused_add_rmsnorm_g128,
+    fused_add_rmsnorm_mxfp8_g32,
 )
 from sglang.srt.layers.layer_boundary.fusions.moe_finalize import SharedExpertAdd
 from sglang.srt.layers.layer_boundary.fusions.norm import fused_norm_gamma
 from sglang.srt.layers.quantization.fp8_utils import attach_g128_input
+from sglang.srt.layers.quantization.mxfp8_input import (
+    Mxfp8SwizzledInput,
+    attach_mxfp8_input,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     is_in_breakable_cuda_graph,
@@ -28,8 +34,11 @@ class DpAddNormFusion:
     is set once qkv_a's weight scales are packed (above it qkv_a takes the FP8 input)."""
 
     def __init__(self, *, hidden_size: int) -> None:
-        self.supported = can_use_rmsnorm_g128(hidden_size, torch.bfloat16)
+        self.supported = can_use_rmsnorm_g128(
+            hidden_size, torch.bfloat16
+        ) or can_use_rmsnorm_mxfp8_g32(hidden_size, torch.bfloat16)
         self.attn_input_fp8_min_rows: Optional[int] = None
+        self.attn_input_mxfp8: bool = False
 
     def attn_input_fusions(self, plan) -> tuple:
         return (partial(self._shared_add_norm, plan),)
@@ -45,7 +54,7 @@ class DpAddNormFusion:
         if not (
             self.supported
             and not plan.terminal
-            and (mode.is_decode() or mode.is_target_verify())
+            and (mode.is_decode() or mode.is_target_verify() or mode.is_extend())
             and not forward_batch.can_run_tbo
             and not is_in_breakable_cuda_graph()
         ):
@@ -79,7 +88,12 @@ class DpAddNormFusion:
             residual = residual + post_residual_addition
         eps = plan.norm.variance_epsilon
         min_rows = self.attn_input_fp8_min_rows
-        if min_rows is not None and hidden_states.shape[0] > min_rows:
+        if self.attn_input_mxfp8 and hidden_states.shape[0] > 0:
+            q, sf = fused_add_rmsnorm_mxfp8_g32(
+                hidden_states, residual, gamma, eps, addend=owed.shared_output
+            )
+            attach_mxfp8_input(hidden_states, Mxfp8SwizzledInput(q, sf))
+        elif min_rows is not None and hidden_states.shape[0] > min_rows:
             fp8 = fused_add_rmsnorm_g128(
                 hidden_states, residual, gamma, eps, addend=owed.shared_output
             )

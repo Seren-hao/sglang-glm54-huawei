@@ -69,10 +69,10 @@ struct RMSNormTile {
 struct RMSNormParams {
   const void* __restrict__ input;
   const void* __restrict__ weight;
-  void* __restrict__ output;        // PLAIN / QUANT only; the fused modes rewrite `input`
-  void* __restrict__ residual;      // fused modes: residual in, x + residual out
-  const float* __restrict__ scale;  // quant modes: per-tensor fp8 scale, device scalar
-  const void* __restrict__ addend;  // kAddend: input = T(input + addend) before the residual add
+  void* __restrict__ output;          // PLAIN / QUANT only; the fused modes rewrite `input`
+  void* __restrict__ residual;        // fused modes: residual in, x + residual out
+  const float* __restrict__ scale;    // quant modes: per-tensor fp8 scale, device scalar
+  const void* __restrict__ addend;    // kAddend: input = T(input + addend) before the residual add
   fp8_e4m3_t* __restrict__ g128_out;  // kG128: 1x128 fp8 of the bf16 norm output
   uint8_t* __restrict__ g128_scales;  // kG128: UE8M0 bytes, int32-packed column-major [T, D / 512]
   int64_t input_stride;
@@ -91,7 +91,14 @@ struct RMSNormParams {
 // join the barrier.
 // kG128 also writes DeepGEMM's 1x128 FP8 quant of the bf16 output (UE8M0 scales packed four to an
 // int32, column-major, TMA-aligned), bit-identical to per_token_group_quant's packed16 path on it.
-template <typename Tile, RMSNormMode kMode, bool kCastXBeforeOutMul, bool kUsePDL, bool kAddend, bool kG128>
+template <
+    typename Tile,
+    RMSNormMode kMode,
+    bool kCastXBeforeOutMul,
+    bool kUsePDL,
+    bool kAddend,
+    bool kG128,
+    bool kMxfp8G32 = false>
 __global__ __launch_bounds__(Tile::kNumThreads) void rmsnorm_kernel(const RMSNormParams __grid_constant__ params) {
   using namespace device;
   using T = typename Tile::T;
@@ -108,9 +115,14 @@ __global__ __launch_bounds__(Tile::kNumThreads) void rmsnorm_kernel(const RMSNor
   constexpr bool kMixedFMA = std::is_same_v<T, bf16_t> && SGL_ARCH_BLACKWELL_OR_GREATER;
   static_assert(sizeof(T) == 2, "fp16 / bf16 only");
   static_assert(!kAddend || kFusedAdd, "the addend joins the residual add");
+  static_assert(!(kG128 && kMxfp8G32), "choose at most one block-scaled epilogue");
   static_assert(!kG128 || (!kQuant && std::is_same_v<T, bf16_t>), "the 1x128 quant reads the bf16 output");
+  static_assert(!kMxfp8G32 || (!kQuant && std::is_same_v<T, bf16_t>), "the 1x32 mxfp8 quant reads the bf16 output");
   constexpr uint32_t kG128Lanes = 128 / Tile::kVecElems;
+  constexpr uint32_t kG32Lanes = 32 / Tile::kVecElems;
   static_assert(!kG128 || (kThreadsPerRow % kG128Lanes == 0 && Tile::kDim % 512 == 0), "whole 128-groups per lane run");
+  static_assert(
+      !kMxfp8G32 || (kThreadsPerRow % kG32Lanes == 0 && Tile::kDim % 128 == 0), "whole 32-groups per lane run");
 
   const auto tid = threadIdx.x % kThreadsPerRow;
   const auto row_in_cta = threadIdx.x / kThreadsPerRow;
@@ -298,6 +310,55 @@ __global__ __launch_bounds__(Tile::kNumThreads) void rmsnorm_kernel(const RMSNor
           }
         }
       }
+      if constexpr (kMxfp8G32) {
+        constexpr uint32_t kColBlocks = Tile::kDim / 128;
+        T2 amax2 = math::abs(out[0]);
+#pragma unroll
+        for (uint32_t j = 1; j < kPacks; ++j) {
+          amax2 = math::max(amax2, math::abs(out[j]));
+        }
+        const auto amax2_f = cast<fp32x2_t>(warp::reduce_max<kG32Lanes>(amax2));
+        const float amax = math::max(amax2_f.x, amax2_f.y);
+        const float normalized = amax * (1.0f / 448.0f);
+        const uint32_t bits = __float_as_uint(normalized);
+        const uint32_t exponent = (bits >> 23) & 0xFFu;
+        const uint32_t mantissa = bits & 0x7FFFFFu;
+        const bool bump = (mantissa != 0u) && !((exponent == 0u) && (mantissa <= 0x400000u));
+        const uint32_t sf = (normalized <= 0.0f) ? 0u : min(exponent + static_cast<uint32_t>(bump), 254u);
+        const float quant_scale = (sf == 0u) ? 0.0f : __uint_as_float((254u - sf) << 23);
+        AlignedVector<fp8x2_e4m3_t, kPacks> q;
+#pragma unroll
+        for (uint32_t j = 0; j < kPacks; ++j) {
+          const auto vf = cast<fp32x2_t>(out[j]);
+          q[j] = fp8x2_e4m3_t{fp32x2_t{vf.x * quant_scale, vf.y * quant_scale}};
+        }
+        const uint32_t hvec = i * kThreadsPerRow + tid;
+        if (valid && Tile::in_bound(i, tid)) {
+          q.store(params.g128_out + static_cast<int64_t>(row) * params.g128_stride, hvec);
+          if (hvec % kG32Lanes == 0) {
+            const uint64_t g = hvec / kG32Lanes;
+            const uint64_t r = row;
+            const uint64_t tile = (r >> 7) * kColBlocks + (g >> 2);
+            const uint64_t off = (tile << 9) + ((r & 31ull) << 4) + (((r & 127ull) >> 5) << 2) + (g & 3ull);
+            params.g128_scales[off] = static_cast<uint8_t>(sf);
+          }
+        }
+      }
+    }
+    if constexpr (kMxfp8G32) {
+      if (blockIdx.x == 0u) {
+        constexpr uint32_t kColBlocks = Tile::kDim / 128;
+        const uint32_t padded_rows = ((params.num_tokens + 127u) / 128u) * 128u;
+        const uint32_t total_words = (padded_rows - params.num_tokens) * kColBlocks;
+        auto* scales_u32 = reinterpret_cast<uint32_t*>(params.g128_scales);
+        for (uint32_t w = threadIdx.x; w < total_words; w += Tile::kNumThreads) {
+          const uint64_t r = params.num_tokens + (w / kColBlocks);
+          const uint64_t cb = w % kColBlocks;
+          const uint64_t tile = (r >> 7) * kColBlocks + cb;
+          const uint64_t word_off = (tile << 7) + ((r & 31ull) << 2) + ((r & 127ull) >> 5);
+          scales_u32[word_off] = 0u;
+        }
+      }
     }
   }
 
@@ -317,7 +378,8 @@ template <
     uint32_t kThreadsPerRow,
     uint32_t kRowsPerCTA,
     bool kAddend = false,
-    bool kG128 = false>
+    bool kG128 = false,
+    bool kMxfp8G32 = false>
 struct RMSNormKernel {
   static constexpr bool kFusedAdd = (kMode == RMSNormMode::FUSED_ADD || kMode == RMSNormMode::FUSED_ADD_QUANT);
   static constexpr bool kQuant = (kMode == RMSNormMode::QUANT || kMode == RMSNormMode::FUSED_ADD_QUANT);
@@ -326,7 +388,7 @@ struct RMSNormKernel {
 #endif
   static_assert(kVecBytes <= device::kMaxVecBytes, "vector width exceeds this arch");
   using Tile = RMSNormTile<T, kDim, kVecBytes, kThreadsPerRow, kRowsPerCTA>;
-  static constexpr auto kernel = rmsnorm_kernel<Tile, kMode, kCastXBeforeOutMul, kUsePDL, kAddend, kG128>;
+  static constexpr auto kernel = rmsnorm_kernel<Tile, kMode, kCastXBeforeOutMul, kUsePDL, kAddend, kG128, kMxfp8G32>;
 
   static void
   run(const tvm::ffi::TensorView input,
@@ -443,6 +505,22 @@ struct RMSNormKernel {
       params.g128_stride = g128_out.value().stride(0);
       params.g128_scales = static_cast<uint8_t*>(sf.data_ptr());
       params.g128_col_bytes = static_cast<uint32_t>(padded_rows * 4);
+    } else if constexpr (kMxfp8G32) {
+      CHECK_HOST(g128_out.has_value() && g128_scales.has_value()) << "module built with the 1x32 mxfp8 quant";
+      TensorMatcher({N, D})
+          .with_strides({-1, 1})
+          .with_dtype<fp8_e4m3_t>()
+          .with_device(device_sym)
+          .ensure_alignment(kVecBytes / 2)
+          .verify(g128_out.value());
+      const auto& sf = g128_scales.value();
+      const int64_t padded_rows = (N.unwrap() + 127) / 128 * 128;
+      CHECK_HOST(
+          sf.dim() == 1 && sf.size(0) == padded_rows * (D / 32) && sf.dtype().code == kDLUInt && sf.dtype().bits == 8)
+          << "mxfp8 scales must be 128x4 swizzled uint8 [ceil(T, 128) * (D / 32)]";
+      params.g128_out = static_cast<fp8_e4m3_t*>(g128_out.value().data_ptr());
+      params.g128_stride = g128_out.value().stride(0);
+      params.g128_scales = static_cast<uint8_t*>(sf.data_ptr());
     }
 
     const auto num_tokens = static_cast<uint32_t>(N.unwrap());
@@ -451,6 +529,353 @@ struct RMSNormKernel {
     const auto num_blocks = div_ceil(num_tokens, kRowsPerCTA);
     LaunchKernel(num_blocks, Tile::kNumThreads, device_sym.unwrap())  //
         .enable_pdl(kUsePDL)(kernel, params);
+  }
+};
+
+struct DualRMSNormMxfp8G32Params {
+  const void* __restrict__ q_input;
+  const void* __restrict__ q_weight;
+  void* __restrict__ q_output;
+  fp8_e4m3_t* __restrict__ q_fp8_out;
+  uint8_t* __restrict__ q_scales;
+  int64_t q_input_stride;
+  int64_t q_output_stride;
+  int64_t q_fp8_stride;
+  float q_eps;
+  const void* __restrict__ k_input;
+  const void* __restrict__ k_weight;
+  void* __restrict__ k_output;
+  int64_t k_input_stride;
+  int64_t k_output_stride;
+  float k_eps;
+  uint32_t num_tokens;
+};
+
+template <typename TileQ, typename TileK, bool kUsePDL>
+__global__ __launch_bounds__(
+    TileQ::kNumThreads >= TileK::kNumThreads
+        ? TileQ::kNumThreads
+        : TileK::
+              kNumThreads) void dual_rmsnorm_mxfp8_g32_kernel(const DualRMSNormMxfp8G32Params __grid_constant__ params) {
+  using namespace device;
+  using T = typename TileQ::T;
+  using T2 = packed_t<T>;
+  constexpr uint32_t kNumThreads = TileQ::kNumThreads >= TileK::kNumThreads ? TileQ::kNumThreads : TileK::kNumThreads;
+  constexpr uint32_t kMaxWarps = TileQ::kWarpsPerRow >= TileK::kWarpsPerRow ? TileQ::kWarpsPerRow : TileK::kWarpsPerRow;
+  constexpr bool kMixedFMA = std::is_same_v<T, bf16_t> && SGL_ARCH_BLACKWELL_OR_GREATER;
+  __shared__ float s_partial[kMaxWarps];
+
+  const uint32_t num_tokens = params.num_tokens;
+  const bool is_q = blockIdx.x < num_tokens;
+  const uint32_t row = is_q ? blockIdx.x : blockIdx.x - num_tokens;
+  const uint32_t tid = threadIdx.x;
+
+  if (is_q) {
+    using vec_t = AlignedVector<T2, TileQ::kPacks>;
+    constexpr uint32_t kPacks = TileQ::kPacks;
+    constexpr uint32_t kVecsPerThread = TileQ::kVecsPerThread;
+    constexpr uint32_t kThreads = TileQ::kThreadsPerRow;
+    constexpr uint32_t kWarps = TileQ::kWarpsPerRow;
+    constexpr uint32_t kG32Lanes = 32 / TileQ::kVecElems;
+    constexpr uint32_t kColBlocks = TileQ::kDim / 128;
+    constexpr float kInvDim = 1.0f / static_cast<float>(TileQ::kDim);
+    static_assert(kThreads % kG32Lanes == 0 && TileQ::kDim % 128 == 0);
+
+    vec_t weight[kVecsPerThread];
+    if (tid < kThreads) {
+#pragma unroll
+      for (uint32_t i = 0; i < kVecsPerThread; ++i) {
+        if (TileQ::in_bound(i, tid)) {
+          weight[i].load(params.q_weight, i * kThreads + tid);
+        } else {
+          weight[i].fill(T2{});
+        }
+      }
+    }
+    PDLWaitPrimary<kUsePDL>();
+    if (num_tokens <= 16) PDLTriggerSecondary<kUsePDL>();
+
+    if (tid < kThreads) {
+      const auto input_ptr = assume_global(pointer::offset<T>(params.q_input, row * params.q_input_stride));
+      vec_t x[kVecsPerThread];
+#pragma unroll
+      for (uint32_t i = 0; i < kVecsPerThread; ++i) {
+        if (TileQ::in_bound(i, tid)) {
+          x[i].load(input_ptr, i * kThreads + tid);
+        } else {
+          x[i].fill(T2{});
+        }
+      }
+      float acc0 = 0.0f, acc1 = 0.0f;
+#pragma unroll
+      for (uint32_t i = 0; i < kVecsPerThread; ++i) {
+#pragma unroll
+        for (uint32_t j = 0; j < kPacks; ++j) {
+          if constexpr (kMixedFMA) {
+            const auto& e = unpack(x[i][j]);
+            acc0 = math::fma_f32_bf16(e[0], e[0], acc0);
+            acc1 = math::fma_f32_bf16(e[1], e[1], acc1);
+          } else {
+            const auto v = cast<fp32x2_t>(x[i][j]);
+            acc0 = fmaf(v.x, v.x, acc0);
+            acc1 = fmaf(v.y, v.y, acc1);
+          }
+        }
+      }
+      constexpr uint32_t kReduceLanes = std::min(kThreads, kWarpThreads);
+      float sum = warp::reduce_sum<kReduceLanes>(acc0 + acc1);
+      if constexpr (kWarps > 1) {
+        if (tid % kWarpThreads == 0) s_partial[tid / kWarpThreads] = sum;
+        __syncthreads();
+        sum = 0.0f;
+#pragma unroll
+        for (uint32_t w = 0; w < kWarps; ++w)
+          sum += s_partial[w];
+      }
+      const float r = math::rsqrt(sum * kInvDim + params.q_eps);
+      const auto output_ptr = assume_global(pointer::offset<T>(params.q_output, row * params.q_output_stride));
+#pragma unroll
+      for (uint32_t i = 0; i < kVecsPerThread; ++i) {
+        vec_t out;
+#pragma unroll
+        for (uint32_t j = 0; j < kPacks; ++j) {
+          fp32x2_t sc;
+          if constexpr (kMixedFMA) {
+            const auto& e = unpack(x[i][j]);
+            const auto& g = unpack(weight[i][j]);
+            sc = fp32x2_t{math::fma_f32_bf16(e[0], g[0], -0.0f) * r, math::fma_f32_bf16(e[1], g[1], -0.0f) * r};
+          } else {
+            const auto v = cast<fp32x2_t>(x[i][j]);
+            const auto w = cast<fp32x2_t>(weight[i][j]);
+            sc = fp32x2_t{v.x * w.x * r, v.y * w.y * r};
+          }
+          out[j] = cast<T2>(sc);
+        }
+        const uint32_t hvec = i * kThreads + tid;
+        if (TileQ::in_bound(i, tid)) out.store(output_ptr, hvec);
+
+        T2 amax2 = math::abs(out[0]);
+#pragma unroll
+        for (uint32_t j = 1; j < kPacks; ++j) {
+          amax2 = math::max(amax2, math::abs(out[j]));
+        }
+        const auto amax2_f = cast<fp32x2_t>(warp::reduce_max<kG32Lanes>(amax2));
+        const float amax = math::max(amax2_f.x, amax2_f.y);
+        const float normalized = amax * (1.0f / 448.0f);
+        const uint32_t bits = __float_as_uint(normalized);
+        const uint32_t exponent = (bits >> 23) & 0xFFu;
+        const uint32_t mantissa = bits & 0x7FFFFFu;
+        const bool bump = (mantissa != 0u) && !((exponent == 0u) && (mantissa <= 0x400000u));
+        const uint32_t sf = (normalized <= 0.0f) ? 0u : min(exponent + static_cast<uint32_t>(bump), 254u);
+        const float quant_scale = (sf == 0u) ? 0.0f : __uint_as_float((254u - sf) << 23);
+        AlignedVector<fp8x2_e4m3_t, kPacks> q;
+#pragma unroll
+        for (uint32_t j = 0; j < kPacks; ++j) {
+          const auto vf = cast<fp32x2_t>(out[j]);
+          q[j] = fp8x2_e4m3_t{fp32x2_t{vf.x * quant_scale, vf.y * quant_scale}};
+        }
+        if (TileQ::in_bound(i, tid)) {
+          q.store(params.q_fp8_out + static_cast<int64_t>(row) * params.q_fp8_stride, hvec);
+          if (hvec % kG32Lanes == 0) {
+            const uint64_t g = hvec / kG32Lanes;
+            const uint64_t r64 = row;
+            const uint64_t tile = (r64 >> 7) * kColBlocks + (g >> 2);
+            const uint64_t off = (tile << 9) + ((r64 & 31ull) << 4) + (((r64 & 127ull) >> 5) << 2) + (g & 3ull);
+            params.q_scales[off] = static_cast<uint8_t>(sf);
+          }
+        }
+      }
+    } else if constexpr (kWarps > 1) {
+      __syncthreads();
+    }
+    if (blockIdx.x == 0u) {
+      const uint32_t padded_rows = ((num_tokens + 127u) / 128u) * 128u;
+      const uint32_t total_words = (padded_rows - num_tokens) * kColBlocks;
+      auto* scales_u32 = reinterpret_cast<uint32_t*>(params.q_scales);
+      for (uint32_t w = tid; w < total_words; w += kNumThreads) {
+        const uint64_t r64 = num_tokens + (w / kColBlocks);
+        const uint64_t cb = w % kColBlocks;
+        const uint64_t tile = (r64 >> 7) * kColBlocks + cb;
+        const uint64_t word_off = (tile << 7) + ((r64 & 31ull) << 2) + ((r64 & 127ull) >> 5);
+        scales_u32[word_off] = 0u;
+      }
+    }
+  } else {
+    using vec_t = AlignedVector<T2, TileK::kPacks>;
+    constexpr uint32_t kPacks = TileK::kPacks;
+    constexpr uint32_t kVecsPerThread = TileK::kVecsPerThread;
+    constexpr uint32_t kThreads = TileK::kThreadsPerRow;
+    constexpr uint32_t kWarps = TileK::kWarpsPerRow;
+    constexpr float kInvDim = 1.0f / static_cast<float>(TileK::kDim);
+
+    vec_t weight[kVecsPerThread];
+    if (tid < kThreads) {
+#pragma unroll
+      for (uint32_t i = 0; i < kVecsPerThread; ++i) {
+        if (TileK::in_bound(i, tid)) {
+          weight[i].load(params.k_weight, i * kThreads + tid);
+        } else {
+          weight[i].fill(T2{});
+        }
+      }
+    }
+    PDLWaitPrimary<kUsePDL>();
+    if (num_tokens <= 16) PDLTriggerSecondary<kUsePDL>();
+
+    if (tid < kThreads) {
+      const auto input_ptr = assume_global(pointer::offset<T>(params.k_input, row * params.k_input_stride));
+      vec_t x[kVecsPerThread];
+#pragma unroll
+      for (uint32_t i = 0; i < kVecsPerThread; ++i) {
+        if (TileK::in_bound(i, tid)) {
+          x[i].load(input_ptr, i * kThreads + tid);
+        } else {
+          x[i].fill(T2{});
+        }
+      }
+      float acc0 = 0.0f, acc1 = 0.0f;
+#pragma unroll
+      for (uint32_t i = 0; i < kVecsPerThread; ++i) {
+#pragma unroll
+        for (uint32_t j = 0; j < kPacks; ++j) {
+          if constexpr (kMixedFMA) {
+            const auto& e = unpack(x[i][j]);
+            acc0 = math::fma_f32_bf16(e[0], e[0], acc0);
+            acc1 = math::fma_f32_bf16(e[1], e[1], acc1);
+          } else {
+            const auto v = cast<fp32x2_t>(x[i][j]);
+            acc0 = fmaf(v.x, v.x, acc0);
+            acc1 = fmaf(v.y, v.y, acc1);
+          }
+        }
+      }
+      constexpr uint32_t kReduceLanes = std::min(kThreads, kWarpThreads);
+      float sum = warp::reduce_sum<kReduceLanes>(acc0 + acc1);
+      if constexpr (kWarps > 1) {
+        if (tid % kWarpThreads == 0) s_partial[tid / kWarpThreads] = sum;
+        __syncthreads();
+        sum = 0.0f;
+#pragma unroll
+        for (uint32_t w = 0; w < kWarps; ++w)
+          sum += s_partial[w];
+      }
+      const float r = math::rsqrt(sum * kInvDim + params.k_eps);
+      const auto output_ptr = assume_global(pointer::offset<T>(params.k_output, row * params.k_output_stride));
+#pragma unroll
+      for (uint32_t i = 0; i < kVecsPerThread; ++i) {
+        vec_t out;
+#pragma unroll
+        for (uint32_t j = 0; j < kPacks; ++j) {
+          fp32x2_t sc;
+          if constexpr (kMixedFMA) {
+            const auto& e = unpack(x[i][j]);
+            const auto& g = unpack(weight[i][j]);
+            sc = fp32x2_t{math::fma_f32_bf16(e[0], g[0], -0.0f) * r, math::fma_f32_bf16(e[1], g[1], -0.0f) * r};
+          } else {
+            const auto v = cast<fp32x2_t>(x[i][j]);
+            const auto w = cast<fp32x2_t>(weight[i][j]);
+            sc = fp32x2_t{v.x * w.x * r, v.y * w.y * r};
+          }
+          out[j] = cast<T2>(sc);
+        }
+        if (TileK::in_bound(i, tid)) out.store(output_ptr, i * kThreads + tid);
+      }
+    } else if constexpr (kWarps > 1) {
+      __syncthreads();
+    }
+  }
+  if (num_tokens > 16) PDLTriggerSecondary<kUsePDL>();
+}
+
+template <
+    typename T,
+    int64_t kDimQ,
+    int64_t kDimK,
+    bool kUsePDL,
+    uint32_t kVecBytes,
+    uint32_t kThreadsQ,
+    uint32_t kThreadsK>
+struct DualRMSNormMxfp8G32Kernel {
+  using TileQ = RMSNormTile<T, kDimQ, kVecBytes, kThreadsQ, 1>;
+  using TileK = RMSNormTile<T, kDimK, kVecBytes, kThreadsK, 1>;
+  static constexpr uint32_t kNumThreads =
+      TileQ::kNumThreads >= TileK::kNumThreads ? TileQ::kNumThreads : TileK::kNumThreads;
+
+  static void
+  run(const tvm::ffi::TensorView q_input,
+      const tvm::ffi::TensorView q_weight,
+      const tvm::ffi::TensorView q_output,
+      const tvm::ffi::TensorView q_fp8_out,
+      const tvm::ffi::TensorView q_scales,
+      const float q_eps,
+      const tvm::ffi::TensorView k_input,
+      const tvm::ffi::TensorView k_weight,
+      const tvm::ffi::TensorView k_output,
+      const float k_eps) {
+    using namespace host;
+    auto N = SymbolicSize{"num_tokens"};
+    auto device_sym = SymbolicDevice{};
+    device_sym.set_options<kDLGPU>();
+    TensorMatcher({N, kDimQ})
+        .with_strides({-1, 1})
+        .with_dtype<T>()
+        .with_device(device_sym)
+        .ensure_alignment(kVecBytes)
+        .verify(q_input);
+    TensorMatcher({kDimQ}).with_dtype<T>().with_device(device_sym).ensure_alignment(kVecBytes).verify(q_weight);
+    TensorMatcher({N, kDimQ})
+        .with_strides({-1, 1})
+        .with_dtype<T>()
+        .with_device(device_sym)
+        .ensure_alignment(kVecBytes)
+        .verify(q_output);
+    TensorMatcher({N, kDimQ})
+        .with_strides({-1, 1})
+        .with_dtype<fp8_e4m3_t>()
+        .with_device(device_sym)
+        .ensure_alignment(kVecBytes / 2)
+        .verify(q_fp8_out);
+    TensorMatcher({N, kDimK})
+        .with_strides({-1, 1})
+        .with_dtype<T>()
+        .with_device(device_sym)
+        .ensure_alignment(kVecBytes)
+        .verify(k_input);
+    TensorMatcher({kDimK}).with_dtype<T>().with_device(device_sym).ensure_alignment(kVecBytes).verify(k_weight);
+    TensorMatcher({N, kDimK})
+        .with_strides({-1, 1})
+        .with_dtype<T>()
+        .with_device(device_sym)
+        .ensure_alignment(kVecBytes)
+        .verify(k_output);
+    const int64_t padded_rows = (N.unwrap() + 127) / 128 * 128;
+    CHECK_HOST(
+        q_scales.dim() == 1 && q_scales.size(0) == padded_rows * (kDimQ / 32) && q_scales.dtype().code == kDLUInt &&
+        q_scales.dtype().bits == 8)
+        << "q_scales must be 128x4 swizzled uint8 [ceil(T, 128) * (D / 32)]";
+
+    const auto num_tokens = static_cast<uint32_t>(N.unwrap());
+    if (num_tokens == 0) return;
+    DualRMSNormMxfp8G32Params params{};
+    params.q_input = q_input.data_ptr();
+    params.q_weight = q_weight.data_ptr();
+    params.q_output = q_output.data_ptr();
+    params.q_fp8_out = static_cast<fp8_e4m3_t*>(q_fp8_out.data_ptr());
+    params.q_scales = static_cast<uint8_t*>(q_scales.data_ptr());
+    params.q_input_stride = q_input.stride(0);
+    params.q_output_stride = q_output.stride(0);
+    params.q_fp8_stride = q_fp8_out.stride(0);
+    params.q_eps = q_eps;
+    params.k_input = k_input.data_ptr();
+    params.k_weight = k_weight.data_ptr();
+    params.k_output = k_output.data_ptr();
+    params.k_input_stride = k_input.stride(0);
+    params.k_output_stride = k_output.stride(0);
+    params.k_eps = k_eps;
+    params.num_tokens = num_tokens;
+
+    LaunchKernel(2 * num_tokens, kNumThreads, device_sym.unwrap())
+        .enable_pdl(kUsePDL)(dual_rmsnorm_mxfp8_g32_kernel<TileQ, TileK, kUsePDL>, params);
   }
 };
 

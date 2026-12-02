@@ -14,7 +14,13 @@ from sglang.kernels.ops.attention.fla.fused_norm_gate import FusedRMSNormGated
 from sglang.kernels.ops.layernorm.mhc import hc_contract
 from sglang.kernels.ops.layernorm.mhc import hc_post as _hc_post_fn
 from sglang.kernels.ops.layernorm.mhc import hc_pre as _hc_pre_fn
-from sglang.kernels.ops.layernorm.norm import RMSNormMode, precompile_rmsnorm
+from sglang.kernels.ops.layernorm.norm import (
+    RMSNormMode,
+    can_use_dual_rmsnorm_mxfp8_g32,
+    can_use_rmsnorm_mxfp8_g32,
+    precompile_dual_rmsnorm_mxfp8_g32,
+    precompile_rmsnorm,
+)
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.batch_overlap.two_batch_overlap import (
     model_forward_stages,
@@ -47,6 +53,7 @@ from sglang.srt.layers.layer_boundary import (
 )
 from sglang.srt.layers.layer_boundary.fusions.custom_all_reduce_fusion import (
     CustomAllReduceFusion,
+    install_terminal_finalize,
     oproj_push,
     oproj_push_scope,
     push_plane_fusion_supported,
@@ -144,6 +151,7 @@ from sglang.srt.runtime_context import (
     get_lora,
     get_mm,
     get_parallel,
+    get_platform,
     get_spec,
     linear_attn_parallel_group,
     linear_attn_tp_size,
@@ -1004,6 +1012,14 @@ class Glm5NextDecoderLayer(nn.Module):
         scale = getattr(proj, "weight_scale_inv", None)
         return scale is not None and scale.dtype == torch.int32
 
+    def _qkv_a_takes_mxfp8(self) -> bool:
+        from sglang.srt.layers.quantization.mxfp8_input import (
+            accepts_mxfp8_swizzled_input,
+        )
+
+        proj = getattr(self.self_attn, "fused_qkv_a_proj_with_mqa", None)
+        return accepts_mxfp8_swizzled_input(proj)
+
     @classmethod
     def stage_facts(cls, config, layer_id, *, is_nextn=False, mhc=None):
         """The attention and FFN stages the layer at ``layer_id`` declares:
@@ -1314,6 +1330,11 @@ class Glm5NextModel(nn.Module):
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
             self.norm = PPMissingLayer(return_tuple=True)
+        self.finalize_norm = (
+            install_terminal_finalize(self.layers, self.norm)
+            if self.pp_group.is_last_rank and _uses_push_ar_fusion()
+            else None
+        )
 
         self.gemm_output_zero_allocator_size = 0
         if (
@@ -1490,10 +1511,16 @@ class Glm5NextModel(nn.Module):
         if not self.pp_group.is_last_rank:
             return residual_batch.to_pp(hidden_states, forward_batch)
         else:
-            hidden_states = residual_batch.complete_output(hidden_states, forward_batch)
-            if not forward_batch.forward_mode.is_idle():
+            if forward_batch.forward_mode.is_idle():
+                hidden_states = residual_batch.complete_output(
+                    hidden_states, forward_batch
+                )
+            else:
                 hidden_states = residual_batch.final_norm(
-                    hidden_states, forward_batch, self.norm
+                    hidden_states,
+                    forward_batch,
+                    self.norm,
+                    finalize_norm=self.finalize_norm,
                 )
 
         if len(aux_hidden_states) == 0:
@@ -1539,21 +1566,75 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 multinode_two_shot_min_tokens=_PUSH_AR_MULTINODE_TWO_SHOT_MIN_ROWS,
             )
         # The weight scales are packed to int32 only once loading is done.
+        from sglang.srt.layers.quantization.mxfp8_input import (
+            accepts_mxfp8_swizzled_input,
+        )
+
+        is_sm100 = get_platform().is_sm100
+        can_mxfp8_norm = (
+            is_sm100
+            and not self.config.mhc
+            and can_use_rmsnorm_mxfp8_g32(self.config.hidden_size, torch.bfloat16)
+        )
         fp8_layers = q_a_layers = 0
+        mxfp8_attn_layers = mxfp8_ffn_layers = mxfp8_q_a_layers = 0
+        mxfp8_input_norm_layers = mxfp8_post_norm_layers = 0
         fusion = None
         for layer in self.model.layers:
             enable = getattr(layer.self_attn, "enable_q_a_norm_fp8", None)
             if enable is not None and enable(_FP8_INPUT_MIN_ROWS):
                 q_a_layers += 1
+            enable_mx = getattr(layer.self_attn, "enable_q_a_norm_mxfp8", None)
+            if is_sm100 and enable_mx is not None and enable_mx():
+                mxfp8_q_a_layers += 1
             fusion = getattr(layer.__dict__.get("attn_boundary"), "fusions", None)
             if fusion is not None and layer._qkv_a_takes_fp8():
                 fusion.attn_input_fp8_min_rows = _FP8_INPUT_MIN_ROWS
                 fp8_layers += 1
+            ffn_proj = getattr(
+                getattr(layer.mlp, "shared_experts", None), "gate_up_proj", None
+            ) or getattr(layer.mlp, "gate_up_proj", None)
+            ffn_takes_mxfp8 = accepts_mxfp8_swizzled_input(ffn_proj)
+            qkv_takes_mxfp8 = layer._qkv_a_takes_mxfp8()
+            if is_sm100 and fusion is not None:
+                if qkv_takes_mxfp8:
+                    fusion.attn_input_mxfp8 = True
+                    mxfp8_attn_layers += 1
+                if isinstance(fusion, CustomAllReduceFusion) and ffn_takes_mxfp8:
+                    fusion.ffn_input_mxfp8 = True
+                    mxfp8_ffn_layers += 1
+            if (
+                can_mxfp8_norm
+                and type(layer.input_layernorm) is RMSNorm
+                and qkv_takes_mxfp8
+            ):
+                layer.input_layernorm._attach_mxfp8_g32 = True
+                mxfp8_input_norm_layers += 1
+            if (
+                can_mxfp8_norm
+                and type(layer.post_attention_layernorm) is RMSNorm
+                and ffn_takes_mxfp8
+            ):
+                layer.post_attention_layernorm._attach_mxfp8_g32 = True
+                mxfp8_post_norm_layers += 1
         if fp8_layers or q_a_layers:
             log_info_on_rank0(
                 logger,
                 f"FP8 inputs: qkv_a from the {type(fusion).__name__} boundary on "
                 f"{fp8_layers} layers, q-LoRA norm on {q_a_layers} layers",
+            )
+        if (
+            mxfp8_attn_layers
+            or mxfp8_ffn_layers
+            or mxfp8_q_a_layers
+            or mxfp8_input_norm_layers
+            or mxfp8_post_norm_layers
+        ):
+            log_info_on_rank0(
+                logger,
+                f"MXFP8 inputs: attn_boundary={mxfp8_attn_layers}, "
+                f"ffn_boundary={mxfp8_ffn_layers}, q_a_norm={mxfp8_q_a_layers}, "
+                f"input_norm={mxfp8_input_norm_layers}, post_norm={mxfp8_post_norm_layers}",
             )
         if q_a_layers:
             precompile_rmsnorm(
@@ -1563,7 +1644,41 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 False,
                 g128=True,
             )
+        if mxfp8_q_a_layers:
+            precompile_rmsnorm(
+                self.config.q_lora_rank,
+                torch.bfloat16,
+                RMSNormMode.PLAIN,
+                False,
+                mxfp8_g32=True,
+            )
+            if can_use_dual_rmsnorm_mxfp8_g32(
+                self.config.q_lora_rank, self.config.kv_lora_rank, torch.bfloat16
+            ):
+                precompile_dual_rmsnorm_mxfp8_g32(
+                    self.config.q_lora_rank,
+                    self.config.kv_lora_rank,
+                    torch.bfloat16,
+                )
+        if mxfp8_input_norm_layers or mxfp8_post_norm_layers:
+            for mode in (RMSNormMode.PLAIN, RMSNormMode.FUSED_ADD):
+                precompile_rmsnorm(
+                    self.config.hidden_size,
+                    torch.bfloat16,
+                    mode,
+                    False,
+                    mxfp8_g32=True,
+                )
         if isinstance(fusion, DpAddNormFusion):
+            if mxfp8_attn_layers:
+                precompile_rmsnorm(
+                    self.config.hidden_size,
+                    torch.bfloat16,
+                    RMSNormMode.FUSED_ADD,
+                    False,
+                    addend=True,
+                    mxfp8_g32=True,
+                )
             for g128 in (False, True):
                 precompile_rmsnorm(
                     self.config.hidden_size,

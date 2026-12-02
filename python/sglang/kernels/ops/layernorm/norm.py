@@ -140,8 +140,14 @@ def _jit_rmsnorm_module(
     schedule: RMSNormSchedule,
     addend: bool = False,
     g128: bool = False,
+    mxfp8_g32: bool = False,
 ) -> Module:
-    ext = (addend, g128) if addend or g128 else ()
+    if mxfp8_g32:
+        ext = (addend, False, True)
+    elif addend or g128:
+        ext = (addend, g128)
+    else:
+        ext = ()
     args = make_cpp_args(
         dtype,
         dim,
@@ -185,6 +191,7 @@ def precompile_rmsnorm(
     *,
     addend: bool = False,
     g128: bool = False,
+    mxfp8_g32: bool = False,
 ) -> RMSNormDispatch:
     """Build both schedules of a signature at once, so a token count seen for the first time
     (e.g. inside a CUDA graph capture) never compiles."""
@@ -199,6 +206,7 @@ def precompile_rmsnorm(
             s,
             addend,
             g128,
+            mxfp8_g32,
         )
         for s in dict.fromkeys((decode, prefill))
     )
@@ -376,3 +384,129 @@ def fused_add_rmsnorm_g128(
         input, weight, None, residual, None, eps, addend, q, sf
     )
     return q, sf
+
+
+def can_use_rmsnorm_mxfp8_g32(hidden_size: int, dtype: torch.dtype) -> bool:
+    return (
+        dtype == torch.bfloat16
+        and hidden_size % 128 == 0
+        and is_supported_rmsnorm_hidden_size(hidden_size)
+        and not is_hip_runtime()
+    )
+
+
+def empty_mxfp8_g32(
+    m: int, k: int, device: torch.device
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    q = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=device)
+    padded_rows = ((m + 127) // 128) * 128
+    sf = torch.empty(padded_rows * (k // 32), dtype=torch.uint8, device=device)
+    return q, sf
+
+
+@debug_kernel_api
+def rmsnorm_mxfp8_g32(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    out: torch.Tensor,
+    eps: float = 1e-6,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    q, sf = empty_mxfp8_g32(input.size(0), input.size(-1), input.device)
+    dispatch = precompile_rmsnorm(
+        input.size(-1), input.dtype, RMSNormMode.PLAIN, False, mxfp8_g32=True
+    )
+    dispatch(input.size(0)).rmsnorm_ext(
+        input, weight, out, None, None, eps, None, q, sf
+    )
+    return q, sf
+
+
+@debug_kernel_api
+def fused_add_rmsnorm_mxfp8_g32(
+    input: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float = 1e-6,
+    *,
+    addend: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    q, sf = empty_mxfp8_g32(input.size(0), input.size(-1), input.device)
+    dispatch = precompile_rmsnorm(
+        input.size(-1),
+        input.dtype,
+        RMSNormMode.FUSED_ADD,
+        False,
+        addend=addend is not None,
+        mxfp8_g32=True,
+    )
+    dispatch(input.size(0)).rmsnorm_ext(
+        input, weight, None, residual, None, eps, addend, q, sf
+    )
+    return q, sf
+
+
+def can_use_dual_rmsnorm_mxfp8_g32(q_dim: int, k_dim: int, dtype: torch.dtype) -> bool:
+    return (
+        can_use_rmsnorm_mxfp8_g32(q_dim, dtype)
+        and is_supported_rmsnorm_hidden_size(k_dim)
+        and not is_musa_runtime()
+    )
+
+
+@cache_once
+def _jit_dual_rmsnorm_mxfp8_g32_module(
+    q_dim: int, k_dim: int, dtype: torch.dtype
+) -> Module:
+    q_dec, _, _ = _schedule_rmsnorm(q_dim, dtype.itemsize, False)
+    k_dec, _, _ = _schedule_rmsnorm(k_dim, dtype.itemsize, False)
+    vec_bytes = q_dec.vec_bytes
+    args = make_cpp_args(
+        dtype,
+        q_dim,
+        k_dim,
+        is_arch_support_pdl(),
+        vec_bytes,
+        q_dec.threads_per_row,
+        k_dec.threads_per_row,
+    )
+    return load_jit(
+        "dual_rmsnorm_mxfp8_g32",
+        *args,
+        cuda_files=["elementwise/rmsnorm.cuh"],
+        cuda_wrappers=[("run", f"DualRMSNormMxfp8G32Kernel<{args}>::run")],
+    )
+
+
+def precompile_dual_rmsnorm_mxfp8_g32(
+    q_dim: int, k_dim: int, dtype: torch.dtype
+) -> None:
+    _jit_dual_rmsnorm_mxfp8_g32_module(q_dim, k_dim, dtype)
+
+
+@debug_kernel_api
+def fused_dual_rmsnorm_mxfp8_g32(
+    q_input: torch.Tensor,
+    q_weight: torch.Tensor,
+    q_out: torch.Tensor,
+    q_eps: float,
+    k_input: torch.Tensor,
+    k_weight: torch.Tensor,
+    k_out: torch.Tensor,
+    k_eps: float,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    q_fp8, q_sf = empty_mxfp8_g32(q_input.size(0), q_input.size(-1), q_input.device)
+    _jit_dual_rmsnorm_mxfp8_g32_module(
+        q_input.size(-1), k_input.size(-1), q_input.dtype
+    ).run(
+        q_input,
+        q_weight,
+        q_out,
+        q_fp8,
+        q_sf,
+        q_eps,
+        k_input,
+        k_weight,
+        k_out,
+        k_eps,
+    )
+    return q_fp8, q_sf

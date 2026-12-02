@@ -82,6 +82,7 @@ K_INDEXER_KERNEL void fused_k_indexer_norm_rope(const __grid_constant__ FusedKIn
 
   if (work_id >= params.batch_size) return;
 
+  PDLWaitPrimary<kUsePDL>();
   const auto input_ptr = static_cast<const DType*>(params.k_input) + work_id * params.k_input_stride_batch;
 
   // `positions` may come from the immediately preceding grid (e.g. the DCP `index_select`), so read it after the wait.
@@ -271,6 +272,7 @@ K_INDEXER_KERNEL void fused_k_indexer_norm_rope_store(const __grid_constant__ Fu
 
   if (work_id >= params.batch_size) return;
 
+  PDLWaitPrimary<kUsePDL>();
   const auto input_ptr = static_cast<const DType*>(params.k_input) + work_id * params.k_input_stride_batch;
 
   // `positions` may come from the immediately preceding grid (e.g. the DCP `index_select`), so read it after the wait.

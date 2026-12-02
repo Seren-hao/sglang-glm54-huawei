@@ -287,7 +287,12 @@ class DSAMetadataManagementMixin:
             seqlens_32_2d = metadata.cache_seqlens_int32.contiguous().view(bs, 1)
             if metadata.paged_mqa_ctx_lens_2d is None:
                 object.__setattr__(metadata, "paged_mqa_ctx_lens_2d", seqlens_32_2d)
-            else:
+            elif not (
+                metadata.paged_mqa_ctx_lens_2d.data_ptr() == seqlens_32_2d.data_ptr()
+                and metadata.paged_mqa_ctx_lens_2d.shape == seqlens_32_2d.shape
+                and metadata.paged_mqa_ctx_lens_2d.stride() == seqlens_32_2d.stride()
+                and metadata.paged_mqa_ctx_lens_2d.dtype == seqlens_32_2d.dtype
+            ):
                 metadata.paged_mqa_ctx_lens_2d.copy_(seqlens_32_2d)
 
         self._copy_kpool_metadata_from_sibling(metadata, src_metadata)

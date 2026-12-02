@@ -72,8 +72,11 @@ class MetadataGlueGraph:
     @staticmethod
     def _leaves(attn_backend) -> List[Any]:
         backends = [attn_backend]
-        if attn_backend.attn_backend_list is not None:
+        if getattr(attn_backend, "attn_backend_list", None) is not None:
             backends.extend(attn_backend.attn_backend_list)
+        child_backends = getattr(attn_backend, "attn_backends", None)
+        if isinstance(child_backends, (list, tuple)):
+            backends.extend(child_backends)
         return backends
 
     def is_captured(self, key) -> bool:
@@ -96,7 +99,8 @@ class MetadataGlueGraph:
         """Run ``init_forward_metadata_out_graph`` for this replay, through the
         captured glue graph once it is ready."""
         if any(
-            backend.requires_eager_metadata for backend in self._leaves(attn_backend)
+            getattr(backend, "requires_eager_metadata", False)
+            for backend in self._leaves(attn_backend)
         ):
             self.disabled = True
             self.eager += 1
@@ -145,7 +149,11 @@ class MetadataGlueGraph:
             attn_backend.init_forward_metadata_out_graph(fb_view)
             return
 
-        st["meta"] = [(b, b.forward_metadata) for b in self._leaves(attn_backend)]
+        st["meta"] = [
+            (b, b.forward_metadata)
+            for b in self._leaves(attn_backend)
+            if hasattr(b, "forward_metadata")
+        ]
         st["graph"] = graph
         # Capture records without executing; replay once to do this step's prep.
         graph.replay()

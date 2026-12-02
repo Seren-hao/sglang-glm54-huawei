@@ -148,9 +148,40 @@ class MRotaryEmbedding(RotaryEmbedding):
         """``[tokens, rotary_dim]`` fp32 ``[cos..., sin...]`` at each token's axis
         positions, for rotary kernels that read one cache row per token: index it
         with ``arange(tokens)``."""
+        if _is_cuda:
+            from sglang.kernels.ops.attention.mrope_cos_sin_rows import (
+                can_use_mrope_cos_sin_rows,
+                mrope_cos_sin_rows,
+            )
+
+            row_axes = getattr(self, "_row_axes", None)
+            if can_use_mrope_cos_sin_rows(self.cos_sin_cache, positions, row_axes):
+                return mrope_cos_sin_rows(
+                    self.cos_sin_cache, positions, row_axes, return_indices=False
+                )
         return self.cos_sin_cache[
             positions[self._row_axes].t(), self._row_lanes
         ].float()
+
+    def cos_sin_rows_and_indices(
+        self, positions: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """``(cos_sin_rows, arange(tokens))`` in a single PDL launch on CUDA."""
+        if _is_cuda:
+            from sglang.kernels.ops.attention.mrope_cos_sin_rows import (
+                can_use_mrope_cos_sin_rows,
+                mrope_cos_sin_rows,
+            )
+
+            row_axes = getattr(self, "_row_axes", None)
+            if can_use_mrope_cos_sin_rows(self.cos_sin_cache, positions, row_axes):
+                return mrope_cos_sin_rows(
+                    self.cos_sin_cache, positions, row_axes, return_indices=True
+                )
+        return (
+            self.cos_sin_rows(positions),
+            torch.arange(positions.shape[-1], device=positions.device),
+        )
 
     @property
     def _legacy_axis_map(self) -> Optional[torch.Tensor]:
@@ -378,6 +409,33 @@ class MRotaryEmbedding(RotaryEmbedding):
         query, key = self(positions, query, key)
         query_out.copy_(query)
         return key
+
+    def forward_single_triton(
+        self,
+        positions: torch.Tensor,
+        x: torch.Tensor,
+    ) -> torch.Tensor:
+        """Rotate a single ``[tokens, heads, head_size]`` tensor (q_pe or k_pe alone)
+        via ``triton_mrope_fused_into`` with bit-exact parity to joint ``forward``."""
+        assert self.mrope_section
+        self._match_cos_sin_cache_dtype(x)
+        x_out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+        empty = torch.empty((x.shape[0], 0, x.shape[2]), dtype=x.dtype, device=x.device)
+        triton_mrope_fused_into(
+            x,
+            empty,
+            x_out,
+            empty,
+            self.cos_sin_cache,
+            positions,
+            self.mrope_section,
+            self.rotary_dim,
+            self.mrope_interleaved,
+            self.mrope_interleaved_glm,
+            self.is_neox_style,
+            self._legacy_axis_map,
+        )
+        return x_out
 
     def forward_npu(
         self,

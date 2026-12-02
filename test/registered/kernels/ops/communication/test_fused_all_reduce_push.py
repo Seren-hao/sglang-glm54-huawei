@@ -607,5 +607,77 @@ def test_sandwich_norm(rows, top_k, next_norm, cluster_size, transport):
     _check(outs, refs)
 
 
+@pytest.mark.parametrize("rows", [1, 4, 16, 44])
+@pytest.mark.parametrize("shared", [False, True])
+def test_moe_finalize_prefetch_metadata_and_store_bit_exact(rows, shared):
+    _, comm = _init()
+    top_k, hidden = 8, 6144
+    two_shot = rows >= TWO_SHOT_MIN_ROWS
+    gamma = _gamma(hidden)
+    for _ in range(3):
+        gemm2 = _rand(rows * top_k, hidden, scale=0.1)
+        idx, weights = _routing(rows, top_k, torch.float32)
+        sh = _rand(rows, hidden) if shared else None
+        residual = _rand(rows, hidden, same=True)
+        ref_n, ref_r = fused_all_reduce.push.moe_finalize_all_reduce_residual_norm(
+            comm.obj,
+            gemm2,
+            idx,
+            weights,
+            sh,
+            residual,
+            gamma,
+            EPS,
+            cluster_size=CLUSTER[hidden],
+            two_shot=two_shot,
+            residual_out=torch.empty_like(residual),
+            prefetch_metadata=False,
+        )
+        torch.cuda.synchronize()
+        got_n, got_r = fused_all_reduce.push.moe_finalize_all_reduce_residual_norm(
+            comm.obj,
+            gemm2,
+            idx,
+            weights,
+            sh,
+            residual,
+            gamma,
+            EPS,
+            cluster_size=CLUSTER[hidden],
+            two_shot=two_shot,
+            residual_out=torch.empty_like(residual),
+            prefetch_metadata=True,
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(got_n, ref_n)
+        assert torch.equal(got_r, ref_r)
+        if not two_shot:
+            ref_s = fused_all_reduce.push.moe_finalize_all_reduce(
+                comm.obj,
+                gemm2,
+                idx,
+                weights,
+                sh,
+                cluster_size=CLUSTER[hidden],
+                prefetch_metadata=False,
+            )
+            torch.cuda.synchronize()
+            got_s = fused_all_reduce.push.moe_finalize_all_reduce(
+                comm.obj,
+                gemm2,
+                idx,
+                weights,
+                sh,
+                cluster_size=CLUSTER[hidden],
+                prefetch_metadata=True,
+            )
+            torch.cuda.synchronize()
+            assert torch.equal(got_s, ref_s)
+            partial = _finalize(gemm2, idx, weights, top_k)
+            if shared:
+                partial = (partial.float() + sh.float()).bfloat16()
+            _check((got_s,), (_all_reduce(partial),))
+
+
 if __name__ == "__main__":
     multigpu_pytest_main(__name__, __file__, num_gpus=(4,))

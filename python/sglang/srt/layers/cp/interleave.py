@@ -474,6 +474,63 @@ class DSAInterleaveCPIndexerOverlap:
         self.forward_batch = forward_batch
         self._kv = None
         self._deferred = None
+        self._kv_pending = None
+        self._kv_stream = None
+        self._kv_local_ref = None
+
+    def can_early_kv_gather(self, *, defer_materialization: bool) -> bool:
+        """Whether an eager interleave-CP skip-topk layer can launch the KV all-gather
+        as soon as local k_nope/k_pe are ready (overlapping with local MLA Q-prep)."""
+        from sglang.srt.model_executor.runner import get_is_capture_mode
+        from sglang.srt.model_executor.runner_utils.prefill_graph import (
+            is_in_prefill_graph_scope,
+        )
+        from sglang.srt.utils import is_cuda
+
+        return (
+            is_cuda()
+            and not defer_materialization
+            and is_interleave_extend(self.forward_batch)
+            and not get_is_capture_mode()
+            and not is_in_breakable_cuda_graph()
+            and not is_in_prefill_graph_scope()
+        )
+
+    def start_kv_gather(self, k_nope: torch.Tensor, k_pe: torch.Tensor) -> None:
+        """Pack local KV (FP8 when raw-FP8 backend) and start async CP KV gather."""
+        from sglang.srt.runtime_context import get_stream
+
+        kv_local = self._pack_local_kv(k_nope, k_pe)
+        current_stream = torch.cuda.current_stream()
+        stream = get_stream("dsa_cp_kv")
+        stream.wait_stream(current_stream)
+        kv_local.record_stream(stream)
+        with torch.cuda.stream(stream):
+            if kv_local.dtype == torch.float8_e4m3fn:
+                kv_full = (
+                    get_cp_strategy()
+                    .gather_kv_cache(kv_local.view(torch.uint8), self.forward_batch)
+                    .view(kv_local.dtype)
+                )
+            else:
+                kv_full = get_cp_strategy().gather_kv_cache(
+                    kv_local, self.forward_batch
+                )
+        self._kv_local_ref = kv_local
+        self._kv_pending = kv_full
+        self._kv_stream = stream
+
+    def finish_kv_gather(self) -> None:
+        """Join the async CP KV gather started by :meth:`start_kv_gather`."""
+        if self._kv_pending is None:
+            return
+        current_stream = torch.cuda.current_stream()
+        current_stream.wait_stream(self._kv_stream)
+        self._kv_pending.record_stream(current_stream)
+        self._kv = self._kv_pending
+        self._kv_pending = None
+        self._kv_stream = None
+        self._kv_local_ref = None
 
     @property
     def can_fuse_bmm(self):
@@ -568,7 +625,9 @@ class DSAInterleaveCPIndexerOverlap:
         from sglang.srt.layers.attention.dsa_backend import prepare_kv_for_attention
 
         attention = self.attention
-        if self._deferred is not None:
+        if self._kv_pending is not None:
+            self.finish_kv_gather()
+        elif self._deferred is not None:
             if defer_materialization:
                 from sglang.kernels.ops.attention.utils import (
                     mla_quantize_and_rope_for_fp8,

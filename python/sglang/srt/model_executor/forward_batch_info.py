@@ -961,6 +961,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         ragged_verify_layout: Optional[RaggedVerifyLayout] = None,
         extend_position_info=None,
         spec_mrope_positions: Optional[torch.Tensor] = None,
+        draft_position_shift_applied: bool = False,
         pp_loras: Optional[set[Optional[str]]] = None,
         iteration_ids: Optional[IterationIds] = None,
         write_cols: Optional[Cols] = None,
@@ -1265,7 +1266,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             ret.extend_logprob_start_lens_cpu = extend_logprob_start_lens
 
         draft_shift = draft_input_position_shift(model_runner, ret.forward_mode)
-        if draft_shift:
+        if draft_shift and not draft_position_shift_applied:
             ret.positions = ret.positions + draft_shift
 
         if model_runner.ngram_embedding_manager.enabled:
@@ -1284,7 +1285,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             if precomputed_mrope is not None:
                 ret.mrope_positions = (
                     precomputed_mrope + draft_shift
-                    if draft_shift
+                    if draft_shift and not draft_position_shift_applied
                     else precomputed_mrope
                 )
             elif (

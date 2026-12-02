@@ -811,7 +811,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             else:
                 self.processor = _processor
                 self.tokenizer = get_tokenizer_from_processor(self.processor)
-                os.environ["TOKENIZERS_PARALLELISM"] = "false"
+                # Keep Rust tokenizers Rayon pool enabled when parallel prompt encoding is active;
+                # forked multimodal CPU workers disable it in _init_cpu_worker.
+                os.environ.setdefault(
+                    "TOKENIZERS_PARALLELISM",
+                    "true" if envs.SGLANG_PARALLEL_PROMPT_ENCODE.get() else "false",
+                )
         else:
             self.mm_processor = self.processor = None
 

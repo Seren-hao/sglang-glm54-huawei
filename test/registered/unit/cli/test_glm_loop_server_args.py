@@ -536,6 +536,160 @@ class TestGlmLoopServerArgs(CustomTestCase):
                 _deepseek_moe_quant_resolution(make_view(moe_a2a_backend="megamoe")),
             )
 
+    def test_sm103_h64_fp8_prefill_defaults_to_prims_ts_and_honors_guards(self):
+        from unittest.mock import patch
+
+        hf_d576 = make_hf_config(
+            num_attention_heads=64, kv_lora_rank=512, qk_rope_head_dim=64
+        )
+
+        def run(args, *, is_sm100=True, device_sm=103, has_prims_ts=True, hf=hf_d576):
+            with (
+                override_platform(
+                    is_npu=False,
+                    is_xpu=False,
+                    is_hip=False,
+                    is_sm100=is_sm100,
+                    device_sm=device_sm,
+                ),
+                patch(
+                    "sglang.srt.arg_groups.model_overrides.glm_loop._prims_ts_available",
+                    return_value=has_prims_ts,
+                ),
+            ):
+                args._resolved_overrides = collect_model_override_declarations(
+                    "GlmLoopForConditionalGeneration", args, hf
+                )
+            validate_glm_loop_server_args(args, hf)
+            return {
+                key: value
+                for _, fields in args._resolved_overrides
+                for key, value in fields.items()
+            }
+
+        for label, overrides in (
+            (
+                "4p_prefill",
+                dict(
+                    tp_size=4,
+                    attn_dp_size=4,
+                    disaggregation_mode="prefill",
+                ),
+            ),
+            ("dep8", dict(tp_size=8, attn_dp_size=8)),
+            ("dep4", dict(tp_size=4, attn_dp_size=4)),
+            ("tp1", dict(tp_size=1, attn_dp_size=1)),
+        ):
+            with self.subTest(positive=label):
+                resolved = run(
+                    make_server_args(
+                        kv_cache_dtype="fp8_e4m3",
+                        dsa_prefill_backend=None,
+                        dsa_decode_backend=None,
+                        **overrides,
+                    )
+                )
+                self.assertEqual(resolved["dsa_prefill_backend"], "prims_ts")
+                self.assertEqual(resolved["dsa_decode_backend"], "trtllm")
+
+        for explicit in ("trtllm", "flashmla_sparse"):
+            with self.subTest(explicit_prefill=explicit):
+                args = make_server_args(
+                    kv_cache_dtype="fp8_e4m3",
+                    tp_size=8,
+                    attn_dp_size=8,
+                    dsa_prefill_backend=explicit,
+                    dsa_decode_backend=explicit,
+                )
+                resolved = run(args)
+                self.assertNotIn("dsa_prefill_backend", resolved)
+
+        for label, overrides, plat_kw in (
+            (
+                "4d_decode_worker",
+                dict(tp_size=4, attn_dp_size=4, disaggregation_mode="decode"),
+                {},
+            ),
+            ("tp8_h8", dict(tp_size=8, attn_dp_size=1), {}),
+            ("tp4_h16", dict(tp_size=4, attn_dp_size=1), {}),
+            (
+                "tp8_pcp8_h8",
+                dict(
+                    tp_size=8,
+                    dp_size=1,
+                    ep_size=1,
+                    attn_dp_size=1,
+                    moe_dense_tp_size=None,
+                    moe_a2a_backend="none",
+                    enable_prefill_cp=True,
+                    attn_cp_size=8,
+                    cp_strategy="interleave",
+                ),
+                {},
+            ),
+            (
+                "unified_memory",
+                dict(tp_size=8, attn_dp_size=8, enable_unified_memory=True),
+                {},
+            ),
+            (
+                "hisparse",
+                dict(tp_size=8, attn_dp_size=8, enable_hisparse=True),
+                {},
+            ),
+            ("sm100_b200", dict(tp_size=8, attn_dp_size=8), dict(device_sm=100)),
+            (
+                "hopper_sm90",
+                dict(tp_size=8, attn_dp_size=8),
+                dict(is_sm100=False, device_sm=90),
+            ),
+            (
+                "missing_prims_ts",
+                dict(tp_size=8, attn_dp_size=8),
+                dict(has_prims_ts=False),
+            ),
+        ):
+            with self.subTest(guard=label):
+                resolved = run(
+                    make_server_args(
+                        kv_cache_dtype="fp8_e4m3",
+                        dsa_prefill_backend=None,
+                        dsa_decode_backend=None,
+                        **overrides,
+                    ),
+                    **plat_kw,
+                )
+                self.assertEqual(resolved["dsa_prefill_backend"], "trtllm")
+                self.assertEqual(resolved["dsa_decode_backend"], "trtllm")
+
+        resolved_auto = run(
+            make_server_args(
+                kv_cache_dtype="auto",
+                tp_size=8,
+                attn_dp_size=8,
+                dsa_prefill_backend=None,
+                dsa_decode_backend=None,
+            )
+        )
+        self.assertEqual(resolved_auto["dsa_prefill_backend"], "flashmla_sparse")
+        self.assertEqual(resolved_auto["dsa_decode_backend"], "flashmla_sparse")
+        self.assertEqual(resolved_auto["kv_cache_dtype"], "bfloat16")
+
+        hf_other_dims = make_hf_config(
+            num_attention_heads=64, kv_lora_rank=256, qk_rope_head_dim=64
+        )
+        resolved_dims = run(
+            make_server_args(
+                kv_cache_dtype="fp8_e4m3",
+                tp_size=8,
+                attn_dp_size=8,
+                dsa_prefill_backend=None,
+                dsa_decode_backend=None,
+            ),
+            hf=hf_other_dims,
+        )
+        self.assertEqual(resolved_dims["dsa_prefill_backend"], "trtllm")
+
 
 if __name__ == "__main__":
     unittest.main()

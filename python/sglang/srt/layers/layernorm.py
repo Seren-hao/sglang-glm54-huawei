@@ -142,7 +142,13 @@ if _is_hip:
 
 if _is_cuda:
     from sglang.kernels.ops.layernorm.norm import (
+        can_use_rmsnorm_mxfp8_g32 as _can_use_jit_rmsnorm_mxfp8_g32,
+    )
+    from sglang.kernels.ops.layernorm.norm import (
         fused_add_rmsnorm as _jit_fused_add_rmsnorm,
+    )
+    from sglang.kernels.ops.layernorm.norm import (
+        fused_add_rmsnorm_mxfp8_g32 as _jit_fused_add_rmsnorm_mxfp8_g32,
     )
     from sglang.kernels.ops.layernorm.norm import (
         fused_add_rmsnorm_quant as _jit_fused_add_rmsnorm_quant,
@@ -151,6 +157,9 @@ if _is_cuda:
         is_supported_rmsnorm_hidden_size as _is_supported_jit_rmsnorm_hidden_size,
     )
     from sglang.kernels.ops.layernorm.norm import rmsnorm as _jit_rmsnorm
+    from sglang.kernels.ops.layernorm.norm import (
+        rmsnorm_mxfp8_g32 as _jit_rmsnorm_mxfp8_g32,
+    )
     from sglang.kernels.ops.layernorm.norm import rmsnorm_quant as _jit_rmsnorm_quant
 
     # The JIT rmsnorm family is tuned on SM100 (B200 / B300); other archs keep flashinfer.
@@ -454,6 +463,7 @@ class RMSNorm(BaseFusedOp):
 
     # The projection that consumes this norm's output; see fuse_input_quant().
     _quant_linear: Optional[nn.Module] = None
+    _attach_mxfp8_g32: bool = False
 
     def __init__(
         self,
@@ -659,6 +669,25 @@ class RMSNorm(BaseFusedOp):
                 if post_residual_addition is not None:
                     residual = residual + post_residual_addition
                 if (
+                    self._attach_mxfp8_g32
+                    and not needs_reshape
+                    and x.shape[0] > 0
+                    and x.dtype == torch.bfloat16
+                    and self.weight.dtype == torch.bfloat16
+                    and x.is_contiguous()
+                    and residual.is_contiguous()
+                    and _can_use_jit_rmsnorm_mxfp8_g32(x.shape[-1], x.dtype)
+                ):
+                    from sglang.srt.layers.quantization.mxfp8_input import (
+                        Mxfp8SwizzledInput,
+                        attach_mxfp8_input,
+                    )
+
+                    q, sf = _jit_fused_add_rmsnorm_mxfp8_g32(
+                        x, residual, self.weight.data, self.variance_epsilon
+                    )
+                    attach_mxfp8_input(x, Mxfp8SwizzledInput(q, sf))
+                elif (
                     self.use_jit_rmsnorm
                     and x.dtype in _JIT_RMSNORM_DTYPES
                     and x.dtype == self.weight.dtype
@@ -671,6 +700,25 @@ class RMSNorm(BaseFusedOp):
                         x, residual, self.weight.data, self.variance_epsilon
                     )
                 result = x, residual
+        elif (
+            self._attach_mxfp8_g32
+            and not needs_reshape
+            and x.shape[0] > 0
+            and x.dtype == torch.bfloat16
+            and self.weight.dtype == torch.bfloat16
+            and x.is_contiguous()
+            and _can_use_jit_rmsnorm_mxfp8_g32(x.shape[-1], x.dtype)
+        ):
+            from sglang.srt.layers.quantization.mxfp8_input import (
+                Mxfp8SwizzledInput,
+                attach_mxfp8_input,
+            )
+
+            result = torch.empty_like(x)
+            q, sf = _jit_rmsnorm_mxfp8_g32(
+                x, self.weight.data, result, self.variance_epsilon
+            )
+            attach_mxfp8_input(result, Mxfp8SwizzledInput(q, sf))
         elif (
             self.use_jit_rmsnorm
             and x.dtype in _JIT_RMSNORM_DTYPES

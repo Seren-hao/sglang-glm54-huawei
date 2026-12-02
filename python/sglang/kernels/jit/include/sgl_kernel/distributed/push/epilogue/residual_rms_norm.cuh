@@ -12,13 +12,15 @@ using tvm::ffi::TensorView, tvm::ffi::Optional;
 /// `residual_out = bf16(x + residual)`, `out = rmsnorm(residual_out)`; with `kFp8G128`, also `out`'s 1x128 FP8 quant
 /// with UE8M0 scales packed four to an int32, column-major and TMA-aligned (DeepGEMM's activation layout),
 /// bit-identical to per_token_group_quant's packed path.
-template <uint32_t kHiddenSize, bool kFp8G128 = false>
+template <uint32_t kHiddenSize, bool kFp8G128 = false, bool kMxfp8G32 = false>
 struct ResidualRMSNorm {
  public:
   using Vec = VecStorage<bf16_t>;
   template <uint32_t kClusterSize, uint32_t kNumWarps>
   using Smem = ClusterRowSum<kClusterSize, kNumWarps, 1>;
+  static_assert(!(kFp8G128 && kMxfp8G32), "choose at most one quantized epilogue");
   static_assert(!kFp8G128 || kHiddenSize % 512 == 0, "a scale word holds 4 groups of 128 values");
+  static_assert(!kMxfp8G32 || kHiddenSize % 128 == 0, "a 128x4 swizzle tile holds 4 groups of 32 values");
 
   struct Params {
     bf16_t* out;                // [num_tokens, kHiddenSize]
@@ -26,9 +28,10 @@ struct ResidualRMSNorm {
     bf16_t* residual_out;       // [num_tokens, kHiddenSize], may alias `residual`
     const bf16_t* norm_weight;  // [kHiddenSize]
     float eps;
-    fp8_e4m3_t* quantized;     // [num_tokens, kHiddenSize] (kFp8G128)
-    uint8_t* scales;           // int32 [num_tokens, kHiddenSize / 512], column-major, TMA-aligned (kFp8G128)
+    fp8_e4m3_t* quantized;     // [num_tokens, kHiddenSize] (kFp8G128 | kMxfp8G32)
+    uint8_t* scales;           // packed UE8M0 (kFp8G128) or 128x4 swizzled UE8M0 (kMxfp8G32)
     uint32_t scale_col_bytes;  // byte stride between the scale columns (kFp8G128)
+    uint32_t num_tokens;
   };
 
   SGL_DEVICE ResidualRMSNorm(const Params& p, uint32_t row, uint32_t col, uint32_t vid)
@@ -49,6 +52,7 @@ struct ResidualRMSNorm {
     const Vec normed = smem.rms_norm(sum, m_norm_weight, m_params.eps, 1.0f / kHiddenSize);
     normed.store(assume_global(m_params.out), m_vid);
     if constexpr (kFp8G128) quantize(normed);
+    if constexpr (kMxfp8G32) quantize_mxfp8(normed);
   }
 
   static Params make_params(
@@ -60,19 +64,22 @@ struct ResidualRMSNorm {
       float eps,
       Optional<TensorView> quantized = {},
       Optional<TensorView> scales = {}) {
-    CHECK_HOST(quantized.has_value() == kFp8G128 && scales.has_value() == kFp8G128);
+    constexpr bool kHasQuant = kFp8G128 || kMxfp8G32;
+    CHECK_HOST(quantized.has_value() == kHasQuant && scales.has_value() == kHasQuant);
     shape.verify_tensor(out, kHiddenSize);
     shape.verify_tensor(residual, kHiddenSize);
     shape.verify_tensor(residual_out, kHiddenSize);
     shape.verify_weight(norm_weight, kHiddenSize);
     uint32_t scale_col_bytes = 0;
-    if constexpr (kFp8G128) {
-      host::TensorMatcher({shape.m_tokens, kHiddenSize})  // quantized (output)
+    const int64_t num_tokens = shape.get_num_tokens();
+    if constexpr (kHasQuant) {
+      host::TensorMatcher({shape.m_tokens, kHiddenSize})
           .with_dtype<fp8_e4m3_t>()
           .with_device(shape.m_device)
           .ensure_alignment(16)
           .verify(*quantized);
-      const int64_t num_tokens = shape.get_num_tokens();
+    }
+    if constexpr (kFp8G128) {
       const int64_t padded_rows = (num_tokens + 3) / 4 * 4;
       const auto& sf = *scales;
       CHECK_HOST(
@@ -80,6 +87,12 @@ struct ResidualRMSNorm {
           sf.stride(1) == padded_rows && sf.dtype().code == kDLInt && sf.dtype().bits == 32)
           << "scales must be the TMA-aligned column-major packed UE8M0 int32 [T, H / 512] view";
       scale_col_bytes = static_cast<uint32_t>(padded_rows * 4);
+    } else if constexpr (kMxfp8G32) {
+      const int64_t padded_rows = (num_tokens + 127) / 128 * 128;
+      const int64_t expected_bytes = padded_rows * (kHiddenSize / 32);
+      const auto& sf = *scales;
+      CHECK_HOST(sf.dim() == 1 && sf.size(0) == expected_bytes && sf.dtype().code == kDLUInt && sf.dtype().bits == 8)
+          << "scales must be 128x4 swizzled uint8 [ceil(T, 128) * (H / 32)]";
     }
     return {
         .out = get_pointer<bf16_t>(out),
@@ -90,6 +103,7 @@ struct ResidualRMSNorm {
         .quantized = get_pointer<fp8_e4m3_t>(quantized),
         .scales = get_pointer<uint8_t>(scales),
         .scale_col_bytes = scale_col_bytes,
+        .num_tokens = static_cast<uint32_t>(num_tokens),
     };
   }
 
@@ -120,6 +134,52 @@ struct ResidualRMSNorm {
     }
   }
 
+  SGL_DEVICE void quantize_mxfp8(const Vec& value) const {
+    constexpr uint32_t kRowVecs = kHiddenSize / 8;
+    constexpr uint32_t kColBlocks = kHiddenSize / 128;
+    bf16x2_t amax2 = math::abs(value[0]);
+#pragma unroll
+    for (uint32_t j = 1; j < kVecPairs<bf16_t>; ++j) {
+      amax2 = math::max(amax2, math::abs(value[j]));
+    }
+    const auto amax2_f = cast<fp32x2_t>(warp::reduce_max<4>(amax2));
+    const float amax = math::max(amax2_f.x, amax2_f.y);
+    const float normalized = amax * (1.0f / 448.0f);
+    const uint32_t bits = __float_as_uint(normalized);
+    const uint32_t exponent = (bits >> 23) & 0xFFu;
+    const uint32_t mantissa = bits & 0x7FFFFFu;
+    const bool bump = (mantissa != 0u) && !((exponent == 0u) && (mantissa <= 0x400000u));
+    const uint32_t sf = (normalized <= 0.0f) ? 0u : min(exponent + static_cast<uint32_t>(bump), 254u);
+    const float quant_scale = (sf == 0u) ? 0.0f : __uint_as_float((254u - sf) << 23);
+
+    AlignedVector<fp8x2_e4m3_t, kVecPairs<bf16_t>> q;
+#pragma unroll
+    for (uint32_t j = 0; j < kVecPairs<bf16_t>; ++j) {
+      const auto vf = cast<fp32x2_t>(value[j]);
+      q[j] = fp8x2_e4m3_t{fp32x2_t{vf.x * quant_scale, vf.y * quant_scale}};
+    }
+    q.store(m_params.quantized + static_cast<int64_t>(m_row) * kHiddenSize, m_col);
+    if ((m_col & 3u) == 0u) {
+      const uint64_t g = m_col >> 2;
+      const uint64_t r = m_row;
+      const uint64_t tile = (r >> 7) * kColBlocks + (g >> 2);
+      const uint64_t off = (tile << 9) + ((r & 31ull) << 4) + (((r & 127ull) >> 5) << 2) + (g & 3ull);
+      m_params.scales[off] = static_cast<uint8_t>(sf);
+    }
+    if (m_row == 0u) {
+      const uint32_t padded_rows = ((m_params.num_tokens + 127u) / 128u) * 128u;
+      const uint32_t total_words = (padded_rows - m_params.num_tokens) * kColBlocks;
+      auto* scales_u32 = reinterpret_cast<uint32_t*>(m_params.scales);
+      for (uint32_t w = m_col; w < total_words; w += kRowVecs) {
+        const uint64_t r = m_params.num_tokens + (w / kColBlocks);
+        const uint64_t cb = w % kColBlocks;
+        const uint64_t tile = (r >> 7) * kColBlocks + cb;
+        const uint64_t word_off = (tile << 7) + ((r & 31ull) << 2) + ((r & 127ull) >> 5);
+        scales_u32[word_off] = 0u;
+      }
+    }
+  }
+
   const Params& m_params;
   uint32_t m_row;
   uint32_t m_col;
@@ -132,5 +192,6 @@ struct ResidualRMSNorm {
 static_assert(Epilogue<ResidualRMSNorm<6144>>);
 // GLM-5
 static_assert(Epilogue<ResidualRMSNorm<6144, true>>);
+static_assert(Epilogue<ResidualRMSNorm<6144, false, true>>);
 
 }  // namespace sglang::device::distributed::push

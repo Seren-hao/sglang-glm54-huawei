@@ -27,7 +27,18 @@ import torch
 
 from sglang.srt.configs.glm_loop import resolve_glm_loop_layout
 from sglang.srt.layers.attention.dsa.dsa_loop import PaddedQueryBuffer
-from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
+from sglang.srt.layers.layer_boundary import layer_stack
+from sglang.srt.layers.layer_boundary.fusions.custom_all_reduce_fusion import (
+    CustomAllReduceFusion,
+    install_terminal_finalize,
+)
+from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
+from sglang.srt.models.glm5_next import (
+    _PUSH_AR_MAX_FINALIZE_ROWS,
+    _PUSH_AR_MAX_ROWS,
+    Glm5NextForConditionalGeneration,
+    _uses_push_ar_fusion,
+)
 from sglang.srt.models.glm5_next_nextn import Glm5NextForConditionalGenerationNextN
 from sglang.srt.models.glm_loop import (
     attach_padded_query_buffer,
@@ -60,6 +71,33 @@ class GlmLoopForConditionalGenerationNextN(Glm5NextForConditionalGenerationNextN
         self.query_buffer = PaddedQueryBuffer()
         attach_padded_query_buffer(attn, self.query_buffer)
         enable_small_m_gemv(self.model.decoder)
+        if _uses_push_ar_fusion() and not getattr(self.config, "mhc", False):
+            decoder = self.model.decoder
+            defers_finalize = (
+                isinstance(decoder.mlp, DeepseekV2MoE)
+                and (
+                    decoder.mlp.experts.supports_deferred_finalize
+                    or decoder.mlp.experts.supports_routed_deferred_finalize
+                )
+                and decoder.mlp.num_fused_shared_experts == 0
+                and not decoder.mlp._shared_expert_tp1
+            )
+            fusion = CustomAllReduceFusion(
+                hidden_size=self.config.hidden_size,
+                max_rows=_PUSH_AR_MAX_ROWS,
+                max_finalize_rows=_PUSH_AR_MAX_FINALIZE_ROWS,
+                defers_finalize=defers_finalize,
+            )
+            with layer_stack():
+                decoder.attn_boundary, decoder.ffn_boundary = decoder._build_stages(
+                    input_layernorm=decoder.input_layernorm,
+                    post_attention_layernorm=decoder.post_attention_layernorm,
+                    qkv_latent_func=decoder.self_attn.prepare_qkv_latent,
+                    fusions=fusion,
+                )
+            self.model.finalize_norm = install_terminal_finalize(
+                [decoder], self.model.shared_head.norm
+            )
 
     @torch.no_grad()
     def forward(

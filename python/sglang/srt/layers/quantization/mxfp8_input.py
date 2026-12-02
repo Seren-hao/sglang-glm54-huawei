@@ -19,6 +19,24 @@ class Mxfp8SwizzledInput(NamedTuple):
     scales: torch.Tensor
 
 
+_MXFP8_INPUT_ATTR = "_sglang_mxfp8_swizzled_input"
+
+
+def attach_mxfp8_input(x: torch.Tensor, quant: Mxfp8SwizzledInput) -> None:
+    setattr(x, _MXFP8_INPUT_ATTR, quant)
+
+
+def take_mxfp8_input(x, layer):
+    quant = getattr(x, _MXFP8_INPUT_ATTR, None)
+    if quant is None:
+        return x
+    if not isinstance(x, torch.Tensor) or quant.data.shape != x.shape:
+        return x
+    if not accepts_mxfp8_swizzled_input(layer):
+        return x
+    return quant
+
+
 def accepts_mxfp8_swizzled_input(linear) -> bool:
     """Whether a linear can consume the explicit 128x4 producer contract."""
     qm = getattr(linear, "quant_method", None)

@@ -93,6 +93,7 @@ from sglang.srt.layers.quantization.mxfp8_block_convert import (
 from sglang.srt.layers.quantization.mxfp8_input import (
     Mxfp8SwizzledInput,
     batch_invariant_or_deterministic,
+    take_mxfp8_input,
 )
 from sglang.srt.layers.quantization.unquant import (
     UnquantizedFusedMoEMethod,
@@ -1474,7 +1475,7 @@ class Fp8LinearMethod(LinearMethodBase):
         if _is_hip and self.block_fp8_as_mxfp8 and self.mxfp8_dense_backend.is_gfx95():
             return fp8_hip.apply_dense(self, layer, x, bias)
 
-        x = take_g128_input(x, layer)
+        x = take_mxfp8_input(take_g128_input(x, layer), layer)
         mxfp8_view = self.use_mxfp8 or (
             self.block_fp8_as_mxfp8 and layer.block_fp8_mxfp8_ready
         )

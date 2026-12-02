@@ -30,6 +30,7 @@ class MoeDeferredFinalize(DeferredFinalize, frozen=True):
     gated_shared_output: torch.Tensor | None
     m: int
     finish: Callable[[], torch.Tensor]
+    prefetch_metadata: bool = False
 
     def complete(self) -> torch.Tensor:
         return self.finish()
@@ -63,5 +64,8 @@ class MoeDeferredFinalize(DeferredFinalize, frozen=True):
                 finalize_flashinfer_trtllm_deferred_output(
                     deferred_output, gated_shared_output
                 )
+            ),
+            prefetch_metadata=bool(
+                getattr(deferred_output, "prefetch_metadata", False)
             ),
         )

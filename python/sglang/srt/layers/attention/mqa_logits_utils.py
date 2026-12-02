@@ -191,11 +191,17 @@ def mqa_logits_aligned_rows_per_chunk(
     budget_bytes: int,
     elem_bytes: int = MQA_LOGITS_BYTES_PER_ELEM,
     block_q: int = 4,
+    sm_count: Optional[int] = None,
 ) -> int:
     row_bytes = mqa_logits_aligned_row_bytes(num_cols, elem_bytes=elem_bytes)
     max_blocks = budget_bytes // max(row_bytes * block_q, 1)
     if max_blocks >= 1:
         max_rows = min(num_rows, int(max_blocks * block_q))
+        if sm_count is not None and sm_count > 0 and max_rows < num_rows:
+            wave_rows = sm_count * block_q
+            if max_rows >= wave_rows:
+                # Align chunks to whole SM waves so each DeepGEMM launch avoids partial-wave tails.
+                return (max_rows // wave_rows) * wave_rows
         num_chunks = ceil_div(num_rows, max_rows)
         balanced = ceil_div(ceil_div(num_rows, num_chunks), block_q) * block_q
         return min(max_rows, balanced)

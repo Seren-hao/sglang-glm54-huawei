@@ -79,6 +79,15 @@ def fp8_g128_outputs(
     return q, s
 
 
+def mxfp8_g32_outputs(
+    num_tokens: int, hidden_size: int, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    q = torch.empty(num_tokens, hidden_size, dtype=torch.float8_e4m3fn, device=device)
+    padded_rows = ((num_tokens + 127) // 128) * 128
+    s = torch.empty(padded_rows * (hidden_size // 32), dtype=torch.uint8, device=device)
+    return q, s
+
+
 def all_reduce_residual_norm(
     comm: Communicator,
     partial: torch.Tensor,
@@ -90,6 +99,7 @@ def all_reduce_residual_norm(
     two_shot: bool,
     residual_out: Optional[torch.Tensor] = None,
     fp8_quant: bool = False,
+    mxfp8_quant: bool = False,
 ) -> tuple:
     """``residual_out = bf16(allreduce(partial) + residual)``, ``out = rmsnorm(residual_out)``.
 
@@ -97,13 +107,20 @@ def all_reduce_residual_norm(
               ``fp8_quant``, ``(out, residual_out, (quantized, scales))``: ``out``'s 1x128 FP8 quant in DeepGEMM's
               packed UE8M0 activation layout (:func:`fp8_g128_outputs`).
     """
+    assert not (fp8_quant and mxfp8_quant)
     num_tokens, hidden_size = partial.shape
     out = torch.empty_like(partial)
     residual_out = residual if residual_out is None else residual_out
-    quant = fp8_g128_outputs(num_tokens, hidden_size, out.device) if fp8_quant else None
-    result = (out, residual_out) + ((quant,) if fp8_quant else ())
+    if fp8_quant:
+        quant = fp8_g128_outputs(num_tokens, hidden_size, out.device)
+    elif mxfp8_quant:
+        quant = mxfp8_g32_outputs(num_tokens, hidden_size, out.device)
+    else:
+        quant = None
+    result = (out, residual_out) + ((quant,) if quant is not None else ())
     if num_tokens == 0:
         return result
+    extra = (fp8_quant, True) if mxfp8_quant else (fp8_quant,)
     _module(
         "residual_rms_norm",
         "all_reduce_residual_norm",
@@ -111,7 +128,7 @@ def all_reduce_residual_norm(
         hidden_size,
         cluster_size,
         two_shot,
-        fp8_quant,
+        *extra,
     ).run(
         comm,
         out,
@@ -135,23 +152,31 @@ def all_reduce_residual_norm_prepushed(
     cluster_size: int,
     residual_out: Optional[torch.Tensor] = None,
     fp8_quant: bool = False,
+    mxfp8_quant: bool = False,
 ) -> tuple:
     """1-shot :func:`all_reduce_residual_norm` of a partial ``fp8_block_gemv_push`` already pushed into ``comm``'s
     plane; ``pushed`` is its ``[T, hidden]`` output, used for the shape only. Same returns."""
+    assert not (fp8_quant and mxfp8_quant)
     num_tokens, hidden_size = pushed.shape
     out = torch.empty_like(pushed)
     residual_out = residual if residual_out is None else residual_out
-    quant = fp8_g128_outputs(num_tokens, hidden_size, out.device) if fp8_quant else None
-    result = (out, residual_out) + ((quant,) if fp8_quant else ())
+    if fp8_quant:
+        quant = fp8_g128_outputs(num_tokens, hidden_size, out.device)
+    elif mxfp8_quant:
+        quant = mxfp8_g32_outputs(num_tokens, hidden_size, out.device)
+    else:
+        quant = None
+    result = (out, residual_out) + ((quant,) if quant is not None else ())
     if num_tokens == 0:
         return result
+    extra = (fp8_quant, True) if mxfp8_quant else (fp8_quant,)
     _module(
         "residual_rms_norm",
         "all_reduce_residual_norm_prepushed",
         comm.world_size,
         hidden_size,
         cluster_size,
-        fp8_quant,
+        *extra,
     ).run(
         comm,
         out,
@@ -178,17 +203,26 @@ def moe_finalize_all_reduce_residual_norm(
     two_shot: bool,
     residual_out: Optional[torch.Tensor] = None,
     fp8_quant: bool = False,
+    mxfp8_quant: bool = False,
+    prefetch_metadata: bool = False,
 ) -> tuple:
     """The deferred MoE finalize, plus ``shared_output`` when given, as this rank's partial, then the residual +
     RMSNorm epilogue of :func:`all_reduce_residual_norm`; top-k from ``expert_weights [T, K]``. Same returns.
     """
+    assert not (fp8_quant and mxfp8_quant)
     num_tokens, hidden_size = residual.shape
     out = torch.empty_like(residual)
     residual_out = residual if residual_out is None else residual_out
-    quant = fp8_g128_outputs(num_tokens, hidden_size, out.device) if fp8_quant else None
-    result = (out, residual_out) + ((quant,) if fp8_quant else ())
+    if fp8_quant:
+        quant = fp8_g128_outputs(num_tokens, hidden_size, out.device)
+    elif mxfp8_quant:
+        quant = mxfp8_g32_outputs(num_tokens, hidden_size, out.device)
+    else:
+        quant = None
+    result = (out, residual_out) + ((quant,) if quant is not None else ())
     if expert_weights.shape[0] == 0:
         return result
+    extra = (fp8_quant, True) if mxfp8_quant else (fp8_quant,)
     _module(
         "residual_rms_norm",
         "moe_finalize_all_reduce_residual_norm",
@@ -198,7 +232,7 @@ def moe_finalize_all_reduce_residual_norm(
         two_shot,
         expert_weights.shape[1],
         expert_weights.dtype,
-        fp8_quant,
+        *extra,
     ).run(
         comm,
         out,
@@ -211,8 +245,51 @@ def moe_finalize_all_reduce_residual_norm(
         norm_weight,
         float(eps),
         *(quant or (None, None)),
+        prefetch_metadata,
     )
     return result
+
+
+def moe_finalize_all_reduce(
+    comm: Communicator,
+    gemm2_out: torch.Tensor,
+    expanded_idx_to_permuted_idx: torch.Tensor,
+    expert_weights: torch.Tensor,
+    shared_output: Optional[torch.Tensor],
+    *,
+    cluster_size: int,
+    out: Optional[torch.Tensor] = None,
+    prefetch_metadata: bool = False,
+) -> torch.Tensor:
+    """1-shot ``out = allreduce(bf16(routed) + shared_output)``."""
+    num_tokens, hidden_size = expert_weights.shape[0], gemm2_out.shape[1]
+    out = (
+        torch.empty(
+            num_tokens, hidden_size, dtype=gemm2_out.dtype, device=gemm2_out.device
+        )
+        if out is None
+        else out
+    )
+    if num_tokens == 0:
+        return out
+    _module(
+        "store",
+        "moe_finalize_all_reduce",
+        comm.world_size,
+        hidden_size,
+        cluster_size,
+        expert_weights.shape[1],
+        expert_weights.dtype,
+    ).run(
+        comm,
+        out,
+        gemm2_out,
+        expanded_idx_to_permuted_idx,
+        expert_weights,
+        shared_output,
+        prefetch_metadata,
+    )
+    return out
 
 
 # Qwen4 decode

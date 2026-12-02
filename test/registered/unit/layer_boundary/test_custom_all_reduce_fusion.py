@@ -7,6 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from msgspec.structs import replace
 
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.layer_boundary import (
@@ -169,6 +170,17 @@ def test_final_norm_capture_owns_the_updated_residual(provider):
     torch.testing.assert_close(captures[0], updated)
     updated.zero_()
     torch.testing.assert_close(captures[0], torch.full_like(updated, 3))
+
+
+@pytest.mark.parametrize("prefetch", [False, True])
+def test_finalize_forwards_prefetch_metadata(provider, prefetch):
+    p = provider
+    handoff = replace(_handoff(), prefetch_metadata=prefetch)
+    residual = torch.zeros(2, 8, dtype=torch.bfloat16)
+    finalize, _ = p.fusion.attn_input_fusions(p.plan)
+    finalize(handoff, residual, p.batch, None)
+    p.finalize.assert_called_once()
+    assert p.finalize.call_args.kwargs["prefetch_metadata"] is prefetch
 
 
 if __name__ == "__main__":

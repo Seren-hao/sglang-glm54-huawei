@@ -142,6 +142,40 @@ def test_aligned_chunk_sizing_fits_within_budget_for_fp32_and_bf16():
     assert 8192 % rows_dep8_512k >= rows_dep8_512k - 64
 
 
+def test_sm_wave_aligned_chunking_minimizes_waves_within_budget():
+    budget = MQA_LOGITS_SCRATCH_MAX_BYTES
+    sm_count, block_q = 152, 4
+    wave_rows = sm_count * block_q
+    for num_rows, num_cols in (
+        (4096, 524_288),
+        (4096, 623_000),
+        (4096, 983_040),
+        (8192, 524_288),
+    ):
+        chunk = mqa_logits_aligned_rows_per_chunk(
+            num_rows=num_rows,
+            num_cols=num_cols,
+            budget_bytes=budget,
+            elem_bytes=MQA_LOGITS_BYTES_PER_ELEM,
+            block_q=block_q,
+            sm_count=sm_count,
+        )
+        assert chunk % wave_rows == 0
+        assert (
+            mqa_logits_alloc_bytes(
+                num_rows=chunk, num_cols=num_cols, elem_bytes=MQA_LOGITS_BYTES_PER_ELEM
+            )
+            <= budget
+        )
+        total_waves = 0
+        rem = num_rows
+        while rem > 0:
+            take = min(chunk, rem)
+            total_waves += (take + wave_rows - 1) // wave_rows
+            rem -= take
+        assert total_waves == (num_rows + wave_rows - 1) // wave_rows
+
+
 def test_scratch_pool_ctx_reuses_pool_and_respects_cap_and_capture():
     reset_mqa_logits_scratch_pools()
     created_pools = []

@@ -124,6 +124,7 @@ from sglang.srt.layers.attention.trtllm_mla_backend import (
     make_persistent_multi_ctas_kv_counter_buffer,
     trtllm_padded_heads,
 )
+from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
 from sglang.srt.layers.cp.base import get_cp_strategy
 from sglang.srt.layers.cp.utils import (
     cp_live_store_rows,
@@ -949,6 +950,9 @@ class DeepseekSparseAttnBackend(
         seed_dsa_topk_from_draft_extend: bool = False,
     ):
         super().__init__()
+        self._is_draft_worker = model_runner.is_draft_worker
+        self._skip_prefill = skip_prefill
+        self._verify_mask: Optional[VerifyMask] = None
         self.forward_metadata: DSAMetadata
         self.device = model_runner.device
         assert isinstance(model_runner.page_size, int)
@@ -2416,6 +2420,29 @@ class DeepseekSparseAttnBackend(
         # speculative_num_draft_tokens rows per request.
         self._ensure_multi_ctas_kv_counter_capacity(max(max_bs, max_num_tokens))
 
+        self._verify_mask = self._unread_verify_mask(max_bs)
+
+    def _unread_verify_mask(self, max_bs: int) -> Optional[VerifyMask]:
+        # DSA target verify is causal per request and never reads custom_mask;
+        # expose an unread QLEN_ONLY verify_mask for topk == 1 chains so
+        # build_eagle_verify_input takes single-kernel build_chain_tree instead
+        # of FULL_MASK + build_tree_kernel_efficient.
+        if self.topk != 1:
+            return None
+        return maybe_create_verify_mask(
+            is_draft_runner=self._is_draft_worker,
+            skip_prefill=self._skip_prefill,
+            max_bs=max_bs,
+            max_kv_len=self.max_kv_len,
+            num_draft_tokens=self.speculative_num_draft_tokens,
+            device=self.device,
+            is_read=False,
+        )
+
+    @property
+    def verify_mask(self) -> Optional[VerifyMask]:
+        return self._verify_mask
+
     def _multi_ctas_kv_counter_for(self, num_query_rows: int) -> Optional[torch.Tensor]:
         # A prefill batch wider than TRTLLM_MLA_MAX_BATCH_SIZE takes a temporary;
         # rebinding would free the allocation the decode graphs captured.
@@ -2874,7 +2901,14 @@ class DeepseekSparseAttnBackend(
             if not target_verify_ctx_lens_written:
                 if metadata.paged_mqa_ctx_lens_2d is None:
                     object.__setattr__(metadata, "paged_mqa_ctx_lens_2d", seqlens_32_2d)
-                else:
+                elif not (
+                    metadata.paged_mqa_ctx_lens_2d.data_ptr()
+                    == seqlens_32_2d.data_ptr()
+                    and metadata.paged_mqa_ctx_lens_2d.shape == seqlens_32_2d.shape
+                    and metadata.paged_mqa_ctx_lens_2d.stride()
+                    == seqlens_32_2d.stride()
+                    and metadata.paged_mqa_ctx_lens_2d.dtype == seqlens_32_2d.dtype
+                ):
                     metadata.paged_mqa_ctx_lens_2d.copy_(seqlens_32_2d)
         elif _IS_GFX95:
             lens = dsa_backend_hip.sharded_index_k_ctx_lens(
@@ -2970,7 +3004,12 @@ class DeepseekSparseAttnBackend(
             self._refresh_topk_v2_plan(metadata)
             if metadata.paged_mqa_ctx_lens_2d is None:
                 object.__setattr__(metadata, "paged_mqa_ctx_lens_2d", seqlens_32_2d)
-            else:
+            elif not (
+                metadata.paged_mqa_ctx_lens_2d.data_ptr() == seqlens_32_2d.data_ptr()
+                and metadata.paged_mqa_ctx_lens_2d.shape == seqlens_32_2d.shape
+                and metadata.paged_mqa_ctx_lens_2d.stride() == seqlens_32_2d.stride()
+                and metadata.paged_mqa_ctx_lens_2d.dtype == seqlens_32_2d.dtype
+            ):
                 metadata.paged_mqa_ctx_lens_2d.copy_(seqlens_32_2d)
         elif _IS_GFX95:
             lens = dsa_backend_hip.sharded_index_k_ctx_lens(
@@ -5985,22 +6024,24 @@ class DeepseekSparseAttnMultiStepBackend:
                 if backend.requires_eager_metadata:
                     backend.init_kernel_metadata(inner_fb)
 
+    @property
+    def requires_eager_metadata(self) -> bool:
+        return any(backend.requires_eager_metadata for backend in self.attn_backends)
+
     def _init_forward_metadata_replay(self, forward_batch: ForwardBatch) -> None:
         bs = forward_batch.batch_size
-        # Chain steps have different KV lengths and cannot share replay metadata.
+        # Chain steps have different KV lengths and cannot share replay metadata:
+        # write each step's fused replay metadata directly into its captured
+        # metadata buffers instead of precomputing temporary tensors and copying.
         if self.attn_backends[0].draft_decode_len:
             for backend in self.attn_backends:
-                precomputed = backend._precompute_replay_metadata(
+                backend._apply_cuda_graph_metadata(
                     bs=bs,
                     req_pool_indices=forward_batch.req_pool_indices,
                     seq_lens=forward_batch.seq_lens,
                     seq_lens_cpu=forward_batch.seq_lens_cpu,
                     forward_mode=ForwardMode.DECODE,
-                )
-                backend.init_forward_metadata_replay_cuda_graph_from_precomputed(
-                    bs=bs,
-                    precomputed=precomputed,
-                    forward_mode=ForwardMode.DECODE,
+                    spec_info=None,
                 )
             return
 

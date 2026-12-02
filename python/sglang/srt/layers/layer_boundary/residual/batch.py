@@ -174,8 +174,15 @@ def final_norm(
     if isinstance(hidden_states, DeferredFinalize):
         if residual is None:
             raise RuntimeError("invalid final deferred MoE handoff")
+        from sglang.srt.layers.layer_boundary.fusions.norm import fused_norm_gamma
+
+        gamma = fused_norm_gamma(layernorm)
+        if gamma is None:
+            raise RuntimeError(
+                f"final_norm cannot extract fused gamma from {type(layernorm).__name__}"
+            )
         hidden_states, residual = finalize_norm.finalize(
-            handoff=hidden_states, residual=residual, gamma=layernorm.gemma_weight
+            handoff=hidden_states, residual=residual, gamma=gamma
         )
         if capture is not None:
             capture(residual)

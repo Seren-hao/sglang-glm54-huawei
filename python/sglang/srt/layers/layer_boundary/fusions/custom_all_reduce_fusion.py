@@ -31,12 +31,15 @@ from sglang.srt.layers.layer_boundary import (
 )
 from sglang.srt.layers.layer_boundary.fusions.moe_finalize import MoeDeferredFinalize
 from sglang.srt.layers.layer_boundary.fusions.norm import fused_norm_gamma
-from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.linear import RowParallelLinear
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.layers.quantization.fp8 import uses_small_m_block_fp8_gemv
 from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
     can_fuse_all_reduce,
+)
+from sglang.srt.layers.quantization.mxfp8_input import (
+    Mxfp8SwizzledInput,
+    attach_mxfp8_input,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
@@ -114,6 +117,14 @@ def oproj_push_scope(
         raise RuntimeError("o_proj pushed a partial no FFN-input boundary took")
 
 
+def _publish_mxfp8(result):
+    if len(result) == 4:
+        normed, residual_out, quantized, scales = result
+        attach_mxfp8_input(normed, Mxfp8SwizzledInput(quantized, scales))
+        return normed, residual_out
+    return result
+
+
 def _publish(result):
     global _attn_input_fp8
     if len(result) == 4:
@@ -170,6 +181,8 @@ class CustomAllReduceFusion:
         self.max_rows = max_rows
         self.max_finalize_rows = max_finalize_rows
         self.attn_input_fp8_min_rows = attn_input_fp8_min_rows
+        self.attn_input_mxfp8: bool = False
+        self.ffn_input_mxfp8: bool = False
         self.final_norm_eps: Optional[float] = None
 
     def _attn_fp8(self, m: int) -> bool:
@@ -239,6 +252,16 @@ class CustomAllReduceFusion:
             return None
         if post_residual_addition is not None:
             residual = residual + post_residual_addition
+        if self.attn_input_mxfp8 and owed.m > 0:
+            return _publish_mxfp8(
+                self._run_finalize(
+                    owed,
+                    residual,
+                    gamma,
+                    plan.norm.variance_epsilon,
+                    mxfp8_quant=True,
+                )
+            )
         return _publish(
             self._run_finalize(
                 owed,
@@ -267,6 +290,16 @@ class CustomAllReduceFusion:
             return None
         if post_residual_addition is not None:
             residual = residual + post_residual_addition
+        if self.attn_input_mxfp8 and m > 0:
+            return _publish_mxfp8(
+                ar_fusion.all_reduce_residual_norm_mxfp8(
+                    world_size=get_parallel().tp_size,
+                    partial=owed.partial,
+                    residual=residual,
+                    norm_weight=gamma,
+                    eps=plan.norm.variance_epsilon,
+                )
+            )
         op = (
             ar_fusion.all_reduce_residual_norm_fp8
             if self._attn_fp8(m)
@@ -320,12 +353,32 @@ class CustomAllReduceFusion:
                 )
             return None
         if pushed:
+            if self.ffn_input_mxfp8 and hidden_states.shape[0] > 0:
+                return _publish_mxfp8(
+                    ar_fusion.all_reduce_residual_norm_prepushed_mxfp8(
+                        world_size=get_parallel().tp_size,
+                        pushed=hidden_states,
+                        residual=residual,
+                        norm_weight=gamma,
+                        eps=plan.norm.variance_epsilon,
+                    )
+                )
             return ar_fusion.all_reduce_residual_norm_prepushed(
                 world_size=get_parallel().tp_size,
                 pushed=hidden_states,
                 residual=residual,
                 norm_weight=gamma,
                 eps=plan.norm.variance_epsilon,
+            )
+        if self.ffn_input_mxfp8 and hidden_states.shape[0] > 0:
+            return _publish_mxfp8(
+                ar_fusion.all_reduce_residual_norm_mxfp8(
+                    world_size=get_parallel().tp_size,
+                    partial=hidden_states,
+                    residual=residual,
+                    norm_weight=gamma,
+                    eps=plan.norm.variance_epsilon,
+                )
             )
         return ar_fusion.all_reduce_residual_norm(
             world_size=get_parallel().tp_size,
@@ -335,12 +388,15 @@ class CustomAllReduceFusion:
             eps=plan.norm.variance_epsilon,
         )
 
-    def _run_finalize(self, handoff, residual, gamma, eps, fp8_quant=False):
-        op = (
-            ar_fusion.moe_finalize_all_reduce_residual_norm_fp8
-            if fp8_quant
-            else ar_fusion.moe_finalize_all_reduce_residual_norm
-        )
+    def _run_finalize(
+        self, handoff, residual, gamma, eps, fp8_quant=False, mxfp8_quant=False
+    ):
+        if mxfp8_quant:
+            op = ar_fusion.moe_finalize_all_reduce_residual_norm_mxfp8
+        elif fp8_quant:
+            op = ar_fusion.moe_finalize_all_reduce_residual_norm_fp8
+        else:
+            op = ar_fusion.moe_finalize_all_reduce_residual_norm
         return op(
             world_size=get_parallel().tp_size,
             gemm2_out=handoff.routed_output,
@@ -350,6 +406,7 @@ class CustomAllReduceFusion:
             residual=residual,
             norm_weight=gamma,
             eps=eps,
+            prefetch_metadata=handoff.prefetch_metadata,
         )
 
     def _eligible(
@@ -360,7 +417,9 @@ class CustomAllReduceFusion:
         mode = forward_batch.forward_mode
         return bool(
             (cap is None or m <= cap)
-            and (mode.is_decode() or mode.is_target_verify())
+            and (
+                mode.is_decode() or mode.is_target_verify() or mode.is_draft_extend_v2()
+            )
             # Gate the producer too: an unsupported norm must not request a
             # deferred finalize that the terminal consumer cannot fuse.
             and _bf16_norm_gamma(plan.norm) is not None
@@ -379,12 +438,9 @@ def install_terminal_finalize(
     layers, final_norm: torch.nn.Module
 ) -> Optional[CustomAllReduceFusion]:
     """Let the last of ``layers`` hand its finalize to ``final_norm``; returns
-    the adapter to pass as ``final_norm(finalize_norm=...)``, or None.
-    final_norm() reads gemma_weight, so only a GemmaRMSNorm takes it."""
+    the adapter to pass as ``final_norm(finalize_norm=...)``, or None."""
     fusion = getattr(layers[-1].__dict__.get("ffn_boundary"), "fusions", None)
-    if not isinstance(fusion, CustomAllReduceFusion) or not isinstance(
-        final_norm, GemmaRMSNorm
-    ):
+    if not isinstance(fusion, CustomAllReduceFusion):
         return None
     if _bf16_norm_gamma(final_norm) is None:
         return None

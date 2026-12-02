@@ -63,6 +63,10 @@ struct TopKCandidatesFP32Params {
   const float* __restrict__ thr;
   const int32_t* __restrict__ out_offsets;  // nullable: added to every emitted index
   int32_t* __restrict__ out;
+  int32_t* __restrict__ overflow;      // nullable: per-row exactness fallback flag
+  int32_t* __restrict__ any_overflow;  // nullable: 1-elem device flag OR'd on any bad row
+  int32_t* __restrict__ bad_rows;      // nullable: compacted list of flagged row indices
+  int32_t* __restrict__ bad_count;     // nullable: 1-elem device counter of flagged rows
   int64_t scores_stride;
   int64_t indices_stride;
   int64_t out_stride;
@@ -83,7 +87,8 @@ struct TopKCandidatesFP32Impl {
   static constexpr uint32_t kNumStages = 2;
   static constexpr uint32_t kResidentElems = kNumStages * kStageElems;
   static constexpr uint32_t kNumBins = 4096;
-  static constexpr uint32_t kTieCap = 256;  // one tie per thread in radix_ties
+  static constexpr uint32_t kTieCap = 1024;  // kTiesPerThread ties per thread in radix_ties
+  static constexpr uint32_t kTiesPerThread = kTieCap / kBlockSize;
   static constexpr uint32_t kStageBytes = kStageElems * sizeof(float);
   static constexpr uint32_t kElemsPerThread = kStageElems / kBlockSize;  // per stage
   static constexpr uint32_t kGroups = kElemsPerThread / 4;               // groups of 4 elements
@@ -91,7 +96,7 @@ struct TopKCandidatesFP32Impl {
   static_assert(kElemsPerThread % 4 == 0 && kElemsPerThread <= 16);  // one 16-bit mask per stage
   static_assert(kTopK % (4 * kBlockSize) == 0 || kTopK % 4 == 0);
   static_assert(kMaxCands < 0x10000);  // every counter packs in 16 bits
-  static_assert(kTieCap <= kBlockSize);
+  static_assert(kTieCap % kBlockSize == 0);
 
   struct Smem {
     union {
@@ -328,14 +333,20 @@ struct TopKCandidatesFP32Impl {
     }
   }
 
-  // Place the `quota` highest of `num` tie keys (num <= kTieCap: one per thread) at `ids`, any order
-  // and any copies of the k-th value: a CTA radix select over the order key, 4 rounds of 8 bits;
-  // the copies of the k-th value then claim the remaining slots. Whole CTA.
+  // Place the `quota` highest of `num` tie keys (num <= kTieCap: kTiesPerThread per thread) at `ids`,
+  // breaking equal-score ties deterministically by smallest key index (~kidx descending). Whole CTA.
   SGL_DEVICE void radix_ties(int32_t* ids, uint32_t num, uint32_t quota) {
     auto& r = smem.radix;
-    const uint64_t tie = tx < num ? smem.sel.tie_key[tx] : 0;
-    const uint32_t key = static_cast<uint32_t>(tie >> 32);
-    bool active = tx < num;
+    uint64_t tie[kTiesPerThread];
+    uint32_t key[kTiesPerThread];
+    bool active[kTiesPerThread];
+#pragma unroll
+    for (uint32_t p = 0; p < kTiesPerThread; ++p) {
+      const uint32_t idx = p * kBlockSize + tx;
+      active[p] = idx < num;
+      tie[p] = active[p] ? smem.sel.tie_key[idx] : 0;
+      key[p] = static_cast<uint32_t>(tie[p] >> 32);
+    }
     uint32_t remain = quota, total = num;
     if (tx < 256) r.hist[0][tx] = 0;
     if (tx == 0) r.counter = 0, r.eq_counter = 0;
@@ -344,7 +355,10 @@ struct TopKCandidatesFP32Impl {
     for (uint32_t round = 0; round < 4; ++round) {
       const uint32_t shift = 24 - 8 * round;
       uint32_t* hist = r.hist[round % 2];
-      if (active) atomicAdd(&hist[(key >> shift) & 0xFFu], 1u);
+#pragma unroll
+      for (uint32_t p = 0; p < kTiesPerThread; ++p) {
+        if (active[p]) atomicAdd(&hist[(key[p] >> shift) & 0xFFu], 1u);
+      }
       if (tx < 256) r.hist[(round + 1) % 2][tx] = 0;
       __syncthreads();
       // bin tx: inclusive prefix from bin 0, so `total - prefix` elements sit in higher bins
@@ -364,22 +378,27 @@ struct TopKCandidatesFP32Impl {
       const uint32_t bin = r.match[0];
       remain -= r.match[1];
       total = r.match[2];
-      if (active) {
-        const uint32_t b = (key >> shift) & 0xFFu;
-        if (b > bin) ids[atomicAdd(&r.counter, 1u)] = static_cast<int32_t>(~static_cast<uint32_t>(tie));
-        active = b == bin;
+#pragma unroll
+      for (uint32_t p = 0; p < kTiesPerThread; ++p) {
+        if (active[p]) {
+          const uint32_t b = (key[p] >> shift) & 0xFFu;
+          if (b > bin) ids[atomicAdd(&r.counter, 1u)] = static_cast<int32_t>(~static_cast<uint32_t>(tie[p]));
+          active[p] = b == bin;
+        }
       }
     }
     // Equal-score straddle: break ties deterministically by smallest key index (~kidx descending).
     if (remain > 0 && total > remain) {
-      const uint32_t ikey = static_cast<uint32_t>(tie);
       if (tx < 256) r.hist[0][tx] = 0;
       __syncthreads();
 #pragma unroll
       for (uint32_t round = 0; round < 4; ++round) {
         const uint32_t shift = 24 - 8 * round;
         uint32_t* hist = r.hist[round % 2];
-        if (active) atomicAdd(&hist[(ikey >> shift) & 0xFFu], 1u);
+#pragma unroll
+        for (uint32_t p = 0; p < kTiesPerThread; ++p) {
+          if (active[p]) atomicAdd(&hist[(static_cast<uint32_t>(tie[p]) >> shift) & 0xFFu], 1u);
+        }
         if (tx < 256) r.hist[(round + 1) % 2][tx] = 0;
         __syncthreads();
         const uint32_t cnt = tx < 256 ? hist[tx] : 0;
@@ -398,17 +417,24 @@ struct TopKCandidatesFP32Impl {
         const uint32_t bin = r.match[0];
         remain -= r.match[1];
         total = r.match[2];
-        if (active) {
-          const uint32_t b = (ikey >> shift) & 0xFFu;
-          if (b > bin) ids[atomicAdd(&r.counter, 1u)] = static_cast<int32_t>(~ikey);
-          active = b == bin;
+#pragma unroll
+        for (uint32_t p = 0; p < kTiesPerThread; ++p) {
+          if (active[p]) {
+            const uint32_t ikey = static_cast<uint32_t>(tie[p]);
+            const uint32_t b = (ikey >> shift) & 0xFFu;
+            if (b > bin) ids[atomicAdd(&r.counter, 1u)] = static_cast<int32_t>(~ikey);
+            active[p] = b == bin;
+          }
         }
         if (remain == 0) break;
       }
     }
-    if (active) {
-      const uint32_t slot = atomicAdd(&r.eq_counter, 1u);
-      if (slot < remain) ids[quota - remain + slot] = static_cast<int32_t>(~static_cast<uint32_t>(tie));
+#pragma unroll
+    for (uint32_t p = 0; p < kTiesPerThread; ++p) {
+      if (active[p]) {
+        const uint32_t slot = atomicAdd(&r.eq_counter, 1u);
+        if (slot < remain) ids[quota - remain + slot] = static_cast<int32_t>(~static_cast<uint32_t>(tie[p]));
+      }
     }
   }
 
@@ -488,6 +514,12 @@ struct TopKCandidatesFP32Impl {
         out[t] = v == INT_MAX ? -1 : v + off;
       });
       if (tx == 0) {
+        if (params.overflow != nullptr && params.overflow[bx] != 0) {
+          if (params.any_overflow != nullptr) atomicOr(params.any_overflow, 1);
+          if (params.bad_rows != nullptr && params.bad_count != nullptr) {
+            params.bad_rows[atomicAdd(params.bad_count, 1)] = static_cast<int32_t>(bx);
+          }
+        }
         ptx::mbar_wait_parity(&smem.full_bar[0], 0);  // no CTA exits with a copy in flight
       }
       return PDLTriggerSecondary<true>();
@@ -584,7 +616,21 @@ struct TopKCandidatesFP32Impl {
 
     // ---- rank the tie buffer by exact score ----
     // the pivot bin's population, clamped to the tie buffer (a wider bin keeps its first kTieCap)
-    const uint32_t num_ties = min(smem.emit_counter >> 16, kTieCap);
+    const uint32_t raw_ties = smem.emit_counter >> 16;
+    if (tx == 0 && params.overflow != nullptr) {
+      int32_t bad = params.overflow[bx];
+      if (raw_ties > kTieCap) {
+        bad = 1;
+        params.overflow[bx] = 1;
+      }
+      if (bad != 0) {
+        if (params.any_overflow != nullptr) atomicOr(params.any_overflow, 1);
+        if (params.bad_rows != nullptr && params.bad_count != nullptr) {
+          params.bad_rows[atomicAdd(params.bad_count, 1)] = static_cast<int32_t>(bx);
+        }
+      }
+    }
+    const uint32_t num_ties = min(raw_ties, kTieCap);
     const uint32_t taken = min(quota, num_ties);
     // == kTopK unless the pivot bin overflowed: the slots past it gather a placeholder and store -1
     const uint32_t first_hole = count_above + taken;
@@ -593,7 +639,9 @@ struct TopKCandidatesFP32Impl {
       tie_ids[i] = 0;
     }
     if (num_ties == taken) {  // every tie is taken
-      if (tx < num_ties) tie_ids[tx] = static_cast<int32_t>(~static_cast<uint32_t>(smem.sel.tie_key[tx]));
+      for (uint32_t i = tx; i < num_ties; i += kBlockSize) {
+        tie_ids[i] = static_cast<int32_t>(~static_cast<uint32_t>(smem.sel.tie_key[i]));
+      }
     } else if (num_ties <= kWarpThreads) {
       rank_ties<1>(tie_ids, num_ties, taken);
     } else if (num_ties <= 2 * kWarpThreads) {
@@ -665,7 +713,11 @@ struct TopKCandidatesFP32Kernel {
       const tvm::ffi::TensorView count,
       const tvm::ffi::TensorView thr,
       const tvm::ffi::Optional<tvm::ffi::TensorView> out_offsets,
-      const tvm::ffi::TensorView out) {
+      const tvm::ffi::TensorView out,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> overflow,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> any_overflow,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> bad_rows,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> bad_count) {
     using namespace host;
     auto R = SymbolicSize{"rows"};
     auto L = SymbolicSize{"cap"};
@@ -707,6 +759,10 @@ struct TopKCandidatesFP32Kernel {
         .thr = static_cast<const float*>(thr.data_ptr()),
         .out_offsets = nullptr,
         .out = static_cast<int32_t*>(out.data_ptr()),
+        .overflow = nullptr,
+        .any_overflow = nullptr,
+        .bad_rows = nullptr,
+        .bad_count = nullptr,
         .scores_stride = S.unwrap(),
         .indices_stride = SI.unwrap(),
         .out_stride = O.unwrap(),
@@ -718,6 +774,34 @@ struct TopKCandidatesFP32Kernel {
           .with_device(device_)
           .verify(out_offsets.value());
       params.out_offsets = static_cast<const int32_t*>(out_offsets.value().data_ptr());
+    }
+    if (overflow.has_value()) {
+      TensorMatcher({R})  // overflow
+          .with_dtype<int32_t>()
+          .with_device(device_)
+          .verify(overflow.value());
+      params.overflow = static_cast<int32_t*>(overflow.value().data_ptr());
+    }
+    if (any_overflow.has_value()) {
+      TensorMatcher({1})  // any_overflow
+          .with_dtype<int32_t>()
+          .with_device(device_)
+          .verify(any_overflow.value());
+      params.any_overflow = static_cast<int32_t*>(any_overflow.value().data_ptr());
+    }
+    if (bad_rows.has_value()) {
+      TensorMatcher({R})  // bad_rows
+          .with_dtype<int32_t>()
+          .with_device(device_)
+          .verify(bad_rows.value());
+      params.bad_rows = static_cast<int32_t*>(bad_rows.value().data_ptr());
+    }
+    if (bad_count.has_value()) {
+      TensorMatcher({1})  // bad_count
+          .with_dtype<int32_t>()
+          .with_device(device_)
+          .verify(bad_count.value());
+      params.bad_count = static_cast<int32_t*>(bad_count.value().data_ptr());
     }
     const auto device = device_.unwrap();
     runtime::set_max_dynamic_smem_per_device<kernel>(device, C::kSmemBytes);
