@@ -34,9 +34,9 @@
 #pragma once
 
 #include <sgl_kernel/distributed/communicator.cuh>
-#include <sgl_kernel/distributed/ptx.cuh>
 
 #include "../mxfp4_decode/moe_mxfp4.cuh"
+#include "../route_radix.cuh"
 #include <array>
 
 namespace sglang {
@@ -86,22 +86,31 @@ SGL_DEVICE uint32_t ue8m0_x4(float s) {
   return ((__float_as_uint(s) >> 23) & 0xFFu) * 0x01010101u;
 }
 
-template <uint32_t kNumExperts_, uint32_t kTopK_, uint32_t kHidden_, uint32_t kInter_, uint32_t kBlockN_>
+template <
+    uint32_t kNumExperts_,
+    uint32_t kTopK_,
+    uint32_t kHidden_,
+    uint32_t kInter_,
+    uint32_t kBlockN_,
+    bool kHasFusedShared_ = false>
 struct Shape {
   static constexpr uint32_t kNumExperts = kNumExperts_;  // local experts
   static constexpr uint32_t kTopK = kTopK_;
   static constexpr uint32_t kHidden = kHidden_;
   static constexpr uint32_t kInter = kInter_;    // intermediate shard
   static constexpr uint32_t kBlockN = kBlockN_;  // tokens per virtual expert = MMA N
+  static constexpr bool kHasFusedShared = kHasFusedShared_;
   static constexpr uint32_t kMaxRows = kMaxM * kTopK;
-  static constexpr uint32_t kMaxV = kNumExperts + kMaxRows / kBlockN;
+  static constexpr uint32_t kMaxTotalRows = kMaxRows + (kHasFusedShared ? kMaxM : 0u);
+  static constexpr uint32_t kMaxV = kNumExperts + kMaxRows / kBlockN + (kHasFusedShared ? kMaxM / kBlockN : 0u);
   // counters (zeroed by the routing kernel): [0, kMaxV) FC1 items done per virtual expert, the FC1 and FC2 claim
   // cursors of each locality domain, then the |activation| max of every intermediate row as float bits
   static constexpr uint32_t kMaxDomains = 2;
   static constexpr uint32_t kClaim1Word = kMaxV;
   static constexpr uint32_t kClaim2Word = kMaxV + kMaxDomains;
   static constexpr uint32_t kActAmaxWord = kMaxV + 2 * kMaxDomains;
-  static constexpr uint32_t kCounterWords = kActAmaxWord + kMaxRows;
+  static constexpr uint32_t kMxCounterWords = kActAmaxWord;
+  static constexpr uint32_t kCounterWords = kActAmaxWord + kMaxTotalRows;
 
   static constexpr uint32_t kFc1Items = kInter / 128;   // per v: an up tile + its gate tile
   static constexpr uint32_t kFc2Items = kHidden / 256;  // per v: two 128-row W2 tiles
@@ -112,7 +121,7 @@ struct Shape {
   static_assert(kHidden % 256 == 0 && kInter % 128 == 0);
   static_assert(kBlockN == 16 || kBlockN == 32, "MMA N % 16 at M 128; the fold keeps one token per lane");
   static_assert(kNumExperts % 4 == 0 && kNumExperts <= kRouteThreads && kMaxRows <= 4 * kRouteThreads);
-  static_assert(kNumExperts <= 1024 && kMaxRows <= 4096 && kMaxM / kBlockN <= 16, "VInfo fields");
+  static_assert(kNumExperts < 1024 && kMaxTotalRows <= 4096 && kMaxM / kBlockN <= 16, "VInfo fields");
   static_assert(kMaxV < (1u << 16));
 
   static constexpr uint64_t align_up(uint64_t x) {
@@ -128,7 +137,7 @@ struct Shape {
   // kMx: the intermediate as e4m3 rows (over the act region), its 128x4 scale atoms per virtual expert, the tokens'
   // e4m3 rows and UE8M0 scales
   static constexpr uint32_t kActSfAtoms = kInter / 128;
-  static constexpr uint64_t kActSfOffset = align_up(kActOffset + uint64_t(kMaxRows) * kInter * 4);
+  static constexpr uint64_t kActSfOffset = align_up(kActOffset + uint64_t(kMaxTotalRows) * kInter * 4);
   static constexpr uint64_t kX8Offset = align_up(kActSfOffset + uint64_t(kMaxV) * kActSfAtoms * 512);
   static constexpr uint64_t kXSfOffset = align_up(kX8Offset + uint64_t(kMaxM) * kHidden);
   static constexpr uint64_t kWorkspaceBytes = align_up(kXSfOffset + uint64_t(kMaxM) * (kHidden / 32));
@@ -202,6 +211,617 @@ __global__ void __launch_bounds__(kRouteThreads, 1) route_amax_kernel(
   }
 }
 
+struct FusedRouterParams {
+  const void* __restrict__ scores;   // [T, kNumExperts] bf16 or fp32
+  const float* __restrict__ bias;    // [kNumExperts] fp32
+  float* __restrict__ topk_weights;  // [T, kTopK] fp32
+  int64_t score_stride;
+  float routed_scaling_factor;
+  bool renormalize;
+  bool apply_scale;
+};
+
+inline constexpr uint32_t kRouteStaticSmemLimit = 48 * 1024;
+
+template <class S, uint32_t kWords>
+inline constexpr uint32_t kFusedRouterSmemBytes = S::kNumExperts * kWords * 6 + kMaxM * S::kTopK * 4 + 32 * 4;
+
+// Single-group biased sigmoid top-k (AOT-gate numerics, bit-exact with
+// _router_triton_kernel) fused into CTA 0 of route_amax_kernel, keeping the
+// selected expert ids in shared memory for the permutation scan.
+template <class S, typename TScore, uint32_t kWords>
+SGL_DEVICE void route_fused_sigmoid(const RouteParams& p, const FusedRouterParams& rp) {
+  constexpr uint32_t kNumExperts = S::kNumExperts, kTopK = S::kTopK, kBlockN = S::kBlockN;
+  static_assert(kWords <= kMaxWords && (kWords & (kWords - 1)) == 0);
+  static_assert(kNumExperts % 32 == 0 && kTopK <= 32, "warp sigmoid_bias_topk requires E % 32 == 0 and topk <= 32");
+  static_assert(kNumExperts * kWords * 6 + kMaxM * kTopK * 4 + 32 * 4 <= 48 * 1024, "static smem");
+  __shared__ alignas(16) uint32_t s_bits[kWords][kNumExperts];
+  __shared__ uint16_t s_row[kWords][kNumExperts];
+  __shared__ alignas(16) int32_t s_ids[kMaxM * kTopK];
+  __shared__ uint32_t s_scan[32];
+  const uint32_t tid = threadIdx.x;
+  if (blockIdx.x == 1) {
+    PDLWaitPrimary<true>();
+    for (uint32_t i = tid; i < S::kCounterWords; i += kRouteThreads) {
+      p.counters[i] = 0;
+    }
+    return;
+  }
+  PDLTriggerSecondary<true>();
+  const uint32_t lane_id = tid % 32, warp_id = tid / 32;
+  AlignedVector<uint32_t, 4> zero;
+  zero.fill(0);
+  for (uint32_t i = tid; i < kWords * kNumExperts / 4; i += kRouteThreads) {
+    zero.store(s_bits, i);
+  }
+  PDLWaitPrimary<true>();
+
+  constexpr uint32_t kNumWarps = kRouteThreads / 32;
+  for (uint32_t tok = warp_id; tok < p.num_tokens; tok += kNumWarps) {
+    const auto* row = static_cast<const TScore*>(rp.scores) + static_cast<int64_t>(tok) * rp.score_stride;
+    float my_w, sum;
+    int32_t my_i;
+    moe::radix::sigmoid_bias_topk<kNumExperts, kTopK>(row, rp.bias, lane_id, my_w, my_i, sum);
+    if (lane_id < kTopK) {
+      if (rp.renormalize) my_w = __fmul_rn(my_w, __frcp_rn(sum > 0.0f ? sum : 1.0f));
+      if (rp.apply_scale) my_w = __fmul_rn(my_w, rp.routed_scaling_factor);
+      rp.topk_weights[static_cast<int64_t>(tok) * kTopK + lane_id] = my_w;
+      s_ids[tok * kTopK + lane_id] = my_i;
+    }
+  }
+  __syncthreads();
+
+  const uint32_t num_ids = p.num_tokens * kTopK;
+  uint32_t t[4];
+  bool in[4];
+  AlignedVector<uint32_t, 4> ids;
+  ids.fill(0);
+  if constexpr (kTopK % 4 == 0) {
+#pragma unroll
+    for (uint32_t j = 0; j < 4; ++j) {
+      t[j] = tid / (kTopK / 4);
+      in[j] = t[j] < p.num_tokens;
+    }
+    if (in[0]) ids.load(reinterpret_cast<const uint32_t*>(s_ids), tid);
+  } else {
+#pragma unroll
+    for (uint32_t j = 0; j < 4; ++j) {
+      t[j] = (4 * tid + j) / kTopK;
+      in[j] = 4 * tid + j < num_ids;
+    }
+    if (in[3]) {
+      ids.load(reinterpret_cast<const uint32_t*>(s_ids), tid);
+    } else {
+#pragma unroll
+      for (uint32_t j = 0; j < 4; ++j) {
+        if (in[j]) ids[j] = static_cast<uint32_t>(s_ids[4 * tid + j]);
+      }
+    }
+  }
+  bool valid[4];
+#pragma unroll
+  for (uint32_t j = 0; j < 4; ++j) {
+    ids[j] -= p.expert_offset;
+    valid[j] = in[j] && ids[j] < kNumExperts;
+  }
+#pragma unroll
+  for (uint32_t j = 0; j < 4; ++j) {
+    uint32_t* const word = valid[j] ? &s_bits[t[j] / 32][ids[j]] : &s_bits[0][lane_id];
+    atomicOr(word, valid[j] ? 1u << (t[j] % 32) : 0u);
+  }
+  __syncthreads();
+  const uint32_t e = tid;
+  AlignedVector<uint32_t, kMaxWords> bits;
+  bits.fill(0);
+  uint32_t cnt = 0;
+#pragma unroll
+  for (uint32_t w = 0; w < kWords; ++w) {
+    bits[w] = e < kNumExperts ? s_bits[w][e] : 0u;
+    cnt += __popc(bits[w]);
+  }
+  const uint32_t nv = div_ceil(cnt, kBlockN);
+  const uint32_t packed = nv | (cnt << 16);
+  const uint32_t incl = warp::inclusive_sum(packed, lane_id);
+  if (lane_id == 31) s_scan[warp_id] = incl;
+  __syncthreads();
+  const uint32_t excl = warp::reduce_sum(lane_id < warp_id ? s_scan[lane_id] : 0u) + incl - packed;
+  const uint32_t v0 = excl & 0xFFFF, r0 = excl >> 16;
+  if (e < kNumExperts) {
+    uint32_t r = r0;
+#pragma unroll
+    for (uint32_t w = 0; w < kWords; ++w) {
+      s_row[w][e] = static_cast<uint16_t>(r);
+      r += __popc(bits[w]);
+    }
+  }
+  __syncthreads();
+  if (e < kNumExperts) {
+    for (uint32_t c = 0; c < nv; ++c) {
+      p.vinfo[v0 + c] = VInfo::pack(e, r0 + c * kBlockN, min(kBlockN, cnt - c * kBlockN), c);
+      bits.store(p.token_bits, v0 + c);
+    }
+  }
+  if (e == kNumExperts - 1) p.vinfo[S::kMaxV] = v0 + nv;
+  if constexpr (requires { S::kSplitVInfo; }) {
+    if (e == kNumExperts / 2) p.vinfo[S::kMaxV + 1] = v0;
+  }
+  AlignedVector<uint32_t, 4> rows;
+#pragma unroll
+  for (uint32_t j = 0; j < 4; ++j) {
+    const uint32_t w = valid[j] ? t[j] / 32 : 0u, id = valid[j] ? ids[j] : 0u;
+    const uint32_t below = s_bits[w][id] & ((1u << (t[j] % 32)) - 1);
+    rows[j] = valid[j] ? s_row[w][id] + __popc(below) : ~0u;
+  }
+  if (in[3]) {
+    rows.store(p.expanded_idx, tid);
+  } else if constexpr (kTopK % 4 != 0) {
+#pragma unroll
+    for (uint32_t j = 0; j < 4; ++j) {
+      if (in[j]) p.expanded_idx[4 * tid + j] = static_cast<int32_t>(rows[j]);
+    }
+  }
+}
+
+// Shared-expert routing helper: prepends `nv_sh` virtual experts for the shared
+// expert (e = kNumExperts, rows [0, num_tokens)) when kHasFusedShared, shifts
+// routed virtual experts & rows accordingly, and zeroes counters (only kMxCounterWords
+// when kMx, skipping unused kActAmaxWord).
+template <
+    class S,
+    typename TScore,
+    uint32_t kWords,
+    uint32_t kBlockThreads,
+    bool kFusedRouter,
+    bool kPacked,
+    bool kMx,
+    bool kHasFusedShared>
+SGL_DEVICE void route_fused_shared_impl(const RouteParams& p, const FusedRouterParams& rp) {
+  constexpr uint32_t kNumExperts = S::kNumExperts, kTopK = S::kTopK, kBlockN = S::kBlockN;
+  static_assert(kWords <= kMaxWords && (kWords & (kWords - 1)) == 0);
+  static_assert(kBlockThreads >= kNumExperts && kBlockThreads % 32 == 0);
+  __shared__ alignas(16) uint32_t s_bits[kWords][kNumExperts];
+  __shared__ uint16_t s_row[kWords][kNumExperts];
+  __shared__ alignas(16) int32_t s_ids[kFusedRouter ? kMaxM * kTopK : 1];
+  __shared__ uint32_t s_scan[kBlockThreads / 32];
+  const uint32_t tid = threadIdx.x;
+  if (blockIdx.x == 1) {
+    PDLWaitPrimary<true>();
+    constexpr uint32_t kZeroWords = kMx ? S::kMxCounterWords : S::kCounterWords;
+    if constexpr (kZeroWords % 4 == 0) {
+      AlignedVector<uint32_t, 4> z;
+      z.fill(0);
+      for (uint32_t i = tid; i < kZeroWords / 4; i += kBlockThreads) {
+        z.store(p.counters, i);
+      }
+    } else {
+      for (uint32_t i = tid; i < kZeroWords; i += kBlockThreads) {
+        p.counters[i] = 0;
+      }
+    }
+    return;
+  }
+  PDLTriggerSecondary<true>();
+  const uint32_t lane_id = tid % 32, warp_id = tid / 32;
+  AlignedVector<uint32_t, 4> zero;
+  zero.fill(0);
+  for (uint32_t i = tid; i < kWords * kNumExperts / 4; i += kBlockThreads) {
+    zero.store(s_bits, i);
+  }
+  PDLWaitPrimary<true>();
+
+  if constexpr (kFusedRouter) {
+    constexpr uint32_t kNumWarps = kBlockThreads / 32;
+    for (uint32_t tok = warp_id; tok < p.num_tokens; tok += kNumWarps) {
+      const auto* row = static_cast<const TScore*>(rp.scores) + static_cast<int64_t>(tok) * rp.score_stride;
+      float my_w, sum;
+      int32_t my_i;
+      moe::radix::sigmoid_bias_topk<kNumExperts, kTopK>(row, rp.bias, lane_id, my_w, my_i, sum);
+      if (lane_id < kTopK) {
+        if (rp.renormalize) my_w = __fmul_rn(my_w, __frcp_rn(sum > 0.0f ? sum : 1.0f));
+        if (rp.apply_scale) my_w = __fmul_rn(my_w, rp.routed_scaling_factor);
+        rp.topk_weights[static_cast<int64_t>(tok) * kTopK + lane_id] = my_w;
+        s_ids[tok * kTopK + lane_id] = my_i;
+      }
+    }
+  }
+  __syncthreads();
+
+  const uint32_t num_ids = p.num_tokens * kTopK;
+  const int32_t* id_src = kFusedRouter ? s_ids : p.topk_ids;
+  uint32_t t[4];
+  bool in[4];
+  AlignedVector<uint32_t, 4> ids;
+  ids.fill(0);
+  if constexpr (kTopK % 4 == 0) {
+#pragma unroll
+    for (uint32_t j = 0; j < 4; ++j) {
+      t[j] = tid / (kTopK / 4);
+      in[j] = t[j] < p.num_tokens;
+    }
+    if (in[0]) ids.load(reinterpret_cast<const uint32_t*>(id_src), tid);
+  } else {
+#pragma unroll
+    for (uint32_t j = 0; j < 4; ++j) {
+      t[j] = (4 * tid + j) / kTopK;
+      in[j] = 4 * tid + j < num_ids;
+    }
+    if (in[3]) {
+      ids.load(reinterpret_cast<const uint32_t*>(id_src), tid);
+    } else {
+#pragma unroll
+      for (uint32_t j = 0; j < 4; ++j) {
+        if (in[j]) ids[j] = static_cast<uint32_t>(id_src[4 * tid + j]);
+      }
+    }
+  }
+  if constexpr (!kFusedRouter && kPacked) {
+    AlignedVector<uint16_t, 4> wts;
+#pragma unroll
+    for (uint32_t j = 0; j < 4; ++j) {
+      wts[j] = static_cast<uint16_t>(ids[j] & 0xFFFFu);
+      ids[j] = static_cast<uint32_t>(static_cast<int32_t>(ids[j]) >> 16);
+    }
+    if (in[3]) {
+      wts.store(p.topk_weights, tid);
+    } else if constexpr (kTopK % 4 != 0) {
+#pragma unroll
+      for (uint32_t j = 0; j < 4; ++j) {
+        if (in[j]) p.topk_weights[4 * tid + j] = wts[j];
+      }
+    }
+  }
+  bool valid[4];
+#pragma unroll
+  for (uint32_t j = 0; j < 4; ++j) {
+    ids[j] -= p.expert_offset;
+    valid[j] = in[j] && ids[j] < kNumExperts;
+  }
+#pragma unroll
+  for (uint32_t j = 0; j < 4; ++j) {
+    uint32_t* const word = valid[j] ? &s_bits[t[j] / 32][ids[j]] : &s_bits[0][lane_id];
+    atomicOr(word, valid[j] ? 1u << (t[j] % 32) : 0u);
+  }
+  __syncthreads();
+
+  const uint32_t nv_sh = kHasFusedShared ? div_ceil(p.num_tokens, kBlockN) : 0u;
+  const uint32_t r_sh = kHasFusedShared ? p.num_tokens : 0u;
+
+  const uint32_t e = tid;
+  AlignedVector<uint32_t, kMaxWords> bits;
+  bits.fill(0);
+  uint32_t cnt = 0;
+#pragma unroll
+  for (uint32_t w = 0; w < kWords; ++w) {
+    bits[w] = e < kNumExperts ? s_bits[w][e] : 0u;
+    cnt += __popc(bits[w]);
+  }
+  const uint32_t nv = div_ceil(cnt, kBlockN);
+  const uint32_t packed = nv | (cnt << 16);
+  const uint32_t incl = warp::inclusive_sum(packed, lane_id);
+  if (lane_id == 31) s_scan[warp_id] = incl;
+  __syncthreads();
+  const uint32_t excl = warp::reduce_sum(lane_id < warp_id ? s_scan[lane_id] : 0u) + incl - packed;
+  const uint32_t v0 = nv_sh + (excl & 0xFFFF), r0 = r_sh + (excl >> 16);
+  if (e < kNumExperts) {
+    uint32_t r = r0;
+#pragma unroll
+    for (uint32_t w = 0; w < kWords; ++w) {
+      s_row[w][e] = static_cast<uint16_t>(r);
+      r += __popc(bits[w]);
+    }
+  }
+  if constexpr (kHasFusedShared) {
+    if (e < nv_sh) {
+      AlignedVector<uint32_t, kMaxWords> sh_bits;
+#pragma unroll
+      for (uint32_t w = 0; w < kMaxWords; ++w) {
+        const uint32_t rem = p.num_tokens > 32 * w ? p.num_tokens - 32 * w : 0u;
+        sh_bits[w] = rem >= 32 ? ~0u : (1u << rem) - 1u;
+      }
+      p.vinfo[e] = VInfo::pack(kNumExperts, e * kBlockN, min(kBlockN, p.num_tokens - e * kBlockN), e);
+      sh_bits.store(p.token_bits, e);
+    }
+  }
+  __syncthreads();
+  if (e < kNumExperts) {
+    for (uint32_t c = 0; c < nv; ++c) {
+      p.vinfo[v0 + c] = VInfo::pack(e, r0 + c * kBlockN, min(kBlockN, cnt - c * kBlockN), c);
+      bits.store(p.token_bits, v0 + c);
+    }
+  }
+  if (e == kNumExperts - 1) p.vinfo[S::kMaxV] = v0 + nv;
+  if constexpr (requires { S::kSplitVInfo; }) {
+    if (e == kNumExperts / 2) p.vinfo[S::kMaxV + 1] = v0;
+  }
+  AlignedVector<uint32_t, 4> rows;
+#pragma unroll
+  for (uint32_t j = 0; j < 4; ++j) {
+    const uint32_t w = valid[j] ? t[j] / 32 : 0u, id = valid[j] ? ids[j] : 0u;
+    const uint32_t below = s_bits[w][id] & ((1u << (t[j] % 32)) - 1);
+    rows[j] = valid[j] ? s_row[w][id] + __popc(below) : ~0u;
+  }
+  if (in[3]) {
+    rows.store(p.expanded_idx, tid);
+  } else if constexpr (kTopK % 4 != 0) {
+#pragma unroll
+    for (uint32_t j = 0; j < 4; ++j) {
+      if (in[j]) p.expanded_idx[4 * tid + j] = static_cast<int32_t>(rows[j]);
+    }
+  }
+}
+
+template <
+    class S,
+    typename TScore,
+    uint32_t kWords,
+    uint32_t kBlockThreads,
+    bool kFusedRouter,
+    bool kPacked,
+    bool kMx,
+    bool kHasFusedShared>
+__global__ void __launch_bounds__(kBlockThreads, 1) route_fused_shared_amax_kernel(
+    const RouteParams p,
+    const FusedRouterParams rp,
+    const uint32_t* __restrict__ x,
+    float* __restrict__ x_amax,
+    uint8_t* __restrict__ x8,
+    uint8_t* __restrict__ x_sf) {
+  static_assert(S::kHidden % 256 == 0, "whole warps of 16-byte vectors");
+  if (blockIdx.x < 2) {
+    route_fused_shared_impl<S, TScore, kWords, kBlockThreads, kFusedRouter, kPacked, kMx, kHasFusedShared>(p, rp);
+    return;
+  }
+  __shared__ uint32_t s_max[kBlockThreads / 32];
+  PDLTriggerSecondary<true>();
+  PDLWaitPrimary<true>();
+  const uint32_t tid = threadIdx.x, t = blockIdx.x - 2;
+  if constexpr (kMx) {
+    for (uint32_t i = tid; i < S::kHidden / 8; i += kBlockThreads) {
+      AlignedVector<uint32_t, 4> v;
+      v.load(x + size_t(t) * (S::kHidden / 2), i);
+      quant_mx8(v, i, x8 + size_t(t) * S::kHidden, x_sf + size_t(t) * (S::kHidden / 32));
+    }
+    return;
+  }
+  uint32_t m = 0;
+  for (uint32_t i = tid; i < S::kHidden / 8; i += kBlockThreads) {
+    AlignedVector<uint32_t, 4> v;
+    v.load(x + size_t(t) * (S::kHidden / 2), i);
+#pragma unroll
+    for (uint32_t j = 0; j < 4; ++j) {
+      m = max(m, max(v[j] & 0x7FFFu, (v[j] >> 16) & 0x7FFFu));
+    }
+  }
+  m = warp::reduce_max(m);
+  if (tid % 32 == 0) s_max[tid / 32] = m;
+  __syncthreads();
+  if (tid < 32) {
+    m = warp::reduce_max(tid < (kBlockThreads / 32) ? s_max[tid] : 0u);
+    if (tid == 0) x_amax[t] = __uint_as_float(m << 16);
+  }
+}
+
+// Fast packed64 route + quant_mx8 kernel for M <= 32 (kWords = 1, kMx = true,
+// kHasFusedShared = true): reads precomputed (radix_key << 32 | act_bits)
+// produced by tiny_mma_sigmoid_bias_packed_kernel, zeroes p.counters in CTA 0
+// after PDLWaitPrimary (preserving PDL memory ordering when sharing a workspace
+// across back-to-back MoE calls while eliminating CTA 1), and keeps selected
+// expert ids in registers (eliminating s_ids smem roundtrip).
+template <class S, uint32_t kBlockThreads>
+__global__ void __launch_bounds__(kBlockThreads, 1) route_packed_shared_amax_kernel(
+    const RouteParams p,
+    const uint64_t* __restrict__ pre_ka,
+    const int64_t ka_stride,
+    float* __restrict__ topk_weights,
+    const uint32_t* __restrict__ x,
+    uint8_t* __restrict__ x8,
+    uint8_t* __restrict__ x_sf,
+    const float routed_scaling_factor,
+    const bool renormalize,
+    const bool apply_scale) {
+  constexpr uint32_t kNumExperts = S::kNumExperts;
+  constexpr uint32_t kTopK = S::kTopK;
+  constexpr uint32_t kBlockN = S::kBlockN;
+  constexpr uint32_t kNumWarps = kBlockThreads / 32;
+  constexpr uint32_t kPerLane = kNumExperts / 32;
+  static_assert(S::kHidden % 256 == 0, "whole warps of 16-byte vectors");
+  static_assert(kBlockThreads >= kNumExperts && kBlockThreads % 32 == 0);
+  static_assert(kNumExperts % 32 == 0 && kTopK <= 32);
+  const uint32_t tid = threadIdx.x;
+
+  if (blockIdx.x >= 1) {
+    PDLTriggerSecondary<true>();
+    PDLWaitPrimary<true>();
+    const uint32_t t = blockIdx.x - 1;
+    for (uint32_t i = tid; i < S::kHidden / 8; i += kBlockThreads) {
+      AlignedVector<uint32_t, 4> v;
+      v.load(x + size_t(t) * (S::kHidden / 2), i);
+      quant_mx8(v, i, x8 + size_t(t) * S::kHidden, x_sf + size_t(t) * (S::kHidden / 32));
+    }
+    return;
+  }
+
+  PDLTriggerSecondary<true>();
+  __shared__ alignas(16) uint32_t s_bits[kNumExperts];
+  __shared__ uint16_t s_row[kNumExperts];
+  __shared__ uint32_t s_scan[kNumWarps];
+
+  if (tid < kNumExperts) s_bits[tid] = 0u;
+  PDLWaitPrimary<true>();
+  {
+    constexpr uint32_t kZeroWords = S::kMxCounterWords;
+    if constexpr (kZeroWords % 4 == 0) {
+      AlignedVector<uint32_t, 4> z;
+      z.fill(0);
+      for (uint32_t i = tid; i < kZeroWords / 4; i += kBlockThreads) {
+        z.store(p.counters, i);
+      }
+    } else {
+      for (uint32_t i = tid; i < kZeroWords; i += kBlockThreads) {
+        p.counters[i] = 0u;
+      }
+    }
+  }
+  __syncthreads();
+
+  const uint32_t lane_id = tid % 32;
+  const uint32_t warp_id = tid / 32;
+  // Supports up to 32 tokens with kBlockThreads >= 256 (<= 4 tokens per warp).
+  constexpr uint32_t kMaxTokPerWarp = (32 + kNumWarps - 1) / kNumWarps;
+  int32_t reg_ids[kMaxTokPerWarp];
+  uint32_t n_mine = 0;
+  for (uint32_t tok = warp_id; tok < p.num_tokens; tok += kNumWarps, ++n_mine) {
+    const uint64_t* karow = pre_ka + static_cast<int64_t>(tok) * ka_stride;
+    uint32_t key[kPerLane];
+    float act[kPerLane];
+#pragma unroll
+    for (uint32_t j = 0; j < kPerLane; ++j) {
+      const uint64_t pk = karow[j * 32 + lane_id];
+      act[j] = __uint_as_float(static_cast<uint32_t>(pk));
+      key[j] = static_cast<uint32_t>(pk >> 32);
+    }
+    float my_w = 0.0f;
+    float sum = 0.0f;
+    int32_t my_i = 0;
+#pragma unroll
+    for (uint32_t k = 0; k < kTopK; ++k) {
+      uint32_t m = key[0];
+#pragma unroll
+      for (uint32_t j = 1; j < kPerLane; ++j) {
+        m = max(m, key[j]);
+      }
+      uint32_t gm;
+      asm volatile("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(gm) : "r"(m));
+      uint32_t cand = 0xffffffffu;
+#pragma unroll
+      for (int j = static_cast<int>(kPerLane) - 1; j >= 0; --j) {
+        if (key[j] == gm) cand = static_cast<uint32_t>(j) * 32u + lane_id;
+      }
+      uint32_t be;
+      asm volatile("redux.sync.min.u32 %0, %1, 0xffffffff;" : "=r"(be) : "r"(cand));
+      const uint32_t owner = be % 32u;
+      const uint32_t slot = be / 32u;
+      float wa = 0.0f;
+      if (lane_id == owner) {
+#pragma unroll
+        for (uint32_t j = 0; j < kPerLane; ++j) {
+          if (j == slot) {
+            wa = act[j];
+            key[j] = 0u;
+          }
+        }
+      }
+      wa = __shfl_sync(0xffffffffu, wa, owner);
+      sum = __fadd_rn(sum, wa);
+      if (lane_id == k) {
+        my_w = wa;
+        my_i = static_cast<int32_t>(be);
+      }
+    }
+    if (lane_id < kTopK) {
+      if (renormalize) my_w = __fmul_rn(my_w, __frcp_rn(sum > 0.0f ? sum : 1.0f));
+      if (apply_scale) my_w = __fmul_rn(my_w, routed_scaling_factor);
+      topk_weights[static_cast<int64_t>(tok) * kTopK + lane_id] = my_w;
+      reg_ids[n_mine] = my_i;
+      atomicOr(&s_bits[my_i], 1u << tok);
+    }
+  }
+  __syncthreads();
+
+  const uint32_t nv_sh = div_ceil(p.num_tokens, kBlockN);
+  const uint32_t r_sh = p.num_tokens;
+  const uint32_t e = tid;
+  const uint32_t b = e < kNumExperts ? s_bits[e] : 0u;
+  const uint32_t cnt = __popc(b);
+  const uint32_t nv = div_ceil(cnt, kBlockN);
+  const uint32_t packed = nv | (cnt << 16);
+  const uint32_t incl = warp::inclusive_sum(packed, lane_id);
+  if (lane_id == 31) s_scan[warp_id] = incl;
+  __syncthreads();
+  const uint32_t excl = warp::reduce_sum(lane_id < warp_id ? s_scan[lane_id] : 0u) + incl - packed;
+  const uint32_t v0 = nv_sh + (excl & 0xFFFFu);
+  const uint32_t r0 = r_sh + (excl >> 16);
+  if (e < kNumExperts) s_row[e] = static_cast<uint16_t>(r0);
+
+  if (e < nv_sh) {
+    AlignedVector<uint32_t, kMaxWords> sh_bits;
+#pragma unroll
+    for (uint32_t w = 0; w < kMaxWords; ++w) {
+      const uint32_t rem = p.num_tokens > 32 * w ? p.num_tokens - 32 * w : 0u;
+      sh_bits[w] = rem >= 32 ? ~0u : (1u << rem) - 1u;
+    }
+    p.vinfo[e] = VInfo::pack(kNumExperts, e * kBlockN, min(kBlockN, p.num_tokens - e * kBlockN), e);
+    sh_bits.store(p.token_bits, e);
+  }
+  __syncthreads();
+
+  if (e < kNumExperts && nv > 0) {
+    AlignedVector<uint32_t, kMaxWords> bits;
+    bits.fill(0);
+    bits[0] = b;
+    for (uint32_t c = 0; c < nv; ++c) {
+      p.vinfo[v0 + c] = VInfo::pack(e, r0 + c * kBlockN, min(kBlockN, cnt - c * kBlockN), c);
+      bits.store(p.token_bits, v0 + c);
+    }
+  }
+  if (e == kNumExperts - 1) p.vinfo[S::kMaxV] = v0 + nv;
+  if constexpr (requires { S::kSplitVInfo; }) {
+    if (e == kNumExperts / 2) p.vinfo[S::kMaxV + 1] = v0;
+  }
+
+  if (lane_id < kTopK) {
+    uint32_t idx_i = 0;
+    for (uint32_t tok = warp_id; tok < p.num_tokens; tok += kNumWarps, ++idx_i) {
+      const int32_t id = reg_ids[idx_i];
+      const uint32_t below = s_bits[id] & ((1u << tok) - 1u);
+      p.expanded_idx[static_cast<int64_t>(tok) * kTopK + lane_id] = static_cast<int32_t>(s_row[id] + __popc(below));
+    }
+  }
+}
+
+template <class S, typename TScore, uint32_t kWords, bool kMx>
+__global__ void __launch_bounds__(kRouteThreads, 1) route_fused_sigmoid_amax_kernel(
+    const RouteParams p,
+    const FusedRouterParams rp,
+    const uint32_t* __restrict__ x,
+    float* __restrict__ x_amax,
+    uint8_t* __restrict__ x8,
+    uint8_t* __restrict__ x_sf) {
+  static_assert(S::kHidden % 256 == 0 && S::kHidden / 8 <= kRouteThreads, "one 16-byte vector per thread, whole warps");
+  if (blockIdx.x < 2) {
+    route_fused_sigmoid<S, TScore, kWords>(p, rp);
+    return;
+  }
+  __shared__ uint32_t s_max[kRouteThreads / 32];
+  PDLTriggerSecondary<true>();
+  PDLWaitPrimary<true>();
+  const uint32_t tid = threadIdx.x, t = blockIdx.x - 2;
+  if constexpr (kMx) {
+    if (tid < S::kHidden / 8) {
+      AlignedVector<uint32_t, 4> v;
+      v.load(x + size_t(t) * (S::kHidden / 2), tid);
+      quant_mx8(v, tid, x8 + size_t(t) * S::kHidden, x_sf + size_t(t) * (S::kHidden / 32));
+    }
+    return;
+  }
+  uint32_t m = 0;
+  if (tid < S::kHidden / 8) {
+    AlignedVector<uint32_t, 4> v;
+    v.load(x + size_t(t) * (S::kHidden / 2), tid);
+#pragma unroll
+    for (uint32_t j = 0; j < 4; ++j) {
+      m = max(m, max(v[j] & 0x7FFFu, (v[j] >> 16) & 0x7FFFu));
+    }
+  }
+  m = warp::reduce_max(m);
+  if (tid % 32 == 0) s_max[tid / 32] = m;
+  __syncthreads();
+  if (tid < 32) {
+    m = warp::reduce_max(s_max[tid]);
+    if (tid == 0) x_amax[t] = __uint_as_float(m << 16);
+  }
+}
+
 inline constexpr uint32_t kMaxPeers = 8;
 
 struct Params {
@@ -224,6 +844,9 @@ struct Params {
   uint8_t* __restrict__ act_sf;        // kMx: [kMaxV * I / 128, 512] 128x4 atoms per virtual expert
   const uint8_t* __restrict__ w13_sf;  // kMx: [E, 2 I / 128, H / 128, 512] atoms
   const uint8_t* __restrict__ w2_sf;   // kMx: [E, H / 128, I / 128, 512] atoms
+  // kHasFusedShared: optional shared-expert MXFP8 scales (TMA maps carry the weights)
+  const uint8_t* __restrict__ sh_w13_sf = nullptr;
+  const uint8_t* __restrict__ sh_w2_sf = nullptr;
 };
 
 template <uint32_t kBlockN, uint32_t kStages, uint32_t kMaxStages, bool kMx, bool kEP = false>
@@ -349,13 +972,16 @@ template <
     uint32_t kBudget,
     bool kEP = false,
     bool kMx = false,
-    bool kCkpt = false>
-__global__ __launch_bounds__(kThreads, 1) void moe_kernel(
-    const __grid_constant__ CUtensorMap tmap_w13,
-    const __grid_constant__ CUtensorMap tmap_w2,
-    const __grid_constant__ CUtensorMap tmap_x,
-    const __grid_constant__ CUtensorMap tmap_act,
-    const Params p) {
+    bool kCkpt = false,
+    bool kHasFusedShared = false>
+SGL_DEVICE void moe_kernel_impl(
+    const CUtensorMap& tmap_w13,
+    const CUtensorMap& tmap_w2,
+    const CUtensorMap& tmap_x,
+    const CUtensorMap& tmap_act,
+    const CUtensorMap* tmap_sh_w13,
+    const CUtensorMap* tmap_sh_w2,
+    const Params& p) {
   constexpr uint32_t kHidden = Sh::kHidden, kInter = Sh::kInter;
   constexpr uint32_t kBlockN = Sh::kBlockN, kMaxV = Sh::kMaxV;
   // kMx FC1 items are 64 channels (K 256 per stage): twice the items of the fold's 128, for a shorter tail
@@ -408,15 +1034,19 @@ __global__ __launch_bounds__(kThreads, 1) void moe_kernel(
       ptx::prefetch_tensormap(&tmap_x);
       ptx::prefetch_tensormap(&tmap_act);
     }
+    if constexpr (kHasFusedShared) {
+      ptx::prefetch_tensormap(tmap_sh_w13);
+      ptx::prefetch_tensormap(tmap_sh_w2);
+    }
   }
   PDLWaitPrimary<true>();
+  const uint32_t ep_phase = kEP ? p.epoch->load() : 0u;
   // TODO(yz-wqf): EP: let the combine grid launch now; it polls its slots and waits for this grid at its end
   PDLTriggerSecondary<kEP>();
   __syncthreads();
   tcgen05::fence_after_thread_sync();
   const uint32_t tmem_base = smem.tmem_base;
   const uint32_t num_v = p.vinfo[kMaxV];
-  const uint32_t ep_phase = kEP ? p.epoch->load() : 0u;
 
   if (warp_id == WARP_TMA) {
     // producer: per stage the two weight boxes and K 128 of each token's source row. FC2's source rows (other CTAs'
@@ -435,7 +1065,10 @@ __global__ __launch_bounds__(kThreads, 1) void moe_kernel(
         const uint32_t n_tok = inf.n_fc1;
         if (n_tok == 0) break;
         // the item's 64 channels are the 128 contiguous rows of tile `tile`
-        const auto y = static_cast<int32_t>(inf.e * 2 * kInter + inf.tile * 128);
+        const bool is_sh = kHasFusedShared && (inf.e == Sh::kNumExperts);
+        const CUtensorMap* w13_map = is_sh ? tmap_sh_w13 : &tmap_w13;
+        const auto y =
+            is_sh ? static_cast<int32_t>(inf.tile * 128) : static_cast<int32_t>(inf.e * 2 * kInter + inf.tile * 128);
         const auto y2 = y + 64;
         const uint32_t num_groups = div_ceil(n_tok, 4u);
         const uint32_t g = lane_id / 2, k = lane_id % 2;
@@ -465,8 +1098,8 @@ __global__ __launch_bounds__(kThreads, 1) void moe_kernel(
                 tma_load_4d_hint(a, &tmap_w13, x, 0, c, e, bar, policy);
                 tma_load_4d_hint(a + 64 * 128, &tmap_w13, x, 0, c + 32, e, bar, policy);
               } else {
-                ptx::tma_load_2d_hint(a, &tmap_w13, x, y, bar, policy);
-                ptx::tma_load_2d_hint(a + 64 * 128, &tmap_w13, x, y2, bar, policy);
+                ptx::tma_load_2d_hint(a, w13_map, x, y, bar, policy);
+                ptx::tma_load_2d_hint(a + 64 * 128, w13_map, x, y2, bar, policy);
               }
             }
           }
@@ -479,7 +1112,10 @@ __global__ __launch_bounds__(kThreads, 1) void moe_kernel(
         ptx::mbar_wait_parity(&smem.info_full[iring.stage], iring.phase);
         const auto& inf = smem.info[iring.stage];
         if (inf.n_fc2 == 0) break;
-        const auto y = static_cast<int32_t>(inf.e * kHidden + 2 * inf.tile * 128);
+        const bool is_sh = kHasFusedShared && (inf.e == Sh::kNumExperts);
+        const CUtensorMap* w2_map = is_sh ? tmap_sh_w2 : &tmap_w2;
+        const auto y = is_sh ? static_cast<int32_t>(2 * inf.tile * 128)
+                             : static_cast<int32_t>(inf.e * kHidden + 2 * inf.tile * 128);
         const auto row_base = static_cast<int32_t>(inf.row_base);
         iring.advance();
         for (uint32_t st = 0; st < kFc2Stages; ++st) {
@@ -488,8 +1124,8 @@ __global__ __launch_bounds__(kThreads, 1) void moe_kernel(
             uint64_t* bar = &smem.full[ring.stage];
             ptx::mbar_arrive_expect_tx(bar, 2 * kBoxTx + S::kBBoxBytes);
             const auto x = static_cast<int32_t>(st * 128);
-            ptx::tma_load_2d_hint(ptx::to_shared(smem.a(ring.stage, 0)), &tmap_w2, x, y, bar, policy);
-            ptx::tma_load_2d_hint(ptx::to_shared(smem.a(ring.stage, 1)), &tmap_w2, x, y + 128, bar, policy);
+            ptx::tma_load_2d_hint(ptx::to_shared(smem.a(ring.stage, 0)), w2_map, x, y, bar, policy);
+            ptx::tma_load_2d_hint(ptx::to_shared(smem.a(ring.stage, 1)), w2_map, x, y + 128, bar, policy);
             ptx::cp_async_bulk_tensor_2d(ptx::to_shared(smem.b(ring.stage, 0)), &tmap_act, x, row_base, bar);
           }
           __syncwarp();
@@ -645,8 +1281,8 @@ __global__ __launch_bounds__(kThreads, 1) void moe_kernel(
           if (has_hist[kFc2Prefetch - 2]) ptx::mbar_wait_parity(&smem.info_empty[h.stage], h.phase);
         }
         claim_next = atomicAdd(p.counters + Sh::kClaim2Word + dom, 1u);
-        const uint32_t num_full = num_vd / 8;
         uint32_t v, tile;
+        const uint32_t num_full = num_vd / 8;
         if (j < num_full * 8 * kFc2ItemsD) {
           const uint32_t r = j % (8 * kFc2ItemsD);
           v = (j / (8 * kFc2ItemsD)) * 8 + r % 8;
@@ -690,7 +1326,10 @@ __global__ __launch_bounds__(kThreads, 1) void moe_kernel(
       if (n_tok == 0) break;
       // the item's 128 rows are scale tile `tile`: one atom per K 128 block
       constexpr uint32_t kKb = kHidden / 128;
-      const uint8_t* sfa_src = p.w13_sf + (size_t(inf.e) * (2 * kInter / 128) + inf.tile) * kKb * kAtomBytes;
+      const bool is_sh_fc1 = kHasFusedShared && (inf.e == Sh::kNumExperts);
+      const uint8_t* sfa_src = is_sh_fc1
+                                   ? (p.sh_w13_sf + size_t(inf.tile) * kKb * kAtomBytes)
+                                   : (p.w13_sf + (size_t(inf.e) * (2 * kInter / 128) + inf.tile) * kKb * kAtomBytes);
       if (lane_id < kBlockN) {
         const auto* src =
             reinterpret_cast<const uint32_t*>(p.x_sf + size_t(inf.tok[min(lane_id, n_tok - 1)]) * (kHidden / 32));
@@ -763,7 +1402,10 @@ __global__ __launch_bounds__(kThreads, 1) void moe_kernel(
       __syncwarp();
       const uint8_t* sfb_src = p.act_sf + size_t(inf.v) * Sh::kActSfAtoms * kAtomBytes;
       // M tile m's atoms, one per K 128
-      const uint8_t* sfa_src = p.w2_sf + (size_t(inf.e) * (kHidden / 128) + 2 * inf.tile) * kFc2Stages * kAtomBytes;
+      const bool is_sh_fc2 = kHasFusedShared && (inf.e == Sh::kNumExperts);
+      const uint8_t* sfa_src =
+          is_sh_fc2 ? (p.sh_w2_sf + size_t(2 * inf.tile) * kFc2Stages * kAtomBytes)
+                    : (p.w2_sf + (size_t(inf.e) * (kHidden / 128) + 2 * inf.tile) * kFc2Stages * kAtomBytes);
       // kCkpt: lane l holds M tile m's scale (UE8M0 x 4) of K block l; stages take them by shuffle
       static_assert(!kCkpt || kFc2Stages <= 32);
       uint32_t w2_sf_reg[2] = {0, 0};
@@ -1167,6 +1809,40 @@ __global__ __launch_bounds__(kThreads, 1) void moe_kernel(
   }
 }
 
+template <
+    class Sh,
+    uint32_t kFc1Prefetch,
+    uint32_t kFc2Prefetch,
+    auto kAct,
+    uint32_t kDomains,
+    bool kTileDomains,
+    uint32_t kBudget,
+    bool kEP = false,
+    bool kMx = false,
+    bool kCkpt = false>
+__global__ __launch_bounds__(kThreads, 1) void moe_kernel(
+    const __grid_constant__ CUtensorMap tmap_w13,
+    const __grid_constant__ CUtensorMap tmap_w2,
+    const __grid_constant__ CUtensorMap tmap_x,
+    const __grid_constant__ CUtensorMap tmap_act,
+    const Params p) {
+  moe_kernel_impl<Sh, kFc1Prefetch, kFc2Prefetch, kAct, kDomains, kTileDomains, kBudget, kEP, kMx, kCkpt>(
+      tmap_w13, tmap_w2, tmap_x, tmap_act, nullptr, nullptr, p);
+}
+
+template <class Sh, uint32_t kFc1Prefetch, uint32_t kFc2Prefetch, auto kAct, uint32_t kBudget, bool kMx>
+__global__ __launch_bounds__(kThreads, 1) void moe_fused_shared_kernel(
+    const __grid_constant__ CUtensorMap tmap_w13,
+    const __grid_constant__ CUtensorMap tmap_w2,
+    const __grid_constant__ CUtensorMap tmap_x,
+    const __grid_constant__ CUtensorMap tmap_act,
+    const __grid_constant__ CUtensorMap tmap_sh_w13,
+    const __grid_constant__ CUtensorMap tmap_sh_w2,
+    const Params p) {
+  moe_kernel_impl<Sh, kFc1Prefetch, kFc2Prefetch, kAct, 1, false, kBudget, false, kMx, false, true>(
+      tmap_w13, tmap_w2, tmap_x, tmap_act, &tmap_sh_w13, &tmap_sh_w2, p);
+}
+
 }  // namespace device::fp8_block_moe
 
 // silu(gate) up; kAct is called as kAct(second half of W13, first half): [up; gate] rows
@@ -1424,6 +2100,657 @@ struct FP8BlockDecodeMoE {
         host::fp8_block_moe::make_maps<Sh, kMx>(w13.data_ptr(), w2.data_ptr(), ws, num_tokens, num_tokens * kTopK),
         params,
         static_cast<uint32_t>(sm_margin));
+  }
+
+  static void run_fused_router(
+      tvm::ffi::TensorView x,
+      tvm::ffi::TensorView scores,
+      tvm::ffi::TensorView bias,
+      tvm::ffi::TensorView w13,
+      tvm::ffi::TensorView w13_scale,
+      tvm::ffi::TensorView w2,
+      tvm::ffi::TensorView w2_scale,
+      int64_t expert_offset,
+      double routed_scaling_factor,
+      bool renormalize,
+      bool apply_scale,
+      tvm::ffi::TensorView workspace,
+      tvm::ffi::TensorView gemm2_out,
+      tvm::ffi::TensorView expanded_idx,
+      tvm::ffi::TensorView topk_weights,
+      tvm::ffi::Optional<tvm::ffi::TensorView> sm_domain,
+      int64_t sm_margin) {
+    using namespace host;
+    using namespace device::fp8_block_moe;
+    if constexpr (kNumExperts % 32 != 0 || kTopK > 32 || kFusedRouterSmemBytes<Sh, kMaxWords> > kRouteStaticSmemLimit) {
+      CHECK_HOST(false)
+          << "run_fused_router requires kNumExperts % 32 == 0, kTopK <= 32, and fused-router static smem <= 48 KiB";
+    } else {
+      auto T = SymbolicSize{"num_tokens"};
+      auto device = SymbolicDevice{};
+      device.set_options<kDLCUDA>();
+      auto score_dtype = SymbolicDType{};
+      TensorMatcher({T, kHidden}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(x);
+      TensorMatcher({T, kNumExperts})
+          .with_dtype<bf16_t, fp32_t>(score_dtype)
+          .with_device(device)
+          .with_strides({-1, 1})
+          .verify(scores);
+      TensorMatcher({kNumExperts}).with_dtype<fp32_t>().with_strides({1}).with_device(device).verify(bias);
+      TensorMatcher({kNumExperts, 2 * kInter, kHidden})
+          .with_dtype<uint8_t>()
+          .with_device(device)
+          .ensure_alignment(16)
+          .verify(w13);
+      TensorMatcher({kNumExperts, kHidden, kInter})
+          .with_dtype<uint8_t>()
+          .with_device(device)
+          .ensure_alignment(16)
+          .verify(w2);
+      if constexpr (kMx) {
+        TensorMatcher({kNumExperts, 2 * kInter, kHidden / 32})
+            .with_dtype<uint8_t>()
+            .with_device(device)
+            .verify(w13_scale);
+        TensorMatcher({kNumExperts, kHidden, kInter / 32}).with_dtype<uint8_t>().with_device(device).verify(w2_scale);
+        for (const auto* t : {&w13_scale, &w2_scale}) {
+          CHECK_HOST(reinterpret_cast<uintptr_t>(t->data_ptr()) % 16 == 0)
+              << "MXFP8 scale atoms are not 16-byte aligned";
+        }
+      } else {
+        TensorMatcher({kNumExperts, 2 * kInter / 128, kHidden / 128})
+            .with_dtype<float>()
+            .with_device(device)
+            .verify(w13_scale);
+        TensorMatcher({kNumExperts, kHidden / 128, kInter / 128})
+            .with_dtype<float>()
+            .with_device(device)
+            .verify(w2_scale);
+      }
+      TensorMatcher({static_cast<int64_t>(Sh::kWorkspaceBytes)})
+          .with_dtype<uint8_t>()
+          .with_device(device)
+          .ensure_alignment(256)
+          .verify(workspace);
+      TensorMatcher({-1, kHidden}).with_dtype<bf16_t>().with_device(device).verify(gemm2_out);
+      TensorMatcher({-1}).with_dtype<int32_t>().with_device(device).ensure_alignment(16).verify(expanded_idx);
+      TensorMatcher({T, kTopK}).with_dtype<fp32_t>().with_strides({kTopK, 1}).with_device(device).verify(topk_weights);
+      const auto num_tokens = static_cast<uint32_t>(T.unwrap());
+      CHECK_HOST(num_tokens >= 1 && num_tokens <= kMaxM) << "num_tokens = " << num_tokens;
+      CHECK_HOST(expanded_idx.size(0) == num_tokens * kTopK) << "expanded_idx holds " << expanded_idx.size(0);
+      CHECK_HOST(gemm2_out.size(0) >= num_tokens * kTopK) << "gemm2_out holds " << gemm2_out.size(0) << " rows";
+      CHECK_HOST(expert_offset >= 0 && expert_offset < (int64_t{1} << 30)) << "expert_offset = " << expert_offset;
+      const DLDevice dev = device.unwrap();
+      CHECK_HOST(sm_margin >= 0 && sm_margin < runtime::get_sm_count(dev.device_id)) << "sm_margin = " << sm_margin;
+      CHECK_HOST(kDomains == 1 || sm_margin == 0) << "sm_margin requires a single locality domain";
+
+      const auto ws = static_cast<uint8_t*>(workspace.data_ptr());
+      const auto counters = reinterpret_cast<uint32_t*>(ws + Sh::kCountersOffset);
+      const auto vinfo = reinterpret_cast<uint32_t*>(ws + Sh::kVInfoOffset);
+      const auto token_bits = reinterpret_cast<uint32_t*>(ws + Sh::kTokenBitsOffset);
+      const auto x_amax = reinterpret_cast<float*>(ws + Sh::kXAmaxOffset);
+      const auto x_words = static_cast<const uint32_t*>(x.data_ptr());
+
+      const RouteParams route_params{
+          .topk_ids = nullptr,
+          .topk_weights = nullptr,
+          .expanded_idx = static_cast<int32_t*>(expanded_idx.data_ptr()),
+          .token_bits = token_bits,
+          .vinfo = vinfo,
+          .counters = counters,
+          .num_tokens = num_tokens,
+          .expert_offset = static_cast<uint32_t>(expert_offset),
+      };
+      const FusedRouterParams router_params{
+          .scores = scores.data_ptr(),
+          .bias = static_cast<const float*>(bias.data_ptr()),
+          .topk_weights = static_cast<float*>(topk_weights.data_ptr()),
+          .score_stride = scores.stride(0),
+          .routed_scaling_factor = static_cast<float>(routed_scaling_factor),
+          .renormalize = renormalize,
+          .apply_scale = apply_scale,
+      };
+      const uint32_t num_words = div_ceil(num_tokens, 32u);
+      const bool is_fp32 = score_dtype.is_type<fp32_t>();
+      const auto launch_route = [&]<typename TScore>() {
+        const auto route = num_words <= 1   ? route_fused_sigmoid_amax_kernel<Sh, TScore, 1, kMx>
+                           : num_words <= 2 ? route_fused_sigmoid_amax_kernel<Sh, TScore, 2, kMx>
+                           : num_words <= 4 ? route_fused_sigmoid_amax_kernel<Sh, TScore, 4, kMx>
+                                            : route_fused_sigmoid_amax_kernel<Sh, TScore, kMaxWords, kMx>;
+        LaunchKernel(2 + num_tokens, kRouteThreads, dev)
+            .enable_pdl(true)(
+                route, route_params, router_params, x_words, x_amax, ws + Sh::kX8Offset, ws + Sh::kXSfOffset);
+      };
+      if (is_fp32) {
+        launch_route.template operator()<fp32_t>();
+      } else {
+        launch_route.template operator()<bf16_t>();
+      }
+
+      constexpr uint32_t kBudget = kOversized ? kOversizedSmemBudget : kSmemBudget;
+      constexpr uint32_t kSmem = host::fp8_block_moe::kSmem<Sh, kBudget, kMx>;
+      static_assert(kSmem <= kBudget, "smem");
+      constexpr auto kernel =
+          moe_kernel<Sh, kFc1Prefetch, kFc2Prefetch, kAct, kDomains, kTileDomains, kBudget, false, kMx>;
+      if constexpr (kDomains > 1) {
+        CHECK_HOST(sm_domain.has_value()) << "kDomains > 1 needs the SM locality-domain map";
+        TensorMatcher({static_cast<int64_t>(runtime::get_sm_count(dev.device_id))})
+            .with_dtype<uint8_t>()
+            .with_device(device)
+            .verify(sm_domain.value());
+      }
+      const Params params{
+          .x = x_words,
+          .x_amax = x_amax,
+          .w13_scale = kMx ? nullptr : static_cast<const float*>(w13_scale.data_ptr()),
+          .w2_scale = kMx ? nullptr : static_cast<const float*>(w2_scale.data_ptr()),
+          .token_bits = token_bits,
+          .vinfo = vinfo,
+          .act = reinterpret_cast<float*>(ws + Sh::kActOffset),
+          .gemm2_out = static_cast<bf16_t*>(gemm2_out.data_ptr()),
+          .counters = counters,
+          .sm_domain = sm_domain.has_value() ? static_cast<const uint8_t*>(sm_domain.value().data_ptr()) : nullptr,
+          .x_sf = ws + Sh::kXSfOffset,
+          .act_sf = ws + Sh::kActSfOffset,
+          .w13_sf = kMx ? static_cast<const uint8_t*>(w13_scale.data_ptr()) : nullptr,
+          .w2_sf = kMx ? static_cast<const uint8_t*>(w2_scale.data_ptr()) : nullptr,
+      };
+      host::fp8_block_moe::launch<kernel, kOversized>(
+          dev,
+          kSmem,
+          host::fp8_block_moe::make_maps<Sh, kMx>(w13.data_ptr(), w2.data_ptr(), ws, num_tokens, num_tokens * kTopK),
+          params,
+          static_cast<uint32_t>(sm_margin));
+    }
+  }
+};
+
+template <
+    uint32_t kNumExperts,
+    uint32_t kTopK,
+    uint32_t kHidden,
+    uint32_t kInter,
+    uint32_t kBlockN,
+    uint32_t kFc1Prefetch,
+    uint32_t kFc2Prefetch,
+    auto kAct,
+    bool kMx = true>
+struct FP8BlockDecodeMoEFusedShared {
+  using Sh = device::fp8_block_moe::Shape<kNumExperts, kTopK, kHidden, kInter, kBlockN, true>;
+  static_assert(kMx, "FP8BlockDecodeMoEFusedShared targets MXFP8 experts");
+
+  static int64_t workspace_bytes() {
+    return static_cast<int64_t>(Sh::kWorkspaceBytes);
+  }
+
+  static std::array<CUtensorMap, 2> make_shared_maps(const void* sh_w13, const void* sh_w2) {
+    const host::tma::TensorMapParams sw128{.swizzle = CU_TENSOR_MAP_SWIZZLE_128B};
+    return {
+        host::tma::make_map(
+            sh_w13, CU_TENSOR_MAP_DATA_TYPE_UINT8, {kHidden, uint64_t(2) * kInter}, {kHidden}, {128, 64}, sw128),
+        host::tma::make_map(sh_w2, CU_TENSOR_MAP_DATA_TYPE_UINT8, {kInter, kHidden}, {kInter}, {128, 128}, sw128),
+    };
+  }
+
+  static void launch_moe(
+      DLDevice dev,
+      const void* w13_ptr,
+      const void* w2_ptr,
+      const void* sh_w13_ptr,
+      const void* sh_w2_ptr,
+      uint8_t* ws,
+      uint32_t num_tokens,
+      const device::fp8_block_moe::Params& params,
+      uint32_t sm_margin) {
+    using namespace host;
+    using namespace device::fp8_block_moe;
+    constexpr uint32_t kBudget = kSmemBudget;
+    constexpr uint32_t kSmem = host::fp8_block_moe::kSmem<Sh, kBudget, kMx>;
+    static_assert(kSmem <= kBudget, "smem");
+    constexpr auto kernel = moe_fused_shared_kernel<Sh, kFc1Prefetch, kFc2Prefetch, kAct, kBudget, kMx>;
+    const uint32_t total_rows = num_tokens * (kTopK + 1u);
+    const auto maps = host::fp8_block_moe::make_maps<Sh, kMx>(w13_ptr, w2_ptr, ws, num_tokens, total_rows);
+    const auto sh_maps = make_shared_maps(sh_w13_ptr, sh_w2_ptr);
+    runtime::set_max_dynamic_smem_per_device<kernel>(dev, kSmem);
+    const uint32_t num_sms = runtime::get_sm_count(dev.device_id) - sm_margin;
+    const uint32_t grid = num_sms * runtime::get_blocks_per_sm(kernel, kThreads, kSmem);
+    LaunchKernel(grid, kThreads, dev, kSmem)
+        .enable_pdl(true)(kernel, maps[0], maps[1], maps[2], maps[3], sh_maps[0], sh_maps[1], params);
+  }
+
+  template <typename TScore, bool kFusedRouter, bool kPacked>
+  static void launch_route(
+      DLDevice dev,
+      uint32_t num_tokens,
+      const device::fp8_block_moe::RouteParams& route_params,
+      const device::fp8_block_moe::FusedRouterParams& router_params,
+      const uint32_t* x_words,
+      float* x_amax,
+      uint8_t* x8,
+      uint8_t* x_sf) {
+    using namespace host;
+    using namespace device::fp8_block_moe;
+    const uint32_t num_words = div_ceil(num_tokens, 32u);
+    constexpr uint32_t kSmallThreads = (kNumExperts <= 256 && kTopK <= 8) ? 256u : kRouteThreads;
+    if (num_words <= 1) {
+      constexpr auto route =
+          route_fused_shared_amax_kernel<Sh, TScore, 1, kSmallThreads, kFusedRouter, kPacked, kMx, true>;
+      LaunchKernel(2 + num_tokens, kSmallThreads, dev)
+          .enable_pdl(true)(route, route_params, router_params, x_words, x_amax, x8, x_sf);
+    } else if (num_words <= 2) {
+      constexpr auto route =
+          route_fused_shared_amax_kernel<Sh, TScore, 2, kRouteThreads, kFusedRouter, kPacked, kMx, true>;
+      LaunchKernel(2 + num_tokens, kRouteThreads, dev)
+          .enable_pdl(true)(route, route_params, router_params, x_words, x_amax, x8, x_sf);
+    } else if (num_words <= 4) {
+      constexpr auto route =
+          route_fused_shared_amax_kernel<Sh, TScore, 4, kRouteThreads, kFusedRouter, kPacked, kMx, true>;
+      LaunchKernel(2 + num_tokens, kRouteThreads, dev)
+          .enable_pdl(true)(route, route_params, router_params, x_words, x_amax, x8, x_sf);
+    } else {
+      constexpr auto route =
+          route_fused_shared_amax_kernel<Sh, TScore, kMaxWords, kRouteThreads, kFusedRouter, kPacked, kMx, true>;
+      LaunchKernel(2 + num_tokens, kRouteThreads, dev)
+          .enable_pdl(true)(route, route_params, router_params, x_words, x_amax, x8, x_sf);
+    }
+  }
+
+  static void run_shared(
+      tvm::ffi::TensorView x,
+      tvm::ffi::TensorView topk_ids,
+      tvm::ffi::TensorView w13,
+      tvm::ffi::TensorView w13_scale,
+      tvm::ffi::TensorView w2,
+      tvm::ffi::TensorView w2_scale,
+      tvm::ffi::TensorView sh_w13,
+      tvm::ffi::TensorView sh_w13_scale,
+      tvm::ffi::TensorView sh_w2,
+      tvm::ffi::TensorView sh_w2_scale,
+      int64_t expert_offset,
+      tvm::ffi::TensorView workspace,
+      tvm::ffi::TensorView gemm2_out,
+      tvm::ffi::TensorView expanded_idx,
+      tvm::ffi::Optional<tvm::ffi::TensorView> topk_weights,
+      int64_t sm_margin) {
+    using namespace host;
+    using namespace device::fp8_block_moe;
+    auto T = SymbolicSize{"num_tokens"};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLCUDA>();
+    TensorMatcher({T, kHidden}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(x);
+    TensorMatcher({T, kTopK}).with_dtype<int32_t>().with_device(device).verify(topk_ids);
+    TensorMatcher({kNumExperts, 2 * kInter, kHidden})
+        .with_dtype<uint8_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(w13);
+    TensorMatcher({kNumExperts, kHidden, kInter})
+        .with_dtype<uint8_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(w2);
+    TensorMatcher({kNumExperts, 2 * kInter, kHidden / 32}).with_dtype<uint8_t>().with_device(device).verify(w13_scale);
+    TensorMatcher({kNumExperts, kHidden, kInter / 32}).with_dtype<uint8_t>().with_device(device).verify(w2_scale);
+    TensorMatcher({2 * kInter, kHidden}).with_dtype<uint8_t>().with_device(device).ensure_alignment(16).verify(sh_w13);
+    TensorMatcher({kHidden, kInter}).with_dtype<uint8_t>().with_device(device).ensure_alignment(16).verify(sh_w2);
+    TensorMatcher({2 * kInter, kHidden / 32}).with_dtype<uint8_t>().with_device(device).verify(sh_w13_scale);
+    TensorMatcher({kHidden, kInter / 32}).with_dtype<uint8_t>().with_device(device).verify(sh_w2_scale);
+    TensorMatcher({static_cast<int64_t>(Sh::kWorkspaceBytes)})
+        .with_dtype<uint8_t>()
+        .with_device(device)
+        .ensure_alignment(256)
+        .verify(workspace);
+    TensorMatcher({-1, kHidden}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(gemm2_out);
+    TensorMatcher({-1}).with_dtype<int32_t>().with_device(device).ensure_alignment(16).verify(expanded_idx);
+    CHECK_HOST(reinterpret_cast<uintptr_t>(topk_ids.data_ptr()) % 16 == 0) << "topk_ids is not 16-byte aligned";
+    const auto num_tokens = static_cast<uint32_t>(T.unwrap());
+    const uint32_t need_rows = num_tokens * (kTopK + 1u);
+    CHECK_HOST(num_tokens >= 1 && num_tokens <= kMaxM) << "num_tokens = " << num_tokens;
+    CHECK_HOST(expanded_idx.size(0) == num_tokens * kTopK);
+    CHECK_HOST(gemm2_out.size(0) >= need_rows);
+    CHECK_HOST(expert_offset >= 0);
+    const DLDevice dev = device.unwrap();
+    CHECK_HOST(sm_margin >= 0 && sm_margin < runtime::get_sm_count(dev.device_id));
+    uint16_t* tw_ptr = nullptr;
+    if (topk_weights.has_value()) {
+      TensorMatcher({T, kTopK}).with_dtype<bf16_t>().with_device(device).verify(topk_weights.value());
+      CHECK_HOST(reinterpret_cast<uintptr_t>(topk_weights.value().data_ptr()) % 8 == 0);
+      tw_ptr = static_cast<uint16_t*>(topk_weights.value().data_ptr());
+    }
+
+    const auto ws = static_cast<uint8_t*>(workspace.data_ptr());
+    const auto counters = reinterpret_cast<uint32_t*>(ws + Sh::kCountersOffset);
+    const auto vinfo = reinterpret_cast<uint32_t*>(ws + Sh::kVInfoOffset);
+    const auto token_bits = reinterpret_cast<uint32_t*>(ws + Sh::kTokenBitsOffset);
+    const auto x_amax = reinterpret_cast<float*>(ws + Sh::kXAmaxOffset);
+    const auto x_words = static_cast<const uint32_t*>(x.data_ptr());
+
+    const RouteParams route_params{
+        .topk_ids = static_cast<const int32_t*>(topk_ids.data_ptr()),
+        .topk_weights = tw_ptr,
+        .expanded_idx = static_cast<int32_t*>(expanded_idx.data_ptr()),
+        .token_bits = token_bits,
+        .vinfo = vinfo,
+        .counters = counters,
+        .num_tokens = num_tokens,
+        .expert_offset = static_cast<uint32_t>(expert_offset),
+    };
+    const FusedRouterParams dummy_rp{};
+    if (tw_ptr != nullptr) {
+      launch_route<float, false, true>(
+          dev, num_tokens, route_params, dummy_rp, x_words, x_amax, ws + Sh::kX8Offset, ws + Sh::kXSfOffset);
+    } else {
+      launch_route<float, false, false>(
+          dev, num_tokens, route_params, dummy_rp, x_words, x_amax, ws + Sh::kX8Offset, ws + Sh::kXSfOffset);
+    }
+
+    const Params params{
+        .x = x_words,
+        .x_amax = x_amax,
+        .w13_scale = nullptr,
+        .w2_scale = nullptr,
+        .token_bits = token_bits,
+        .vinfo = vinfo,
+        .act = reinterpret_cast<float*>(ws + Sh::kActOffset),
+        .gemm2_out = static_cast<bf16_t*>(gemm2_out.data_ptr()),
+        .counters = counters,
+        .sm_domain = nullptr,
+        .x_sf = ws + Sh::kXSfOffset,
+        .act_sf = ws + Sh::kActSfOffset,
+        .w13_sf = static_cast<const uint8_t*>(w13_scale.data_ptr()),
+        .w2_sf = static_cast<const uint8_t*>(w2_scale.data_ptr()),
+        .sh_w13_sf = static_cast<const uint8_t*>(sh_w13_scale.data_ptr()),
+        .sh_w2_sf = static_cast<const uint8_t*>(sh_w2_scale.data_ptr()),
+    };
+    launch_moe(
+        dev,
+        w13.data_ptr(),
+        w2.data_ptr(),
+        sh_w13.data_ptr(),
+        sh_w2.data_ptr(),
+        ws,
+        num_tokens,
+        params,
+        static_cast<uint32_t>(sm_margin));
+  }
+
+  static void run_fused_router_shared(
+      tvm::ffi::TensorView x,
+      tvm::ffi::TensorView scores,
+      tvm::ffi::TensorView bias,
+      tvm::ffi::TensorView w13,
+      tvm::ffi::TensorView w13_scale,
+      tvm::ffi::TensorView w2,
+      tvm::ffi::TensorView w2_scale,
+      tvm::ffi::TensorView sh_w13,
+      tvm::ffi::TensorView sh_w13_scale,
+      tvm::ffi::TensorView sh_w2,
+      tvm::ffi::TensorView sh_w2_scale,
+      double routed_scaling_factor,
+      bool renormalize,
+      bool apply_scale,
+      int64_t expert_offset,
+      tvm::ffi::TensorView workspace,
+      tvm::ffi::TensorView gemm2_out,
+      tvm::ffi::TensorView expanded_idx,
+      tvm::ffi::TensorView topk_weights,
+      int64_t sm_margin) {
+    using namespace host;
+    using namespace device::fp8_block_moe;
+    if constexpr (kNumExperts % 32 != 0 || kTopK > 32 || kFusedRouterSmemBytes<Sh, kMaxWords> > kRouteStaticSmemLimit) {
+      CHECK_HOST(false) << "run_fused_router_shared requires kNumExperts % 32 == 0, kTopK <= 32, and fused-router "
+                           "static smem <= 48 KiB";
+    } else {
+      auto T = SymbolicSize{"num_tokens"};
+      auto device = SymbolicDevice{};
+      device.set_options<kDLCUDA>();
+      auto score_dtype = SymbolicDType{};
+      TensorMatcher({T, kHidden}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(x);
+      TensorMatcher({T, kNumExperts})
+          .with_dtype<bf16_t, fp32_t>(score_dtype)
+          .with_device(device)
+          .with_strides({-1, 1})
+          .verify(scores);
+      TensorMatcher({kNumExperts}).with_dtype<fp32_t>().with_strides({1}).with_device(device).verify(bias);
+      TensorMatcher({kNumExperts, 2 * kInter, kHidden})
+          .with_dtype<uint8_t>()
+          .with_device(device)
+          .ensure_alignment(16)
+          .verify(w13);
+      TensorMatcher({kNumExperts, kHidden, kInter})
+          .with_dtype<uint8_t>()
+          .with_device(device)
+          .ensure_alignment(16)
+          .verify(w2);
+      TensorMatcher({kNumExperts, 2 * kInter, kHidden / 32})
+          .with_dtype<uint8_t>()
+          .with_device(device)
+          .verify(w13_scale);
+      TensorMatcher({kNumExperts, kHidden, kInter / 32}).with_dtype<uint8_t>().with_device(device).verify(w2_scale);
+      TensorMatcher({2 * kInter, kHidden})
+          .with_dtype<uint8_t>()
+          .with_device(device)
+          .ensure_alignment(16)
+          .verify(sh_w13);
+      TensorMatcher({kHidden, kInter}).with_dtype<uint8_t>().with_device(device).ensure_alignment(16).verify(sh_w2);
+      TensorMatcher({2 * kInter, kHidden / 32}).with_dtype<uint8_t>().with_device(device).verify(sh_w13_scale);
+      TensorMatcher({kHidden, kInter / 32}).with_dtype<uint8_t>().with_device(device).verify(sh_w2_scale);
+      TensorMatcher({static_cast<int64_t>(Sh::kWorkspaceBytes)})
+          .with_dtype<uint8_t>()
+          .with_device(device)
+          .ensure_alignment(256)
+          .verify(workspace);
+      TensorMatcher({-1, kHidden}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(gemm2_out);
+      TensorMatcher({-1}).with_dtype<int32_t>().with_device(device).ensure_alignment(16).verify(expanded_idx);
+      TensorMatcher({T, kTopK}).with_dtype<fp32_t>().with_strides({kTopK, 1}).with_device(device).verify(topk_weights);
+      const auto num_tokens = static_cast<uint32_t>(T.unwrap());
+      const uint32_t need_rows = num_tokens * (kTopK + 1u);
+      CHECK_HOST(num_tokens >= 1 && num_tokens <= kMaxM) << "num_tokens = " << num_tokens;
+      CHECK_HOST(expanded_idx.size(0) == num_tokens * kTopK);
+      CHECK_HOST(gemm2_out.size(0) >= need_rows);
+      CHECK_HOST(expert_offset == 0) << "run_fused_router_shared requires expert_offset == 0";
+      const DLDevice dev = device.unwrap();
+      CHECK_HOST(sm_margin >= 0 && sm_margin < runtime::get_sm_count(dev.device_id));
+
+      const auto ws = static_cast<uint8_t*>(workspace.data_ptr());
+      const auto counters = reinterpret_cast<uint32_t*>(ws + Sh::kCountersOffset);
+      const auto vinfo = reinterpret_cast<uint32_t*>(ws + Sh::kVInfoOffset);
+      const auto token_bits = reinterpret_cast<uint32_t*>(ws + Sh::kTokenBitsOffset);
+      const auto x_amax = reinterpret_cast<float*>(ws + Sh::kXAmaxOffset);
+      const auto x_words = static_cast<const uint32_t*>(x.data_ptr());
+
+      const RouteParams route_params{
+          .topk_ids = nullptr,
+          .topk_weights = nullptr,
+          .expanded_idx = static_cast<int32_t*>(expanded_idx.data_ptr()),
+          .token_bits = token_bits,
+          .vinfo = vinfo,
+          .counters = counters,
+          .num_tokens = num_tokens,
+          .expert_offset = 0u,
+      };
+      const FusedRouterParams router_params{
+          .scores = scores.data_ptr(),
+          .bias = static_cast<const float*>(bias.data_ptr()),
+          .topk_weights = static_cast<float*>(topk_weights.data_ptr()),
+          .score_stride = scores.stride(0),
+          .routed_scaling_factor = static_cast<float>(routed_scaling_factor),
+          .renormalize = renormalize,
+          .apply_scale = apply_scale,
+      };
+      if (score_dtype.is_type<fp32_t>()) {
+        launch_route<fp32_t, true, false>(
+            dev, num_tokens, route_params, router_params, x_words, x_amax, ws + Sh::kX8Offset, ws + Sh::kXSfOffset);
+      } else {
+        launch_route<bf16_t, true, false>(
+            dev, num_tokens, route_params, router_params, x_words, x_amax, ws + Sh::kX8Offset, ws + Sh::kXSfOffset);
+      }
+
+      const Params params{
+          .x = x_words,
+          .x_amax = x_amax,
+          .w13_scale = nullptr,
+          .w2_scale = nullptr,
+          .token_bits = token_bits,
+          .vinfo = vinfo,
+          .act = reinterpret_cast<float*>(ws + Sh::kActOffset),
+          .gemm2_out = static_cast<bf16_t*>(gemm2_out.data_ptr()),
+          .counters = counters,
+          .sm_domain = nullptr,
+          .x_sf = ws + Sh::kXSfOffset,
+          .act_sf = ws + Sh::kActSfOffset,
+          .w13_sf = static_cast<const uint8_t*>(w13_scale.data_ptr()),
+          .w2_sf = static_cast<const uint8_t*>(w2_scale.data_ptr()),
+          .sh_w13_sf = static_cast<const uint8_t*>(sh_w13_scale.data_ptr()),
+          .sh_w2_sf = static_cast<const uint8_t*>(sh_w2_scale.data_ptr()),
+      };
+      launch_moe(
+          dev,
+          w13.data_ptr(),
+          w2.data_ptr(),
+          sh_w13.data_ptr(),
+          sh_w2.data_ptr(),
+          ws,
+          num_tokens,
+          params,
+          static_cast<uint32_t>(sm_margin));
+    }
+  }
+
+  static void run_packed_router_shared(
+      const tvm::ffi::TensorView x,
+      const tvm::ffi::TensorView packed_ka,
+      const tvm::ffi::TensorView w13,
+      const tvm::ffi::TensorView w13_scale,
+      const tvm::ffi::TensorView w2,
+      const tvm::ffi::TensorView w2_scale,
+      const tvm::ffi::TensorView sh_w13,
+      const tvm::ffi::TensorView sh_w13_scale,
+      const tvm::ffi::TensorView sh_w2,
+      const tvm::ffi::TensorView sh_w2_scale,
+      const double routed_scaling_factor,
+      const bool renormalize,
+      const bool apply_scale,
+      const int64_t expert_offset,
+      const tvm::ffi::TensorView workspace,
+      const tvm::ffi::TensorView gemm2_out,
+      const tvm::ffi::TensorView expanded_idx,
+      const tvm::ffi::TensorView topk_weights,
+      const int64_t sm_margin) {
+    using namespace host;
+    using namespace device::fp8_block_moe;
+    if constexpr (kNumExperts % 32 != 0 || kTopK > 32 || kNumExperts > 256 || kTopK > 8) {
+      CHECK_HOST(false) << "run_packed_router_shared requires E <= 256 (E % 32 == 0) and topk <= 8";
+    } else {
+      SymbolicSize T{"num_tokens"};
+      SymbolicDevice device;
+      TensorMatcher({T, kHidden}).with_dtype<bf16_t>().with_device<kDLCUDA>(device).ensure_alignment(16).verify(x);
+      TensorMatcher({T, kNumExperts})
+          .with_dtype<int64_t>()
+          .with_strides({-1, 1})
+          .with_device<kDLCUDA>(device)
+          .verify(packed_ka);
+      TensorMatcher({kNumExperts, 2 * kInter, kHidden})
+          .with_dtype<uint8_t>()
+          .with_device(device)
+          .ensure_alignment(16)
+          .verify(w13);
+      TensorMatcher({kNumExperts, kHidden, kInter})
+          .with_dtype<uint8_t>()
+          .with_device(device)
+          .ensure_alignment(16)
+          .verify(w2);
+      TensorMatcher({kNumExperts, 2 * kInter, kHidden / 32})
+          .with_dtype<uint8_t>()
+          .with_device(device)
+          .verify(w13_scale);
+      TensorMatcher({kNumExperts, kHidden, kInter / 32}).with_dtype<uint8_t>().with_device(device).verify(w2_scale);
+      TensorMatcher({2 * kInter, kHidden})
+          .with_dtype<uint8_t>()
+          .with_device(device)
+          .ensure_alignment(16)
+          .verify(sh_w13);
+      TensorMatcher({kHidden, kInter}).with_dtype<uint8_t>().with_device(device).ensure_alignment(16).verify(sh_w2);
+      TensorMatcher({2 * kInter, kHidden / 32}).with_dtype<uint8_t>().with_device(device).verify(sh_w13_scale);
+      TensorMatcher({kHidden, kInter / 32}).with_dtype<uint8_t>().with_device(device).verify(sh_w2_scale);
+      TensorMatcher({static_cast<int64_t>(Sh::kWorkspaceBytes)})
+          .with_dtype<uint8_t>()
+          .with_device(device)
+          .ensure_alignment(256)
+          .verify(workspace);
+      TensorMatcher({-1, kHidden}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(gemm2_out);
+      TensorMatcher({-1}).with_dtype<int32_t>().with_device(device).ensure_alignment(16).verify(expanded_idx);
+      TensorMatcher({T, kTopK}).with_dtype<fp32_t>().with_strides({kTopK, 1}).with_device(device).verify(topk_weights);
+      const auto num_tokens = static_cast<uint32_t>(T.unwrap());
+      const uint32_t need_rows = num_tokens * (kTopK + 1u);
+      CHECK_HOST(num_tokens >= 1 && num_tokens <= 32) << "num_tokens = " << num_tokens;
+      CHECK_HOST(expanded_idx.size(0) == num_tokens * kTopK);
+      CHECK_HOST(gemm2_out.size(0) >= need_rows);
+      CHECK_HOST(expert_offset == 0) << "run_packed_router_shared requires expert_offset == 0";
+      const DLDevice dev = device.unwrap();
+      CHECK_HOST(sm_margin >= 0 && sm_margin < runtime::get_sm_count(dev.device_id));
+
+      const auto ws = static_cast<uint8_t*>(workspace.data_ptr());
+      const auto counters = reinterpret_cast<uint32_t*>(ws + Sh::kCountersOffset);
+      const auto vinfo = reinterpret_cast<uint32_t*>(ws + Sh::kVInfoOffset);
+      const auto token_bits = reinterpret_cast<uint32_t*>(ws + Sh::kTokenBitsOffset);
+      const auto x_amax = reinterpret_cast<float*>(ws + Sh::kXAmaxOffset);
+      const auto x_words = static_cast<const uint32_t*>(x.data_ptr());
+
+      const RouteParams route_params{
+          .topk_ids = nullptr,
+          .topk_weights = nullptr,
+          .expanded_idx = static_cast<int32_t*>(expanded_idx.data_ptr()),
+          .token_bits = token_bits,
+          .vinfo = vinfo,
+          .counters = counters,
+          .num_tokens = num_tokens,
+          .expert_offset = 0u,
+      };
+      constexpr uint32_t kSmallThreads = 256u;
+      LaunchKernel(1u + num_tokens, kSmallThreads, dev)
+          .enable_pdl(true)(
+              route_packed_shared_amax_kernel<Sh, kSmallThreads>,
+              route_params,
+              reinterpret_cast<const uint64_t*>(packed_ka.data_ptr()),
+              packed_ka.stride(0),
+              static_cast<float*>(topk_weights.data_ptr()),
+              x_words,
+              ws + Sh::kX8Offset,
+              ws + Sh::kXSfOffset,
+              static_cast<float>(routed_scaling_factor),
+              renormalize,
+              apply_scale);
+
+      const Params params{
+          .x = x_words,
+          .x_amax = x_amax,
+          .w13_scale = nullptr,
+          .w2_scale = nullptr,
+          .token_bits = token_bits,
+          .vinfo = vinfo,
+          .act = reinterpret_cast<float*>(ws + Sh::kActOffset),
+          .gemm2_out = static_cast<bf16_t*>(gemm2_out.data_ptr()),
+          .counters = counters,
+          .sm_domain = nullptr,
+          .x_sf = ws + Sh::kXSfOffset,
+          .act_sf = ws + Sh::kActSfOffset,
+          .w13_sf = static_cast<const uint8_t*>(w13_scale.data_ptr()),
+          .w2_sf = static_cast<const uint8_t*>(w2_scale.data_ptr()),
+          .sh_w13_sf = static_cast<const uint8_t*>(sh_w13_scale.data_ptr()),
+          .sh_w2_sf = static_cast<const uint8_t*>(sh_w2_scale.data_ptr()),
+      };
+      launch_moe(
+          dev,
+          w13.data_ptr(),
+          w2.data_ptr(),
+          sh_w13.data_ptr(),
+          sh_w2.data_ptr(),
+          ws,
+          num_tokens,
+          params,
+          static_cast<uint32_t>(sm_margin));
+    }
   }
 };
 

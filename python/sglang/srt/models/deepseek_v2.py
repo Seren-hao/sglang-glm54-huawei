@@ -132,6 +132,7 @@ from sglang.srt.layers.moe.token_dispatcher.base import (
     DispatchOutput,
 )
 from sglang.srt.layers.moe.topk import (
+    BypassedTopKOutput,
     TopK,
     TopKOutputFormat,
     fused_shared_expert_weight,
@@ -269,7 +270,11 @@ else:
     _hip_moe = None
 
 if _is_cuda:
-    from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
+    from sglang.kernels.ops.gemm.tiny_gemm import (
+        can_use_tiny_gemm_sigmoid_bias_packed,
+        tiny_gemm_bf16,
+        tiny_gemm_sigmoid_bias_packed,
+    )
 elif _is_npu:
     from sglang.srt.hardware_backend.npu.modules.deepseek_v2_attention_mla_npu import (
         forward_dsa_core_npu,
@@ -1217,6 +1222,202 @@ class DeepseekV2MoE(nn.Module):
             )
 
     @cached_property
+    def _supports_fused_fp8_block_decode_router(self) -> bool:
+        """Whether decode routing can fuse into fp8_block_decode_moe's route_amax launch."""
+        from sglang.kernels.ops.moe import fp8_block_decode_moe
+
+        topk_config = getattr(self.topk, "topk_config", None)
+        qm = self.experts.quant_method
+        return bool(
+            _is_cuda
+            and not getattr(self, "is_hash", False)
+            and not self._shared_expert_tp1
+            and self.num_fused_shared_experts == 0
+            and self.experts.supports_routed_deferred_finalize
+            and not getattr(self.topk, "enable_waterfill", False)
+            and get_moe_runner_backend().is_flashinfer_trtllm_fp8_block_decode()
+            and get_moe_a2a_backend().is_none()
+            and fp8_block_decode_moe.is_supported_arch()
+            and topk_config is not None
+            and getattr(topk_config, "aot_gate_numerics", False)
+            and getattr(topk_config, "scoring_func", None) == "sigmoid"
+            and getattr(topk_config, "num_expert_group", None) in (None, 1)
+            and topk_config.shared_experts.num_fused_shared_experts == 0
+            and getattr(topk_config, "correction_bias", None) is not None
+            and getattr(topk_config, "correction_bias").ndim == 1
+            and getattr(qm, "block_quant", False)
+            and self.experts.moe_ep_rank == 0
+            and self.experts.num_local_experts == self.experts.num_experts
+            and fp8_block_decode_moe.is_fused_router_supported_shape(
+                self.experts.num_local_experts,
+                topk_config.top_k,
+                self.experts.hidden_size,
+                self.experts.intermediate_size_per_partition,
+            )
+        )
+
+    @cached_property
+    def _fused_fp8_block_router_max_tokens(self) -> int:
+        from sglang.kernels.ops.moe import fp8_block_decode_moe
+
+        return fp8_block_decode_moe.FUSED_ROUTER_MAX_TOKENS
+
+    @cached_property
+    def _supports_fused_shared_mxfp8_decode(self) -> bool:
+        """Whether the single block-FP8 UE8M0 shared expert can fuse directly into
+        ``fp8_block_decode_moe``'s MXFP8 persistent kernel, removing the ``alt_stream``
+        fork/join and separate shared-expert GEMV/DeepGEMM launches."""
+        from sglang.kernels.ops.moe import fp8_block_decode_moe
+        from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+
+        shared = self.shared_experts
+        if not (
+            _is_cuda
+            and not self._shared_expert_tp1
+            and self.num_fused_shared_experts == 0
+            and shared is not None
+            and isinstance(shared, DeepseekV2MLP)
+            and shared.swiglu_limit is None
+            and shared.gate_up_proj.bias is None
+            and shared.down_proj.bias is None
+            and self.shared_experts_is_fp8
+            and isinstance(shared.gate_up_proj.quant_method, Fp8LinearMethod)
+            and isinstance(shared.down_proj.quant_method, Fp8LinearMethod)
+            and shared.gate_up_proj.weight.dtype == torch.float8_e4m3fn
+            and shared.down_proj.weight.dtype == torch.float8_e4m3fn
+            and self.experts.supports_routed_deferred_finalize
+            and get_moe_runner_backend().is_flashinfer_trtllm_fp8_block_decode()
+            and get_moe_a2a_backend().is_none()
+            and fp8_block_decode_moe.is_supported_arch()
+            and getattr(self.experts.w13_weight, "mxfp8_trtllm_layout", False)
+            and self.experts.moe_ep_rank == 0
+            and self.experts.num_local_experts == self.experts.num_experts
+        ):
+            return False
+        gu_qm = shared.gate_up_proj.quant_method
+        dn_qm = shared.down_proj.quant_method
+        gu_scale = shared.gate_up_proj.weight_scale_inv
+        dn_scale = shared.down_proj.weight_scale_inv
+        is_block128_ue8m0 = (
+            self.shared_experts_weight_block_size == [128, 128]
+            and gu_scale.dtype == torch.int32
+            and dn_scale.dtype == torch.int32
+        )
+        # TRT-LLM dense MXFP8 shuffles weights in-place, so only plain row-major layouts qualify.
+        is_native_mxfp8 = (
+            getattr(gu_qm, "use_mxfp8", False)
+            and getattr(dn_qm, "use_mxfp8", False)
+            and gu_scale.dtype in (torch.uint8, torch.float8_e8m0fnu)
+            and dn_scale.dtype in (torch.uint8, torch.float8_e8m0fnu)
+            and not getattr(
+                getattr(gu_qm, "mxfp8_dense_backend", None),
+                "is_flashinfer_trtllm",
+                lambda: False,
+            )()
+            and not getattr(
+                getattr(dn_qm, "mxfp8_dense_backend", None),
+                "is_flashinfer_trtllm",
+                lambda: False,
+            )()
+        )
+        if not (is_block128_ue8m0 or is_native_mxfp8):
+            return False
+        runner_cfg = self.experts.moe_runner_config
+        topk_config = getattr(self.topk, "topk_config", None)
+        if topk_config is None:
+            return False
+        hidden = int(self.experts.hidden_size)
+        inter = int(self.experts.intermediate_size_per_partition)
+        if is_native_mxfp8 and not (
+            tuple(gu_scale.shape) == (2 * inter, hidden // 32)
+            and tuple(dn_scale.shape) == (hidden, inter // 32)
+        ):
+            return False
+        return bool(
+            runner_cfg.activation == "silu"
+            and runner_cfg.is_gated
+            and runner_cfg.gemm1_alpha is None
+            and runner_cfg.gemm1_beta is None
+            and runner_cfg.gemm1_clamp_limit is None
+            and runner_cfg.swiglu_limit is None
+            and tuple(shared.gate_up_proj.weight.shape) == (2 * inter, hidden)
+            and tuple(shared.down_proj.weight.shape) == (hidden, inter)
+            and fp8_block_decode_moe.is_fused_shared_supported_shape(
+                self.experts.num_local_experts, topk_config.top_k, hidden, inter
+            )
+        )
+
+    @cached_property
+    def _fused_shared_mxfp8_max_tokens(self) -> int:
+        from sglang.kernels.ops.moe import fp8_block_decode_moe
+
+        return fp8_block_decode_moe.MAX_TOKENS
+
+    @cached_property
+    def _supports_packed_gate_route_shared_mxfp8(self) -> bool:
+        """Whether gate GEMM can emit packed (radix_key << 32 | act_bits) directly
+        into ``fp8_block_decode_moe_packed_router_shared``."""
+        from sglang.kernels.ops.moe import fp8_block_decode_moe
+
+        if not (
+            self._supports_fused_fp8_block_decode_router
+            and self._supports_fused_shared_mxfp8_decode
+            and not _is_hip
+            and self.gate.weight.dtype == torch.bfloat16
+            and not getattr(self.gate, "cublas_fp32_logits", False)
+            and not use_intel_amx_backend(self.gate)
+        ):
+            return False
+        topk_config = getattr(self.topk, "topk_config", None)
+        if topk_config is None:
+            return False
+        num_experts = int(self.experts.num_local_experts)
+        hidden = int(self.experts.hidden_size)
+        inter = int(self.experts.intermediate_size_per_partition)
+        return bool(
+            can_use_tiny_gemm_sigmoid_bias_packed(
+                num_experts, hidden, self.gate.weight.dtype
+            )
+            and fp8_block_decode_moe.is_packed_router_supported_shape(
+                num_experts, topk_config.top_k, hidden, inter
+            )
+        )
+
+    @cached_property
+    def _packed_gate_route_max_tokens(self) -> int:
+        from sglang.kernels.ops.moe import fp8_block_decode_moe
+
+        return fp8_block_decode_moe.PACKED_ROUTER_MAX_TOKENS
+
+    def _register_fused_shared_mxfp8_update_guard(self) -> None:
+        if not self._supports_fused_shared_mxfp8_decode:
+            return
+        from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+            mark_fused_shared_mxfp8_weight_cache_error,
+        )
+
+        mark_fused_shared_mxfp8_weight_cache_error(self)
+        mark_fused_shared_mxfp8_weight_cache_error(self.shared_experts)
+
+    def _get_fused_shared_mxfp8_weights(
+        self,
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+        from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+            get_or_pack_shared_expert_mxfp8,
+        )
+
+        shared = self.shared_experts
+        assert shared is not None
+        return get_or_pack_shared_expert_mxfp8(
+            shared.gate_up_proj.weight,
+            shared.gate_up_proj.weight_scale_inv,
+            shared.down_proj.weight,
+            shared.down_proj.weight_scale_inv,
+            allow_pack=not torch.cuda.is_current_stream_capturing(),
+            owners=(self, shared),
+        )
+
+    @cached_property
     def _stages_route_quant(self) -> bool:
         """The AOT-numerics router can hand its fused fp8 group-128 quant to the
         FP8 TRT-LLM runner (sigmoid_topk_fp8_quant)."""
@@ -1258,7 +1459,31 @@ class DeepseekV2MoE(nn.Module):
             else self._maybe_quant_moe_input_once(hidden_states)
         )
         staged = False
-        self.alt_stream.wait_stream(current_stream)
+        has_shared_output = (
+            hidden_states.shape[0] > 0 and self.num_fused_shared_experts == 0
+        )
+        shared_mxfp8 = None
+        if (
+            not use_flashinfer_trtllm_bypass
+            and pre_quant_input is None
+            and has_shared_output
+            and self._supports_fused_shared_mxfp8_decode
+            and hidden_states.dtype == torch.bfloat16
+            and 0 < hidden_states.shape[0] <= self._fused_shared_mxfp8_max_tokens
+            and (
+                self._deferred_finalize_max_tokens <= 0
+                or hidden_states.shape[0] <= self._deferred_finalize_max_tokens
+            )
+            and not is_in_breakable_cuda_graph()
+            and not is_in_tc_piecewise_cuda_graph()
+        ):
+            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+            if not is_batch_invariant_mode_enabled():
+                shared_mxfp8 = self._get_fused_shared_mxfp8_weights()
+        alt_stream_waited = shared_mxfp8 is None
+        if alt_stream_waited:
+            self.alt_stream.wait_stream(current_stream)
         should_quant_routed_input_mxfp8 = (
             not use_flashinfer_trtllm_bypass
             and pre_quant_input is None
@@ -1266,46 +1491,128 @@ class DeepseekV2MoE(nn.Module):
         )
         if should_quant_routed_input_mxfp8:
             self.routed_quant_stream.wait_stream(current_stream)
-        has_shared_output = (
-            hidden_states.shape[0] > 0 and self.num_fused_shared_experts == 0
-        )
 
-        # router_logits: (num_tokens, n_experts)
-        if _is_hip:
-            router_logits, router_logits_partials = _hip_moe.forward_gate(
-                self,
-                hidden_states,
-                gemm_output_zero_allocator,
-                fused_gate=not use_flashinfer_trtllm_bypass and not use_vision_topk,
+        # Fast path: fuse AOT sigmoid + correction_bias + radix key directly into
+        # the BF16 MMA gate GEMM, handing packed int64 (key << 32 | act_bits) to
+        # route_packed_shared_amax_kernel (1+M CTAs, CTA 0 zeroes counters pre-PDL).
+        fuse_fp8_block_router = False
+        packed_gate_ka = None
+        if (
+            not _is_hip
+            and not use_flashinfer_trtllm_bypass
+            and not use_vision_topk
+            and pre_quant_input is None
+            and shared_mxfp8 is not None
+            and self._supports_packed_gate_route_shared_mxfp8
+            and 0 < hidden_states.shape[0] <= self._packed_gate_route_max_tokens
+            and (
+                self._deferred_finalize_max_tokens <= 0
+                or hidden_states.shape[0] <= self._deferred_finalize_max_tokens
             )
-        else:
-            router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
-            router_logits_partials = None
-        if use_flashinfer_trtllm_bypass:
-            topk_output = self.topk.forward_cuda(hidden_states, router_logits)
-        else:
-            topk_kwargs = (
-                {"input_ids": input_ids_global}
-                if getattr(self, "is_hash", False)
-                else {}
+            and not get_exec().deterministic.enable_deterministic_inference
+            and not is_expert_remapping_enabled()
+            and not (
+                self.topk.topk_config.allow_routed_experts_capture
+                and get_global_expert_distribution_recorder().recording
             )
-            if router_logits_partials is not None:
-                topk_kwargs["router_logits_partials"] = router_logits_partials
-            if use_vision_topk:
-                topk_output = vision_topk(
+        ):
+            num_token_non_padded, expert_location_dispatch_info = (
+                self.topk.routing_inputs()
+            )
+            requires_remapping = expert_location_dispatch_info is not None and (
+                expert_location_dispatch_info.ep_dispatch_algorithm in ("fake", "lp")
+            )
+            if num_token_non_padded is None and not requires_remapping:
+                packed_gate_ka = tiny_gemm_sigmoid_bias_packed(
+                    hidden_states,
+                    self.gate.weight,
+                    self.topk.topk_config.correction_bias,
+                )
+                fuse_fp8_block_router = True
+                topk_output = BypassedTopKOutput(
+                    hidden_states=hidden_states,
+                    raw_router_logits=packed_gate_ka,
+                    topk_config=self.topk.topk_config,
+                )
+
+        if packed_gate_ka is None:
+            # router_logits: (num_tokens, n_experts)
+            if _is_hip:
+                router_logits, router_logits_partials = _hip_moe.forward_gate(
                     self,
-                    router_logits,
-                    input_ids_global,
+                    hidden_states,
+                    gemm_output_zero_allocator,
+                    fused_gate=not use_flashinfer_trtllm_bypass and not use_vision_topk,
                 )
             else:
-                staged = pre_quant_input is None and self._stages_route_quant
-                if staged:
-                    route_quant_handoff.stage(hidden_states)
-                topk_output = self.topk(
-                    hidden_states,
-                    router_logits,
-                    **topk_kwargs,
+                router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
+                router_logits_partials = None
+            if use_flashinfer_trtllm_bypass:
+                topk_output = self.topk.forward_cuda(hidden_states, router_logits)
+            else:
+                topk_kwargs = (
+                    {"input_ids": input_ids_global}
+                    if getattr(self, "is_hash", False)
+                    else {}
                 )
+                if router_logits_partials is not None:
+                    topk_kwargs["router_logits_partials"] = router_logits_partials
+                if use_vision_topk:
+                    topk_output = vision_topk(
+                        self,
+                        router_logits,
+                        input_ids_global,
+                    )
+                elif (
+                    pre_quant_input is None
+                    and router_logits_partials is None
+                    and has_shared_output
+                    and self._supports_fused_fp8_block_decode_router
+                    and hidden_states.dtype == torch.bfloat16
+                    and 0
+                    < hidden_states.shape[0]
+                    <= self._fused_fp8_block_router_max_tokens
+                    and (
+                        self._deferred_finalize_max_tokens <= 0
+                        or hidden_states.shape[0] <= self._deferred_finalize_max_tokens
+                    )
+                    and router_logits.dtype in (torch.float32, torch.bfloat16)
+                    and router_logits.stride(-1) == 1
+                    and not is_expert_remapping_enabled()
+                    and not (
+                        self.topk.topk_config.allow_routed_experts_capture
+                        and get_global_expert_distribution_recorder().recording
+                    )
+                ):
+                    num_token_non_padded, expert_location_dispatch_info = (
+                        self.topk.routing_inputs()
+                    )
+                    requires_remapping = expert_location_dispatch_info is not None and (
+                        expert_location_dispatch_info.ep_dispatch_algorithm
+                        in ("fake", "lp")
+                    )
+                    if num_token_non_padded is None and not requires_remapping:
+                        fuse_fp8_block_router = True
+                        topk_output = BypassedTopKOutput(
+                            hidden_states=hidden_states,
+                            raw_router_logits=router_logits,
+                            topk_config=self.topk.topk_config,
+                        )
+                    else:
+                        topk_output = self.topk(
+                            hidden_states,
+                            router_logits,
+                            **topk_kwargs,
+                        )
+                else:
+                    staged = pre_quant_input is None and self._stages_route_quant
+                    if staged:
+                        route_quant_handoff.stage(hidden_states)
+                    topk_output = self.topk(
+                        hidden_states,
+                        router_logits,
+                        **topk_kwargs,
+                    )
         # Issued after the router so the main chain stays on the main stream at replay.
         routed_pre_quant_input = pre_quant_input
         if should_quant_routed_input_mxfp8:
@@ -1315,7 +1622,7 @@ class DeepseekV2MoE(nn.Module):
                 )
                 ready = self.routed_quant_stream.record_event()
             routed_pre_quant_input = Mxfp8RoutedInputPreQuant(x_q, x_sf, ready)
-        deferred_finalize = (
+        deferred_finalize = fuse_fp8_block_router or (
             has_shared_output
             and not self._shared_expert_tp1
             and (
@@ -1336,7 +1643,10 @@ class DeepseekV2MoE(nn.Module):
         )
         if deferred_finalize:
             final_hidden_states = self.experts.forward_deferred_finalize(
-                hidden_states, topk_output, pre_quant_input=routed_pre_quant_input
+                hidden_states,
+                topk_output,
+                pre_quant_input=routed_pre_quant_input,
+                shared_mxfp8=shared_mxfp8,
             )
         elif use_flashinfer_trtllm_bypass:
             final_hidden_states = self.experts.forward_impl(hidden_states, topk_output)
@@ -1356,17 +1666,27 @@ class DeepseekV2MoE(nn.Module):
         ):
             final_hidden_states *= self.routed_scaling_factor
 
-        # Shared expert on alt stream, issued AFTER the main (routed) branch. See note above.
-        # Only the quant-once fp8 pair is shared with it; the routed MXFP8 pre-quant is not.
-        with torch.cuda.stream(self.alt_stream):
-            shared_output = self._forward_shared_experts(
-                hidden_states,
-                gemm_output_zero_allocator,
-                pre_quant_input=pre_quant_input,
-            )
+        fused_shared_output = (
+            getattr(final_hidden_states, "shared_output", None)
+            if deferred_finalize
+            else None
+        )
+        if fused_shared_output is not None:
+            shared_output = fused_shared_output
+        else:
+            if not alt_stream_waited:
+                self.alt_stream.wait_stream(current_stream)
+            # Shared expert on alt stream, issued AFTER the main (routed) branch. See note above.
+            # Only the quant-once fp8 pair is shared with it; the routed MXFP8 pre-quant is not.
+            with torch.cuda.stream(self.alt_stream):
+                shared_output = self._forward_shared_experts(
+                    hidden_states,
+                    gemm_output_zero_allocator,
+                    pre_quant_input=pre_quant_input,
+                )
 
-        # The routed-input pre-quant was already joined inside the routed MoE apply.
-        current_stream.wait_stream(self.alt_stream)
+            # The routed-input pre-quant was already joined inside the routed MoE apply.
+            current_stream.wait_stream(self.alt_stream)
 
         if deferred_finalize and get_forward().defer_moe_finalize:
             # deferred_finalize excludes _shared_expert_tp1, so the shared add folds in.

@@ -1841,6 +1841,9 @@ class FusedMoE(torch.nn.Module):
         hidden_states: torch.Tensor,
         topk_output: TopKOutput,
         pre_quant_input: Optional[Tuple] = None,
+        shared_mxfp8: Optional[
+            Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+        ] = None,
     ):
         assert self.quant_method is not None
         from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
@@ -1851,7 +1854,7 @@ class FusedMoE(torch.nn.Module):
             hidden_states, topk_output, pre_quant_input
         )
 
-        with flashinfer_trtllm_deferred_finalize_context():
+        with flashinfer_trtllm_deferred_finalize_context(shared_mxfp8=shared_mxfp8):
             combine_input = self.run_moe_core(dispatch_output=dispatch_output)
 
         return self.dispatcher.combine(combine_input=combine_input)

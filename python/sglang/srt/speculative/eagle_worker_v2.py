@@ -2040,6 +2040,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             draft_batch.global_num_tokens_for_logprob = (
                 batch.global_num_tokens_for_logprob
             )
+            draft_batch.dp_all_num_tokens = batch.dp_all_num_tokens
         if draft_batch.spec_info is None:
             hidden_size, hidden_dtype = get_draft_recurrent_hidden_state_spec(
                 self.draft_worker.draft_runner

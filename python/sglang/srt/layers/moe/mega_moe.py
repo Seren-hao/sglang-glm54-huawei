@@ -33,6 +33,7 @@ from sglang.srt.layers.moe.mega_moe_sm90 import (
     run_sm90_mega_routed,
 )
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
@@ -366,7 +367,7 @@ def forward_mega_moe(
     num_tokens = hidden_states.shape[0]
     # MegaMoE runs the shared expert in-kernel; the EP decode MoE leaves it to the layer's own shared expert
     fused_shared = moe.mega_shared_l1_weights is not None and not (
-        num_tokens > 0 and _use_ep_fp8_block(moe, num_tokens)
+        num_tokens > 0 and _use_ep_fp8_block(moe, num_tokens, forward_batch)
     )
     is_capture = get_is_capture_mode()
     eager_fork = (
@@ -397,10 +398,12 @@ def forward_mega_moe(
         mega_stream_ctx = nullcontext()
 
     # A shared expert running beside MegaMoE holds SMs its persistent grid waits
-    # for; at decode the layer may split them (DeepseekV2MoE.mega_moe_decode_reserved_sms).
+    # for; only reserve SMs during uniform capture so eager active/idle EP ranks
+    # never diverge in num_sms.
     reserved_num_sms = 0
     if (
-        fork_mega_moe
+        is_capture
+        and fork_mega_moe
         and not fused_shared
         and forward_batch is not None
         and (
@@ -536,19 +539,95 @@ def _attach_ep_fp8_block(module) -> None:
     experts._ep_fp8_block_bufs = bufs
 
 
-def _use_ep_fp8_block(moe: DeepseekV2MoE, num_tokens: int) -> bool:
-    # Every CUDA graph takes it and every eager forward keeps MegaMoE: graph vs eager is agreed across DP ranks, but
-    # the replayed graph size is agreed only when require_mlp_tp_gather() pads every rank to the max DP batch (not
-    # under --moe-dense-tp-size 1 --enable-dp-lm-head), so the choice must not depend on it
-    bufs = getattr(moe.experts, "_ep_fp8_block_bufs", None)
-    if bufs is None or not get_is_capture_mode():
+def model_ep_fp8_block_max_tokens(model: Optional[torch.nn.Module]) -> Optional[int]:
+    if model is None:
+        return None
+    for module in model.modules():
+        experts = getattr(module, "experts", None)
+        bufs = getattr(experts, "_ep_fp8_block_bufs", None)
+        if bufs is not None:
+            return int(bufs.tokens_per_rank)
+    return None
+
+
+def ep_fp8_block_dp_can_run_graph(
+    *,
+    require_mlp_sync: bool,
+    require_mlp_tp_gather: bool,
+    ep_max_tokens: Optional[int],
+    captured_req_width: int,
+    max_bs: int,
+    capture_bs: list[int],
+    disable_padding: bool,
+    global_num_tokens_cpu: Optional[list[int]],
+) -> bool:
+    if not (
+        require_mlp_sync and not require_mlp_tp_gather and ep_max_tokens is not None
+    ):
+        return True
+    if not global_num_tokens_cpu:
         return False
-    if num_tokens > bufs.tokens_per_rank:
-        raise RuntimeError(
-            f"SGLANG_USE_EP_FP8_BLOCK_DECODE_MOE: a CUDA graph with {num_tokens} tokens per rank exceeds "
-            f"{bufs.tokens_per_rank}; capture smaller decode batch sizes or unset it"
-        )
-    return True
+    max_dp_bs = max(global_num_tokens_cpu)
+    if max_dp_bs > max_bs:
+        return False
+    ep_max_bs = ep_max_tokens // max(captured_req_width, 1)
+    if disable_padding:
+        captured = set(capture_bs)
+        if not all(bs in captured for bs in global_num_tokens_cpu):
+            return False
+        min_dp_bs = min(global_num_tokens_cpu)
+        return not (min_dp_bs <= ep_max_bs < max_dp_bs)
+    max_bucket = min((b for b in capture_bs if b >= max_dp_bs), default=None)
+    return max_bucket is not None
+
+
+def ep_fp8_block_dp_replay_bs(
+    *,
+    raw_bs: int,
+    pad_to_bucket,
+    capture_bs: list[int],
+    require_mlp_sync: bool,
+    require_mlp_tp_gather: bool,
+    ep_max_tokens: Optional[int],
+    captured_req_width: int,
+    global_num_tokens_cpu: Optional[list[int]],
+) -> int:
+    bs = pad_to_bucket(raw_bs, capture_bs)
+    if not (
+        require_mlp_sync
+        and not require_mlp_tp_gather
+        and ep_max_tokens is not None
+        and global_num_tokens_cpu
+    ):
+        return bs
+    ep_max_bs = ep_max_tokens // max(captured_req_width, 1)
+    max_bucket = pad_to_bucket(max(global_num_tokens_cpu), capture_bs)
+    if max_bucket > ep_max_bs and bs <= ep_max_bs:
+        return pad_to_bucket(ep_max_bs + 1, capture_bs)
+    return bs
+
+
+def _use_ep_fp8_block(
+    moe: DeepseekV2MoE,
+    num_tokens: int,
+    forward_batch: Optional[ForwardBatch] = None,
+) -> bool:
+    # Exclude breakable/piecewise/extend capture so unsynchronized prefill runners stay on MegaMoE.
+    bufs = getattr(moe.experts, "_ep_fp8_block_bufs", None)
+    if (
+        bufs is None
+        or not get_is_capture_mode()
+        or is_in_breakable_cuda_graph()
+        or is_in_tc_piecewise_cuda_graph()
+    ):
+        return False
+    if forward_batch is not None and forward_batch.forward_mode in (
+        ForwardMode.EXTEND,
+        ForwardMode.MIXED,
+        ForwardMode.DLLM_EXTEND,
+    ):
+        return False
+    return num_tokens <= bufs.tokens_per_rank
 
 
 def _run_ep_fp8_block(
@@ -821,7 +900,7 @@ def _run_mega_routed(
                 forward_batch,
             )
 
-    use_ep = _use_ep_fp8_block(moe, num_tokens)
+    use_ep = _use_ep_fp8_block(moe, num_tokens, forward_batch)
     pre_dispatched = False
     if routing is not None:
         topk_ids = routing.topk_ids

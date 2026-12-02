@@ -1595,12 +1595,21 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 getattr(layer.mlp, "shared_experts", None), "gate_up_proj", None
             ) or getattr(layer.mlp, "gate_up_proj", None)
             ffn_takes_mxfp8 = accepts_mxfp8_swizzled_input(ffn_proj)
+            fused_shared_decode = getattr(
+                layer.mlp, "_supports_fused_shared_mxfp8_decode", False
+            )
+            if fused_shared_decode:
+                layer.mlp._get_fused_shared_mxfp8_weights()
             qkv_takes_mxfp8 = layer._qkv_a_takes_mxfp8()
             if is_sm100 and fusion is not None:
                 if qkv_takes_mxfp8:
                     fusion.attn_input_mxfp8 = True
                     mxfp8_attn_layers += 1
-                if isinstance(fusion, CustomAllReduceFusion) and ffn_takes_mxfp8:
+                if (
+                    isinstance(fusion, CustomAllReduceFusion)
+                    and ffn_takes_mxfp8
+                    and not fused_shared_decode
+                ):
                     fusion.ffn_input_mxfp8 = True
                     mxfp8_ffn_layers += 1
             if (

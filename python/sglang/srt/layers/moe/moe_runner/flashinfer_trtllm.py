@@ -69,6 +69,11 @@ logger = __import__("logging").getLogger(__name__)
 _deferred_finalize_enabled: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "flashinfer_trtllm_deferred_finalize_enabled", default=False
 )
+_deferred_finalize_shared_mxfp8: contextvars.ContextVar[
+    Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]
+] = contextvars.ContextVar(
+    "flashinfer_trtllm_deferred_finalize_shared_mxfp8", default=None
+)
 
 _TRTLLM_MOE_PDL_MAX_TOKENS = envs.SGLANG_TRTLLM_MOE_PDL_MAX_TOKENS.get()
 
@@ -94,11 +99,16 @@ class FlashInferTrtllmDeferredFinalizeOutput:
 @contextmanager
 def flashinfer_trtllm_deferred_finalize_context(
     enabled: bool = True,
+    shared_mxfp8: Optional[
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+    ] = None,
 ) -> Generator[None, None, None]:
     token = _deferred_finalize_enabled.set(enabled)
+    sh_token = _deferred_finalize_shared_mxfp8.set(shared_mxfp8 if enabled else None)
     try:
         yield
     finally:
+        _deferred_finalize_shared_mxfp8.reset(sh_token)
         _deferred_finalize_enabled.reset(token)
 
 
@@ -828,6 +838,194 @@ def align_mxfp8_moe_weights_for_flashinfer_trtllm(layer: Module) -> None:
     layer.w2_weight_scale_inv.format_ue8m0 = True
 
 
+def _unpack_deepgemm_ue8m0_to_mxfp8(scale_i32: torch.Tensor, k: int) -> torch.Tensor:
+    """Unpack DeepGEMM packed UE8M0 int32 [N, ceil(K/512)] into MXFP8 uint8 [N, K//32]."""
+    scale_u8 = (
+        scale_i32.contiguous()
+        .reshape(-1)
+        .view(torch.uint8)
+        .view(scale_i32.shape[0], -1)[:, : k // 128]
+    )
+    return scale_u8.repeat_interleave(4, dim=-1).contiguous()
+
+
+@dataclass
+class FlashInferTrtllmFusedSharedDeferredOutput(FlashInferTrtllmDeferredFinalizeOutput):
+    shared_output: Optional[torch.Tensor] = None
+
+
+def _shared_scale_to_mxfp8_u8(scale: torch.Tensor, n: int, k: int) -> torch.Tensor:
+    if scale.dtype == torch.int32:
+        return _unpack_deepgemm_ue8m0_to_mxfp8(scale, k)
+    assert scale.dtype in (torch.uint8, torch.float8_e8m0fnu)
+    return scale.contiguous().view(torch.uint8).reshape(n, k // 32)
+
+
+def pack_shared_expert_block_fp8_for_mxfp8_moe(
+    gate_up_weight: torch.Tensor,
+    gate_up_scale_inv: torch.Tensor,
+    down_weight: torch.Tensor,
+    down_scale_inv: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Losslessly pack a DeepGEMM UE8M0 block-128 or native 1x32 MXFP8 shared MLP into
+    the TRT-LLM MXFP8 layout consumed by ``fp8_block_decode_moe_fused_shared``:
+    ``gate_up`` flipped from ``[gate; up]`` to ``[up; gate]``, row-interleaved for
+    gated activation, shuffled for transposed MMA, and ``block_scale_interleave``d.
+    """
+    from flashinfer import block_scale_interleave
+    from flashinfer.fused_moe.core import (
+        get_reorder_rows_for_gated_act_gemm_row_indices,
+    )
+    from flashinfer.utils import (
+        get_shuffle_matrix_a_row_indices,
+        get_shuffle_matrix_sf_a_row_indices,
+    )
+
+    hidden_size, inter = int(down_weight.shape[0]), int(down_weight.shape[1])
+    gate_up_dim = 2 * inter
+    assert gate_up_weight.shape == (gate_up_dim, hidden_size)
+    s13_u8 = _shared_scale_to_mxfp8_u8(gate_up_scale_inv, gate_up_dim, hidden_size)
+    s2_u8 = _shared_scale_to_mxfp8_u8(down_scale_inv, hidden_size, inter)
+
+    # Flip [gate; up] -> [up; gate] to match fp8_block_decode_moe's kMx convention.
+    w13_ug = (
+        gate_up_weight.contiguous()
+        .view(torch.uint8)
+        .reshape(2, inter, hidden_size)
+        .flip(dims=[0])
+        .reshape(gate_up_dim, hidden_size)
+        .contiguous()
+    )
+    s13_ug = (
+        s13_u8.reshape(2, inter, hidden_size // 32)
+        .flip(dims=[0])
+        .reshape(gate_up_dim, hidden_size // 32)
+        .contiguous()
+    )
+    w2_u8 = down_weight.contiguous().view(torch.uint8)
+
+    epilogue_tile_m = 128
+    cache_key = (
+        gate_up_dim,
+        hidden_size,
+        inter,
+        s13_ug.shape[-1],
+        s2_u8.shape[-1],
+        epilogue_tile_m,
+        (w13_ug.device.type, w13_ug.device.index),
+        (w2_u8.device.type, w2_u8.device.index),
+        (s13_ug.device.type, s13_ug.device.index),
+        (s2_u8.device.type, s2_u8.device.index),
+    )
+    cache = _flashinfer_trtllm_shuffle_row_indices_cache_mxfp8.get(cache_key)
+    if cache is None:
+        cache = {
+            "reorder_row_indices": get_reorder_rows_for_gated_act_gemm_row_indices(
+                w13_ug
+            ).to(w13_ug.device),
+            "w13_shuffle_row_indices": get_shuffle_matrix_a_row_indices(
+                w13_ug, epilogue_tile_m
+            ).to(w13_ug.device),
+            "w2_shuffle_row_indices": get_shuffle_matrix_a_row_indices(
+                w2_u8, epilogue_tile_m
+            ).to(w2_u8.device),
+            "w13_scale_shuffle_row_indices": get_shuffle_matrix_sf_a_row_indices(
+                s13_ug, epilogue_tile_m
+            ).to(s13_ug.device),
+            "w2_scale_shuffle_row_indices": get_shuffle_matrix_sf_a_row_indices(
+                s2_u8, epilogue_tile_m
+            ).to(s2_u8.device),
+        }
+        _flashinfer_trtllm_shuffle_row_indices_cache_mxfp8[cache_key] = cache
+
+    reorder_row_indices = cache["reorder_row_indices"]
+    w13_interleaved = w13_ug.index_select(0, reorder_row_indices)
+    s13_interleaved = s13_ug.index_select(0, reorder_row_indices)
+
+    w13_shuffled = (
+        w13_interleaved.index_select(0, cache["w13_shuffle_row_indices"])
+        .contiguous()
+        .view(torch.float8_e4m3fn)
+    )
+    w2_shuffled = (
+        w2_u8.index_select(0, cache["w2_shuffle_row_indices"])
+        .contiguous()
+        .view(torch.float8_e4m3fn)
+    )
+    s13_shuffled = (
+        block_scale_interleave(
+            s13_interleaved.index_select(0, cache["w13_scale_shuffle_row_indices"])
+        )
+        .reshape(gate_up_dim, hidden_size // 32)
+        .contiguous()
+    )
+    s2_shuffled = (
+        block_scale_interleave(
+            s2_u8.index_select(0, cache["w2_scale_shuffle_row_indices"])
+        )
+        .reshape(hidden_size, inter // 32)
+        .contiguous()
+    )
+    return w13_shuffled, s13_shuffled, w2_shuffled, s2_shuffled
+
+
+_SHARED_EXPERT_MXFP8_CACHE: dict[
+    tuple, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+] = {}
+
+_FUSED_SHARED_MXFP8_WEIGHT_UPDATE_ERROR = (
+    "Online weight updates are not supported while fused shared-expert MXFP8 "
+    "decode weights are active: the packed shared-expert cache and captured "
+    "CUDA graphs retain copied shared weights. Reload the model or select a "
+    "different --moe-runner-backend to allow online weight updates."
+)
+
+
+def mark_fused_shared_mxfp8_weight_cache_error(target) -> None:
+    if (
+        target is not None
+        and getattr(target, "_derived_weight_cache_error", None) is None
+    ):
+        target._derived_weight_cache_error = _FUSED_SHARED_MXFP8_WEIGHT_UPDATE_ERROR
+
+
+def get_or_pack_shared_expert_mxfp8(
+    gate_up_weight: torch.Tensor,
+    gate_up_scale_inv: torch.Tensor,
+    down_weight: torch.Tensor,
+    down_scale_inv: torch.Tensor,
+    *,
+    allow_pack: bool = True,
+    owners: tuple = (),
+) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Return cached TRT-LLM MXFP8-packed shared-expert weights, sharing storage
+    across weight-aliased layers (e.g. GLM-loop). Online weight updates are
+    rejected at startup via ``_derived_weight_cache_error``."""
+    for owner in owners:
+        mark_fused_shared_mxfp8_weight_cache_error(owner)
+    key = (
+        gate_up_weight.data_ptr(),
+        gate_up_scale_inv.data_ptr(),
+        down_weight.data_ptr(),
+        down_scale_inv.data_ptr(),
+        gate_up_weight._version,
+        gate_up_scale_inv._version,
+        down_weight._version,
+        down_scale_inv._version,
+        gate_up_weight.shape,
+        down_weight.shape,
+        (gate_up_weight.device.type, gate_up_weight.device.index),
+    )
+    cached = _SHARED_EXPERT_MXFP8_CACHE.get(key)
+    if cached is not None or not allow_pack:
+        return cached
+    packed = pack_shared_expert_block_fp8_for_mxfp8_moe(
+        gate_up_weight, gate_up_scale_inv, down_weight, down_scale_inv
+    )
+    _SHARED_EXPERT_MXFP8_CACHE[key] = packed
+    return packed
+
+
 def _align_fp4_moe_weights(
     w13: torch.Tensor,
     w13_scale: torch.Tensor,
@@ -1258,36 +1456,250 @@ def _try_cuda_fp8_block_decode_moe(
     limit = runner_config.gemm1_clamp_limit
     if limit is None:
         limit = runner_config.swiglu_limit
-    gemm2_out, expanded_idx, packed_weights = fp8_block_decode_moe.fp8_block_decode_moe(
-        hidden_states,
-        ids if ids.dtype == torch.int32 else ids.to(torch.int32),
-        quant_info.w13_weight,
-        quant_info.w13_weight_scale_inv,
-        quant_info.w2_weight,
-        quant_info.w2_weight_scale_inv,
-        swiglu_limit=limit,
-        expert_offset=quant_info.local_expert_offset,
-        packed=packed,
-        sm_domain=getattr(quant_info.w13_weight, "fp8_block_sm_domain", None),
-        mx=trtllm_layout,
-        sm_margin=(
-            envs.SGLANG_OPT_FP8_BLOCK_DECODE_MOE_SM_MARGIN.get()
-            if num_tokens <= 4
-            and has_forward_context()
-            and get_forward_context().forward_mode
-            in (
-                ForwardMode.DECODE,
-                ForwardMode.TARGET_VERIFY,
-                ForwardMode.DRAFT_EXTEND_V2,
-            )
-            else 0
-        ),
+    sm_margin = (
+        envs.SGLANG_OPT_FP8_BLOCK_DECODE_MOE_SM_MARGIN.get()
+        if num_tokens <= 4
+        and has_forward_context()
+        and get_forward_context().forward_mode
+        in (
+            ForwardMode.DECODE,
+            ForwardMode.TARGET_VERIFY,
+            ForwardMode.DRAFT_EXTEND_V2,
+        )
+        else 0
     )
+    shared_mxfp8 = _deferred_finalize_shared_mxfp8.get()
+    if shared_mxfp8 is not None and trtllm_layout and limit is None:
+        sh_w13, sh_w13_scale, sh_w2, sh_w2_scale = shared_mxfp8
+        gemm2_out, expanded_idx, packed_weights, shared_output = (
+            fp8_block_decode_moe.fp8_block_decode_moe_fused_shared(
+                hidden_states,
+                ids if ids.dtype == torch.int32 else ids.to(torch.int32),
+                quant_info.w13_weight,
+                quant_info.w13_weight_scale_inv,
+                quant_info.w2_weight,
+                quant_info.w2_weight_scale_inv,
+                sh_w13,
+                sh_w13_scale,
+                sh_w2,
+                sh_w2_scale,
+                swiglu_limit=limit,
+                expert_offset=quant_info.local_expert_offset,
+                packed=packed,
+                sm_margin=sm_margin,
+            )
+        )
+    else:
+        shared_output = None
+        gemm2_out, expanded_idx, packed_weights = (
+            fp8_block_decode_moe.fp8_block_decode_moe(
+                hidden_states,
+                ids if ids.dtype == torch.int32 else ids.to(torch.int32),
+                quant_info.w13_weight,
+                quant_info.w13_weight_scale_inv,
+                quant_info.w2_weight,
+                quant_info.w2_weight_scale_inv,
+                swiglu_limit=limit,
+                expert_offset=quant_info.local_expert_offset,
+                packed=packed,
+                sm_domain=getattr(quant_info.w13_weight, "fp8_block_sm_domain", None),
+                mx=trtllm_layout,
+                sm_margin=sm_margin,
+            )
+        )
+    if shared_output is not None:
+        return FlashInferTrtllmFusedSharedDeferredOutput(
+            gemm2_out=gemm2_out,
+            expert_weights=packed_weights if packed else routing[1],
+            expanded_idx_to_permuted_idx=expanded_idx,
+            top_k=ids.shape[1],
+            shared_output=shared_output,
+        )
     return FlashInferTrtllmDeferredFinalizeOutput(
         gemm2_out=gemm2_out,
         expert_weights=packed_weights if packed else routing[1],
         expanded_idx_to_permuted_idx=expanded_idx,
         top_k=ids.shape[1],
+    )
+
+
+def _try_cuda_fp8_block_decode_moe_fused_router(
+    hidden_states: torch.Tensor,
+    topk_output,
+    quant_info: FlashInferTrtllmFp8MoeQuantInfo,
+    runner_config: MoeRunnerConfig,
+) -> Optional[FlashInferTrtllmDeferredFinalizeOutput]:
+    """Fused AOT-numerics biased sigmoid router + fp8_block_decode_moe."""
+    from sglang.srt.layers.moe.utils import get_moe_runner_backend
+
+    if not get_moe_runner_backend().is_flashinfer_trtllm_fp8_block_decode():
+        return None
+    if (
+        topk_output.num_token_non_padded is not None
+        or topk_output.expert_location_dispatch_info is not None
+    ):
+        return None
+    topk_config = topk_output.topk_config
+    correction_bias = topk_config.correction_bias
+    router_logits = topk_output.router_logits
+    num_tokens, hidden = hidden_states.shape
+    trtllm_layout = getattr(quant_info.w13_weight, "mxfp8_trtllm_layout", False)
+    shared_mxfp8 = _deferred_finalize_shared_mxfp8.get()
+    is_packed_ka = router_logits.dtype == torch.int64
+    max_router_tokens = (
+        fp8_block_decode_moe.PACKED_ROUTER_MAX_TOKENS
+        if is_packed_ka
+        else fp8_block_decode_moe.FUSED_ROUTER_MAX_TOKENS
+    )
+    if (
+        num_tokens <= 0
+        or num_tokens > max_router_tokens
+        or hidden_states.dtype != torch.bfloat16
+        or not topk_config.aot_gate_numerics
+        or topk_config.scoring_func != "sigmoid"
+        or topk_config.num_expert_group not in (None, 1)
+        or topk_config.shared_experts.num_fused_shared_experts != 0
+        or correction_bias is None
+        or correction_bias.ndim != 1
+        or router_logits.ndim != 2
+        or router_logits.shape[0] != num_tokens
+        or router_logits.shape[1] != quant_info.local_num_experts
+        or router_logits.dtype not in (torch.float32, torch.bfloat16, torch.int64)
+        or router_logits.stride(1) != 1
+        or quant_info.local_expert_offset != 0
+        or quant_info.weight_block_k != (32 if trtllm_layout else 128)
+        or runner_config.activation != "silu"
+        or not runner_config.is_gated
+        or runner_config.gemm1_alpha is not None
+        or runner_config.gemm1_beta is not None
+        or not fp8_block_decode_moe.is_supported_arch()
+        or not fp8_block_decode_moe.is_fused_router_supported_shape(
+            quant_info.local_num_experts,
+            topk_config.top_k,
+            hidden,
+            quant_info.intermediate_size,
+        )
+    ):
+        return None
+    limit = runner_config.gemm1_clamp_limit
+    if limit is None:
+        limit = runner_config.swiglu_limit
+    if is_packed_ka and not (
+        shared_mxfp8 is not None
+        and trtllm_layout
+        and limit is None
+        and fp8_block_decode_moe.is_packed_router_supported_shape(
+            quant_info.local_num_experts,
+            topk_config.top_k,
+            hidden,
+            quant_info.intermediate_size,
+        )
+    ):
+        return None
+    bias_fp32 = (
+        correction_bias
+        if correction_bias.dtype == torch.float32 and correction_bias.is_contiguous()
+        else correction_bias.to(torch.float32).contiguous()
+    )
+    routed_scaling_factor = (
+        1.0
+        if topk_config.routed_scaling_factor is None
+        else float(topk_config.routed_scaling_factor)
+    )
+    sm_margin = (
+        envs.SGLANG_OPT_FP8_BLOCK_DECODE_MOE_SM_MARGIN.get()
+        if num_tokens <= 4
+        and has_forward_context()
+        and get_forward_context().forward_mode
+        in (
+            ForwardMode.DECODE,
+            ForwardMode.TARGET_VERIFY,
+            ForwardMode.DRAFT_EXTEND_V2,
+        )
+        else 0
+    )
+    if shared_mxfp8 is not None and trtllm_layout and limit is None:
+        sh_w13, sh_w13_scale, sh_w2, sh_w2_scale = shared_mxfp8
+        if is_packed_ka:
+            gemm2_out, expanded_idx, topk_weights, shared_output = (
+                fp8_block_decode_moe.fp8_block_decode_moe_packed_router_shared(
+                    hidden_states,
+                    router_logits,
+                    quant_info.w13_weight,
+                    quant_info.w13_weight_scale_inv,
+                    quant_info.w2_weight,
+                    quant_info.w2_weight_scale_inv,
+                    sh_w13,
+                    sh_w13_scale,
+                    sh_w2,
+                    sh_w2_scale,
+                    top_k=topk_config.top_k,
+                    renormalize=bool(topk_config.renormalize),
+                    routed_scaling_factor=routed_scaling_factor,
+                    apply_scale=bool(topk_config.apply_routed_scaling_factor_on_output),
+                    swiglu_limit=limit,
+                    expert_offset=quant_info.local_expert_offset,
+                    sm_margin=sm_margin,
+                )
+            )
+        else:
+            gemm2_out, expanded_idx, topk_weights, shared_output = (
+                fp8_block_decode_moe.fp8_block_decode_moe_fused_router_shared(
+                    hidden_states,
+                    router_logits,
+                    bias_fp32,
+                    quant_info.w13_weight,
+                    quant_info.w13_weight_scale_inv,
+                    quant_info.w2_weight,
+                    quant_info.w2_weight_scale_inv,
+                    sh_w13,
+                    sh_w13_scale,
+                    sh_w2,
+                    sh_w2_scale,
+                    top_k=topk_config.top_k,
+                    renormalize=bool(topk_config.renormalize),
+                    routed_scaling_factor=routed_scaling_factor,
+                    apply_scale=bool(topk_config.apply_routed_scaling_factor_on_output),
+                    swiglu_limit=limit,
+                    expert_offset=quant_info.local_expert_offset,
+                    sm_margin=sm_margin,
+                )
+            )
+    else:
+        shared_output = None
+        gemm2_out, expanded_idx, topk_weights = (
+            fp8_block_decode_moe.fp8_block_decode_moe_fused_router(
+                hidden_states,
+                router_logits,
+                bias_fp32,
+                quant_info.w13_weight,
+                quant_info.w13_weight_scale_inv,
+                quant_info.w2_weight,
+                quant_info.w2_weight_scale_inv,
+                top_k=topk_config.top_k,
+                renormalize=bool(topk_config.renormalize),
+                routed_scaling_factor=routed_scaling_factor,
+                apply_scale=bool(topk_config.apply_routed_scaling_factor_on_output),
+                swiglu_limit=limit,
+                expert_offset=quant_info.local_expert_offset,
+                sm_domain=getattr(quant_info.w13_weight, "fp8_block_sm_domain", None),
+                mx=trtllm_layout,
+                sm_margin=sm_margin,
+            )
+        )
+    if shared_output is not None:
+        return FlashInferTrtllmFusedSharedDeferredOutput(
+            gemm2_out=gemm2_out,
+            expert_weights=topk_weights,
+            expanded_idx_to_permuted_idx=expanded_idx,
+            top_k=topk_config.top_k,
+            shared_output=shared_output,
+        )
+    return FlashInferTrtllmDeferredFinalizeOutput(
+        gemm2_out=gemm2_out,
+        expert_weights=topk_weights,
+        expanded_idx_to_permuted_idx=expanded_idx,
+        top_k=topk_config.top_k,
     )
 
 
@@ -1355,6 +1767,13 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
         assert quant_info.weight_block_k is not None
         assert quant_info.w13_weight_scale_inv is not None
         assert quant_info.w2_weight_scale_inv is not None
+
+        if defer_finalize and TopKOutputChecker.format_is_bypassed(topk_output):
+            deferred = _try_cuda_fp8_block_decode_moe_fused_router(
+                hidden_states, topk_output, quant_info, runner_config
+            )
+            if deferred is not None:
+                return StandardCombineInput(hidden_states=deferred)
 
         if quant_info.use_mxfp8:
             assert quant_info.weight_block_k == 32

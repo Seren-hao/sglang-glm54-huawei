@@ -172,6 +172,9 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         # Static capture width.
         self.captured_req_width = resolve_num_tokens_per_req(phase="draft_decode")
         self.max_bs = max(self.capture_bs)
+        from sglang.srt.layers.moe.mega_moe import model_ep_fp8_block_max_tokens
+
+        self.ep_fp8_block_max_tokens = model_ep_fp8_block_max_tokens(model_runner.model)
         self.max_num_token = self.max_bs * self.captured_req_width
 
         # Attention backend init
@@ -421,10 +424,25 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         )
 
         if self.require_mlp_sync:
+            from sglang.srt.layers.moe.mega_moe import ep_fp8_block_dp_can_run_graph
+
             is_bs_supported = (
                 is_bs_supported
                 and forward_batch.can_run_decode_cuda_graph
                 and forward_batch.can_run_dp_draft_cuda_graph
+                and ep_fp8_block_dp_can_run_graph(
+                    require_mlp_sync=self.require_mlp_sync,
+                    require_mlp_tp_gather=self.require_mlp_tp_gather,
+                    ep_max_tokens=self.ep_fp8_block_max_tokens,
+                    captured_req_width=self.captured_req_width,
+                    max_bs=self.max_bs,
+                    capture_bs=self.capture_bs,
+                    disable_padding=self.disable_padding,
+                    global_num_tokens_cpu=(
+                        forward_batch.dp_all_num_tokens_cpu
+                        or forward_batch.original_global_num_tokens_cpu
+                    ),
+                )
             )
 
         return is_bs_supported
@@ -685,7 +703,21 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             )
             bs = self._pad_to_bucket(int(max_batch_size), self.capture_bs)
         else:
-            bs = self._pad_to_bucket(raw_bs, self.capture_bs)
+            from sglang.srt.layers.moe.mega_moe import ep_fp8_block_dp_replay_bs
+
+            bs = ep_fp8_block_dp_replay_bs(
+                raw_bs=raw_bs,
+                pad_to_bucket=self._pad_to_bucket,
+                capture_bs=self.capture_bs,
+                require_mlp_sync=self.require_mlp_sync,
+                require_mlp_tp_gather=self.require_mlp_tp_gather,
+                ep_max_tokens=self.ep_fp8_block_max_tokens,
+                captured_req_width=self.captured_req_width,
+                global_num_tokens_cpu=(
+                    forward_batch.dp_all_num_tokens_cpu
+                    or forward_batch.original_global_num_tokens_cpu
+                ),
+            )
 
         if bs != raw_bs:
             buffers.seq_lens.fill_(self.seq_len_fill_value)

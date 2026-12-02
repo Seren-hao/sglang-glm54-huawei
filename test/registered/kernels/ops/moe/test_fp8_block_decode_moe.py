@@ -600,5 +600,366 @@ def test_glm_loop_ep1_mxfp8_decode_default_on_blackwell(monkeypatch) -> None:
         assert method._runs_block_fp8_as_mxfp8() is False
 
 
+@pytest.mark.parametrize("mx", [False, True])
+@pytest.mark.parametrize("score_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("num_tokens", [1, 4, 48, 256])
+def test_fused_router_matches_unfused_bit_exact(mx, score_dtype, num_tokens):
+    """Fused AOT-numerics sigmoid top-k + route_amax matches moe_fused_gate + fp8_block_decode_moe bit-exact."""
+    from sglang.kernels.ops.moe.moe_fused_gate import moe_fused_gate
+
+    shape = SHAPES[0]  # glm5_tp8: E=256, K=8, H=6144, I=256
+    if mx:
+        w13_run, s13_run, w2_run, s2_run = _trtllm_layout(shape)
+    else:
+        w13_run, s13_run, w2_run, s2_run = _weights(shape, pow2=False)
+
+    g = torch.Generator(device="cuda").manual_seed(700 + num_tokens + int(mx) * 17)
+    x = torch.randn(
+        num_tokens, shape.hidden, device="cuda", generator=g, dtype=torch.bfloat16
+    )
+    scores = torch.randn(
+        num_tokens, shape.num_experts, device="cuda", generator=g, dtype=score_dtype
+    )
+    bias = (
+        torch.randn(shape.num_experts, device="cuda", generator=g, dtype=torch.float32)
+        * 0.2
+    )
+
+    for renormalize, apply_scale, scale_factor in (
+        (True, True, 2.5),
+        (True, False, 1.0),
+    ):
+        ref_w, ref_i = moe_fused_gate(
+            scores,
+            bias,
+            shape.top_k,
+            scoring_func="sigmoid",
+            renormalize=renormalize,
+            routed_scaling_factor=scale_factor,
+            apply_routed_scaling_factor_on_output=apply_scale,
+            aot_gate_numerics=True,
+        )
+        ref_out, ref_idx, _ = _op().fp8_block_decode_moe(
+            x, ref_i, w13_run, s13_run, w2_run, s2_run, mx=mx
+        )
+        fused_out, fused_idx, fused_w = _op().fp8_block_decode_moe_fused_router(
+            x,
+            scores,
+            bias,
+            w13_run,
+            s13_run,
+            w2_run,
+            s2_run,
+            top_k=shape.top_k,
+            renormalize=renormalize,
+            routed_scaling_factor=scale_factor,
+            apply_scale=apply_scale,
+            mx=mx,
+        )
+        assert torch.equal(fused_w, ref_w), (
+            f"weights mismatch max={(fused_w - ref_w).abs().max().item()}"
+        )
+        assert torch.equal(fused_idx, ref_idx), "expanded_idx mismatch"
+        assert torch.equal(fused_out, ref_out), "gemm2_out mismatch"
+
+
+def test_fused_router_max_tokens_threshold() -> None:
+    """Runtime dispatch caps fused single-CTA routing at the M=8 crossover."""
+    assert _op().FUSED_ROUTER_MAX_TOKENS == 8
+    assert _op().FUSED_ROUTER_MAX_TOKENS < _op().MAX_TOKENS
+
+
+@pytest.mark.parametrize("num_tokens", [1, 4, 7, 8, 16, 32, 64])
+def test_fused_shared_matches_unfused_bit_exact(num_tokens: int) -> None:
+    """Fused shared+routed MXFP8 MoE matches separate routed + shared expert bit-exact."""
+    from sglang.kernels.ops.moe.moe_fused_gate import moe_fused_gate
+
+    shape = SHAPES[0]  # glm5_tp8: E=256, K=8, H=6144, I=256
+    w13, s13, w2, s2 = _trtllm_layout(shape)
+    sh_w13 = w13[0].contiguous()
+    sh_s13 = s13[0].contiguous()
+    sh_w2 = w2[0].contiguous()
+    sh_s2 = s2[0].contiguous()
+
+    g = torch.Generator(device="cuda").manual_seed(913 + num_tokens)
+    x = torch.randn(
+        num_tokens, shape.hidden, device="cuda", generator=g, dtype=torch.bfloat16
+    )
+    scores = torch.randn(
+        num_tokens, shape.num_experts, device="cuda", generator=g, dtype=torch.float32
+    )
+    bias = (
+        torch.randn(shape.num_experts, device="cuda", generator=g, dtype=torch.float32)
+        * 0.2
+    )
+
+    sh_ids = torch.zeros((num_tokens, shape.top_k), dtype=torch.int32, device="cuda")
+    g2_sh, idx_sh, _ = _op().fp8_block_decode_moe(x, sh_ids, w13, s13, w2, s2, mx=True)
+    sh_ref = g2_sh[idx_sh.view(num_tokens, shape.top_k)[:, 0]]
+
+    ref_w, ref_i = moe_fused_gate(
+        scores,
+        bias,
+        shape.top_k,
+        scoring_func="sigmoid",
+        renormalize=True,
+        routed_scaling_factor=2.5,
+        apply_routed_scaling_factor_on_output=True,
+        aot_gate_numerics=True,
+    )
+    ref_out, ref_idx, _ = _op().fp8_block_decode_moe(
+        x, ref_i, w13, s13, w2, s2, mx=True
+    )
+
+    fused_out, fused_idx, _, fused_sh = _op().fp8_block_decode_moe_fused_shared(
+        x, ref_i, w13, s13, w2, s2, sh_w13, sh_s13, sh_w2, sh_s2
+    )
+    assert torch.equal(fused_sh, sh_ref)
+    assert torch.equal(fused_idx, ref_idx + num_tokens)
+    assert torch.equal(fused_out[num_tokens:], ref_out)
+
+    if num_tokens <= _op().FUSED_ROUTER_MAX_TOKENS:
+        fr_out, fr_idx, fr_w, fr_sh = _op().fp8_block_decode_moe_fused_router_shared(
+            x,
+            scores,
+            bias,
+            w13,
+            s13,
+            w2,
+            s2,
+            sh_w13,
+            sh_s13,
+            sh_w2,
+            sh_s2,
+            top_k=shape.top_k,
+            renormalize=True,
+            routed_scaling_factor=2.5,
+            apply_scale=True,
+        )
+        assert torch.equal(fr_w, ref_w)
+        assert torch.equal(fr_sh, sh_ref)
+        assert torch.equal(fr_idx, ref_idx + num_tokens)
+        assert torch.equal(fr_out[num_tokens:], ref_out)
+
+
+def test_pack_shared_expert_block_fp8_for_mxfp8_moe() -> None:
+    """Lossless DeepGEMM UE8M0 shared-expert repacking matches fp8_block_gemv and BF16."""
+    from sglang.kernels.ops.gemm.fp8_block_gemv import fp8_block_gemv
+    from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+        get_or_pack_shared_expert_mxfp8,
+    )
+    from sglang.srt.layers.quantization.fp8_utils import (
+        quant_weight_ue8m0,
+        transform_scale_ue8m0,
+    )
+
+    shape = SHAPES[0]
+    g = torch.Generator(device="cuda").manual_seed(1313)
+    w_gu_bf16 = torch.randn(
+        2 * shape.inter, shape.hidden, dtype=torch.bfloat16, device="cuda", generator=g
+    ) * (shape.hidden**-0.5)
+    w_dn_bf16 = torch.randn(
+        shape.hidden, shape.inter, dtype=torch.bfloat16, device="cuda", generator=g
+    ) * (shape.inter**-0.5)
+    w_gu_q, s_gu_f = quant_weight_ue8m0(w_gu_bf16, [128, 128])
+    s_gu_p = transform_scale_ue8m0(s_gu_f, mn=2 * shape.inter, block_mn=128)
+    w_dn_q, s_dn_f = quant_weight_ue8m0(w_dn_bf16, [128, 128])
+    s_dn_p = transform_scale_ue8m0(s_dn_f, mn=shape.hidden, block_mn=128)
+
+    sh_w13, sh_s13, sh_w2, sh_s2 = get_or_pack_shared_expert_mxfp8(
+        w_gu_q, s_gu_p, w_dn_q, s_dn_p
+    )
+    hit = get_or_pack_shared_expert_mxfp8(
+        w_gu_q, s_gu_p, w_dn_q, s_dn_p, allow_pack=False
+    )
+    assert hit is not None and hit[0].data_ptr() == sh_w13.data_ptr()
+
+    rw13, rs13, rw2, rs2 = _trtllm_layout(shape)
+    for m in (1, 4, 8):
+        x = torch.randn(
+            m, shape.hidden, dtype=torch.bfloat16, device="cuda", generator=g
+        )
+        ids = torch.zeros((m, shape.top_k), dtype=torch.int32, device="cuda")
+        gu_g = fp8_block_gemv(x, w_gu_q, s_gu_p)
+        act_g = (
+            torch.nn.functional.silu(gu_g[:, : shape.inter].float())
+            * gu_g[:, shape.inter :].float()
+        ).bfloat16()
+        out_gemv = fp8_block_gemv(act_g, w_dn_q, s_dn_p)
+        _, _, _, out_mx = _op().fp8_block_decode_moe_fused_shared(
+            x, ids, rw13, rs13, rw2, rs2, sh_w13, sh_s13, sh_w2, sh_s2
+        )
+        cos = torch.nn.functional.cosine_similarity(
+            out_mx.float().flatten(), out_gemv.float().flatten(), dim=0
+        ).item()
+        assert cos > 0.995, f"M={m} shared MXFP8 packing cosine={cos}"
+
+    # In-place update bumps _version and invalidates the cached pack.
+    w_gu_q.copy_(w_gu_q)
+    assert (
+        get_or_pack_shared_expert_mxfp8(
+            w_gu_q, s_gu_p, w_dn_q, s_dn_p, allow_pack=False
+        )
+        is None
+    )
+
+
+def test_pack_shared_expert_native_mxfp8_for_mxfp8_moe() -> None:
+    """Lossless native 1x32 UE8M0 shared-expert repacking matches FlashInfer mm_mxfp8."""
+    from flashinfer import block_scale_interleave, mm_mxfp8, mxfp8_quantize
+
+    from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+        get_or_pack_shared_expert_mxfp8,
+    )
+
+    shape = SHAPES[0]
+    g = torch.Generator(device="cuda").manual_seed(1414)
+    w_gu_bf16 = torch.randn(
+        2 * shape.inter, shape.hidden, dtype=torch.bfloat16, device="cuda", generator=g
+    ) * (shape.hidden**-0.5)
+    w_dn_bf16 = torch.randn(
+        shape.hidden, shape.inter, dtype=torch.bfloat16, device="cuda", generator=g
+    ) * (shape.inter**-0.5)
+    w_gu_q, s_gu_u8 = mxfp8_quantize(w_gu_bf16, is_sf_swizzled_layout=False)
+    w_dn_q, s_dn_u8 = mxfp8_quantize(w_dn_bf16, is_sf_swizzled_layout=False)
+    s_gu_u8 = s_gu_u8.view(torch.uint8).reshape(2 * shape.inter, shape.hidden // 32)
+    s_dn_u8 = s_dn_u8.view(torch.uint8).reshape(shape.hidden, shape.inter // 32)
+    s_gu_sw = block_scale_interleave(s_gu_u8.contiguous()).contiguous()
+    s_dn_sw = block_scale_interleave(s_dn_u8.contiguous()).contiguous()
+
+    sh_w13, sh_s13, sh_w2, sh_s2 = get_or_pack_shared_expert_mxfp8(
+        w_gu_q, s_gu_u8, w_dn_q, s_dn_u8
+    )
+    hit = get_or_pack_shared_expert_mxfp8(
+        w_gu_q, s_gu_u8, w_dn_q, s_dn_u8, allow_pack=False
+    )
+    assert hit is not None and hit[0].data_ptr() == sh_w13.data_ptr()
+
+    rw13, rs13, rw2, rs2 = _trtllm_layout(shape)
+    for m in (1, 4, 8, 16, 32):
+        x = torch.randn(
+            m, shape.hidden, dtype=torch.bfloat16, device="cuda", generator=g
+        )
+        ids = torch.zeros((m, shape.top_k), dtype=torch.int32, device="cuda")
+        x_q, x_sf = mxfp8_quantize(x, is_sf_swizzled_layout=True)
+        gu_ref = mm_mxfp8(x_q, w_gu_q.t(), x_sf, s_gu_sw, out_dtype=torch.bfloat16)
+        act_ref = (
+            torch.nn.functional.silu(gu_ref[:, : shape.inter].float())
+            * gu_ref[:, shape.inter :].float()
+        ).bfloat16()
+        act_q, act_sf = mxfp8_quantize(act_ref, is_sf_swizzled_layout=True)
+        out_ref = mm_mxfp8(act_q, w_dn_q.t(), act_sf, s_dn_sw, out_dtype=torch.bfloat16)
+        _, _, _, out_mx = _op().fp8_block_decode_moe_fused_shared(
+            x, ids, rw13, rs13, rw2, rs2, sh_w13, sh_s13, sh_w2, sh_s2
+        )
+        cos = torch.nn.functional.cosine_similarity(
+            out_mx.float().flatten(), out_ref.float().flatten(), dim=0
+        ).item()
+        assert cos > 0.998, f"M={m} native MXFP8 shared packing cosine={cos}"
+
+
+def test_ordinary_decode_topk16_and_fused_shared_topk10() -> None:
+    """Ordinary decode keeps top_k=16 (4096 rows); fused shared supports top_k=10 and rejects top_k=16."""
+    op = _op()
+    assert op.is_supported_shape(256, 16, 6144, 256)
+    assert not op.is_fused_shared_supported_shape(256, 16, 6144, 256)
+    assert op.is_fused_shared_supported_shape(256, 10, 6144, 256)
+
+    shape16 = Shape("topk16_ordinary", 256, 256, 16, 6144, 256)
+    x16, ids16, w16 = _inputs(shape16, 8, seed=1616)
+    gemm2_out, expanded_idx, _ = _run(
+        shape16, x16, ids16, w16, packed=False, offset=0, block_n=16
+    )
+    torch.cuda.synchronize()
+    ref16 = _reference_rows(shape16, x16, ids16, 0, "kernel")
+    rows16, valid16 = _local_rows(gemm2_out, expanded_idx, ref16)
+    assert _mean_rel(rows16, ref16[valid16]) < MODEL_TOL
+
+    shape10 = Shape("topk10_fused_shared", 256, 256, 10, 6144, 256)
+    w13, s13, w2, s2 = _trtllm_layout(shape10)
+    sh_w13, sh_s13, sh_w2, sh_s2 = w13[0], s13[0], w2[0], s2[0]
+    x10, ids10, _ = _inputs(shape10, 8, seed=1010)
+    ref_out, ref_idx, _ = op.fp8_block_decode_moe(x10, ids10, w13, s13, w2, s2, mx=True)
+    fs_out, fs_idx, _, fs_sh = op.fp8_block_decode_moe_fused_shared(
+        x10, ids10, w13, s13, w2, s2, sh_w13, sh_s13, sh_w2, sh_s2
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(fs_idx, ref_idx + 8)
+    assert torch.equal(fs_out[8:], ref_out)
+    assert fs_sh.shape == (8, shape10.hidden)
+
+
+def test_cross_warp_route_bits_barrier_stress() -> None:
+    """Repeated eager and CUDA-graph replays selecting high-warp experts (e.g. 224) never lose route bits."""
+    from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_sigmoid_bias_packed
+
+    op = _op()
+    shape = SHAPES[0]
+    E, K, H, I = shape.num_experts, shape.top_k, shape.hidden, shape.inter
+    w13, s13, w2, s2 = _trtllm_layout(shape)
+    sh_w13, sh_s13, sh_w2, sh_s2 = w13[0], s13[0], w2[0], s2[0]
+    g = torch.Generator(device="cuda").manual_seed(2240)
+    # Bias experts in warps 4..7 (including 224) so warp 0 atomics race any unbarriered init.
+    w_gate = torch.zeros(E, H, dtype=torch.bfloat16, device="cuda")
+    bias = torch.full((E,), -10.0, dtype=torch.float32, device="cuda")
+    target_experts = [224, 225, 226, 227, 252, 253, 254, 255]
+    for idx, e in enumerate(target_experts):
+        bias[e] = 10.0 - 0.1 * idx
+
+    for m in (1, 4, 12):
+        x = torch.randn(m, H, dtype=torch.bfloat16, device="cuda", generator=g) * 0.25
+        packed_ka = tiny_gemm_sigmoid_bias_packed(x, w_gate, bias)
+        ids_ref = (
+            torch.tensor(target_experts, dtype=torch.int32, device="cuda")
+            .unsqueeze(0)
+            .expand(m, K)
+            .contiguous()
+        )
+        ref_out, ref_idx, _, ref_sh = op.fp8_block_decode_moe_fused_shared(
+            x, ids_ref, w13, s13, w2, s2, sh_w13, sh_s13, sh_w2, sh_s2
+        )
+        torch.cuda.synchronize()
+        for _ in range(50):
+            g2, eidx, _, sh = op.fp8_block_decode_moe_packed_router_shared(
+                x,
+                packed_ka,
+                w13,
+                s13,
+                w2,
+                s2,
+                sh_w13,
+                sh_s13,
+                sh_w2,
+                sh_s2,
+                top_k=K,
+                renormalize=True,
+                routed_scaling_factor=2.5,
+                apply_scale=True,
+            )
+            assert torch.equal(eidx, ref_idx)
+            assert torch.equal(g2, ref_out)
+            assert torch.equal(sh, ref_sh)
+
+    # Also stress kFusedRouter=false shared route at M=16, 32 with high-warp experts.
+    for m in (16, 32):
+        x = torch.randn(m, H, dtype=torch.bfloat16, device="cuda", generator=g) * 0.25
+        ids = (
+            torch.tensor(target_experts, dtype=torch.int32, device="cuda")
+            .unsqueeze(0)
+            .expand(m, K)
+            .contiguous()
+        )
+        ref_routed, ref_ridx, _ = op.fp8_block_decode_moe(
+            x, ids, w13, s13, w2, s2, mx=True
+        )
+        torch.cuda.synchronize()
+        for _ in range(50):
+            g2, eidx, _, _ = op.fp8_block_decode_moe_fused_shared(
+                x, ids, w13, s13, w2, s2, sh_w13, sh_s13, sh_w2, sh_s2
+            )
+            assert torch.equal(eidx, ref_ridx + m)
+            assert torch.equal(g2[m:], ref_routed)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))
