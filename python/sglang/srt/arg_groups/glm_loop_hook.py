@@ -155,7 +155,8 @@ def validate_glm_loop_server_args(server_args: ServerArgs, hf_config) -> None:
             "--kv-cache-dtype fp8_e4m3 with --dsa-prefill-backend flashmla_sparse",
         )
     platform = get_platform()
-    if platform.is_sm90 or platform.device_sm == 90:
+    is_sm90 = platform.is_cuda and (platform.is_sm90 or platform.device_sm == 90)
+    if is_sm90:
         for flag, backend in (
             ("--dsa-prefill-backend", cfg.dsa_prefill_backend),
             ("--dsa-decode-backend", cfg.dsa_decode_backend),
@@ -176,17 +177,17 @@ def validate_glm_loop_server_args(server_args: ServerArgs, hf_config) -> None:
                 "--dsa-decode-backend flashmla_sparse",
             )
     if fp8_packed:
-        _validate_packed_fp8(cfg, reject)
+        _validate_packed_fp8(cfg, reject, is_sm90=is_sm90)
 
 
-def _validate_packed_fp8(cfg, reject) -> None:
+def _validate_packed_fp8(cfg, reject, *, is_sm90: bool = False) -> None:
     """The tile-scaled fp8 rows flashmla_sparse dequantizes are read on the
     static pool of one server; the paths that move or re-address rows are not
     wired to them."""
     for flag, value, requirement in (
         (
             "--enable-prefill-cp",
-            cfg.enable_prefill_cp,
+            cfg.enable_prefill_cp and not (is_sm90 and cfg.cp_strategy == "interleave"),
             "a CP rank's ragged rows are not the batch's, which the "
             "dequantized banks index",
         ),

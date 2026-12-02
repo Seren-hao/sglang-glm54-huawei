@@ -14,6 +14,7 @@ import torch
 import torch.nn.functional as F
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.ops.activation.silu_and_mul_block_quant import (
     silu_and_mul_block_quant_two_group,
@@ -133,6 +134,48 @@ def _validate_fused_swiglu_interleaved(
         raise ValueError(
             "fuse_swiglu_interleaved set on an incompatible fused_moe call"
         )
+
+
+def _is_sm90_cuda() -> bool:
+    return current_arch().is_sm(9, 0)
+
+
+def _use_sm90_fused_silu_quant(
+    *,
+    fuse_swiglu_interleaved: bool,
+    filter_expert: bool,
+    activation: str,
+    is_gated: bool,
+    gemm1_alpha: Optional[float],
+    gemm1_limit: Optional[float],
+    swiglu_limit: Optional[float],
+    hooks: Optional[Any],
+    dtype: torch.dtype,
+    use_fp8_w8a8: bool,
+    down_block_shape: Optional[List[int]],
+    a2_scale: Optional[torch.Tensor],
+    intermediate_size: int,
+) -> bool:
+    return (
+        not is_batch_invariant_mode_enabled()
+        and not fuse_swiglu_interleaved
+        and not filter_expert
+        and activation == "silu"
+        and is_gated
+        and gemm1_alpha is None
+        and gemm1_limit is None
+        and swiglu_limit is None
+        and hooks is None
+        and _is_sm90_cuda()
+        and dtype in (torch.bfloat16, torch.float16)
+        and use_fp8_w8a8
+        and down_block_shape is not None
+        and len(down_block_shape) == 2
+        and down_block_shape[1] == 128
+        and a2_scale is None
+        and intermediate_size > 128
+        and intermediate_size % 128 == 0
+    )
 
 
 def _activation_row_filter(
@@ -743,6 +786,22 @@ def _fused_moe_kernel_sequence(
             topk_ids,
         )
 
+    down_block_shape = w2_block_shape or block_shape
+    use_sm90_fused_silu_quant = _use_sm90_fused_silu_quant(
+        fuse_swiglu_interleaved=fuse_swiglu_interleaved,
+        filter_expert=filter_expert,
+        activation=activation,
+        is_gated=is_gated,
+        gemm1_alpha=gemm1_alpha,
+        gemm1_limit=gemm1_limit,
+        swiglu_limit=swiglu_limit,
+        hooks=hooks,
+        dtype=hidden_states.dtype,
+        use_fp8_w8a8=use_fp8_w8a8,
+        down_block_shape=down_block_shape,
+        a2_scale=a2_scale,
+        intermediate_size=N // 2,
+    )
     use_native_fused_fp8_tail = (
         not is_batch_invariant_mode_enabled()
         and not fuse_swiglu_interleaved
@@ -764,7 +823,7 @@ def _fused_moe_kernel_sequence(
     if not fuse_swiglu_interleaved:
         intermediate_cache2 = (
             None
-            if use_native_fused_fp8_tail
+            if (use_native_fused_fp8_tail or use_sm90_fused_silu_quant)
             else torch.empty(
                 (total_tokens, N // 2),
                 device=hidden_states.device,
@@ -812,6 +871,18 @@ def _fused_moe_kernel_sequence(
                     gemm1_alpha,
                     gemm1_limit,
                 )
+        elif use_sm90_fused_silu_quant:
+            intermediate_cache2, a2_scale = per_token_group_quant(
+                intermediate_cache1.view(-1, N),
+                group_size=down_block_shape[1],
+                fuse_silu_and_mul=True,
+                sorted_token_ids=sorted_token_ids if down_moe_use_tma else None,
+                num_tokens_post_padded=(
+                    num_tokens_post_padded if down_moe_use_tma else None
+                ),
+                num_valid_tokens=topk_ids.numel() if down_moe_use_tma else 0,
+                silu_and_mul_mode="dense",
+            )
         elif use_native_fused_fp8_tail:
             intermediate_cache2, a2_scale = silu_and_mul_block_quant_two_group(
                 intermediate_cache1.view(-1, N),
@@ -958,7 +1029,6 @@ def _fused_moe_kernel_sequence(
         out_slice = out_hidden_states
         out_slice.zero_()
 
-    down_block_shape = w2_block_shape or block_shape
     if (
         _is_cuda
         and down_moe_use_tma

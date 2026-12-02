@@ -59,7 +59,7 @@ def _use_sm103_h64_prims_ts_prefill(cfg: Any, text_config: Any) -> bool:
 
 def _is_hopper_sm90() -> bool:
     platform = get_platform()
-    return platform.is_sm90 or platform.device_sm == 90
+    return platform.is_cuda and (platform.is_sm90 or platform.device_sm == 90)
 
 
 @_register_for("GlmLoopForConditionalGeneration")

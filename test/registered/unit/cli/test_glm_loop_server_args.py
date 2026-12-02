@@ -74,14 +74,17 @@ def make_server_args(**overrides):
     return args
 
 
-def resolve_and_validate(args, hf_config, *, is_sm90=False, device_sm=100):
+def resolve_and_validate(
+    args, hf_config, *, is_cuda=True, is_sm90=False, device_sm=100
+):
     """Stash the model declarations, then validate, in model_hook's order."""
     with override_platform(
+        is_cuda=is_cuda,
         is_npu=False,
         is_xpu=False,
         is_hip=False,
         is_sm90=is_sm90,
-        is_sm100=not is_sm90,
+        is_sm100=is_cuda and not is_sm90,
         device_sm=device_sm,
     ):
         args._resolved_overrides = collect_model_override_declarations(
@@ -154,6 +157,7 @@ class TestGlmLoopServerArgs(CustomTestCase):
 
     def test_recommended_deployment_is_accepted(self):
         with override_platform(
+            is_cuda=True,
             is_npu=False,
             is_xpu=False,
             is_hip=False,
@@ -201,6 +205,7 @@ class TestGlmLoopServerArgs(CustomTestCase):
         self.assertEqual(resolved["dsa_decode_backend"], "flashmla_sparse")
 
         with override_platform(
+            is_cuda=True,
             is_npu=False,
             is_xpu=False,
             is_hip=False,
@@ -222,6 +227,51 @@ class TestGlmLoopServerArgs(CustomTestCase):
                         validate_glm_loop_server_args(
                             make_server_args(**overrides), make_hf_config()
                         )
+
+    def test_rocm_capability_90_is_not_misclassified_as_hopper_sm90(self):
+        with override_platform(
+            is_cuda=False,
+            is_hip=True,
+            is_npu=False,
+            is_xpu=False,
+            is_sm90=False,
+            is_sm100=False,
+            device_sm=90,
+        ):
+            args = make_server_args(
+                kv_cache_dtype="fp8_e4m3",
+                dsa_prefill_backend=None,
+                dsa_decode_backend=None,
+            )
+            declarations = collect_model_override_declarations(
+                "GlmLoopForConditionalGeneration", args, make_hf_config()
+            )
+            resolved = {
+                key: value
+                for _, fields in declarations
+                for key, value in fields.items()
+            }
+            self.assertEqual(resolved["dsa_prefill_backend"], "trtllm")
+            self.assertEqual(resolved["dsa_decode_backend"], "trtllm")
+
+            validate_glm_loop_server_args(
+                make_server_args(
+                    kv_cache_dtype="fp8_e4m3",
+                    dsa_prefill_backend="trtllm",
+                    dsa_decode_backend="trtllm",
+                ),
+                make_hf_config(),
+            )
+            with self.assertRaises(ValueError):
+                validate_glm_loop_server_args(
+                    make_server_args(
+                        kv_cache_dtype="fp8_e4m3",
+                        enable_prefill_cp=True,
+                        attn_cp_size=8,
+                        cp_strategy="interleave",
+                    ),
+                    make_hf_config(),
+                )
 
     def test_encoder_only_server_skips_the_language_model_checks(self):
         """An EPD encoder runs the vision tower alone, so nothing about the
@@ -245,39 +295,48 @@ class TestGlmLoopServerArgs(CustomTestCase):
         validate_glm_loop_server_args(make_server_args(pp_size=4), other)
 
     def test_rejected_deployments(self):
-        for overrides in (
-            dict(pp_size=2),
-            dict(enable_two_batch_overlap=True),
-            dict(attn_cp_size=8),
-            dict(enable_prefill_cp=True, attn_cp_size=8, cp_strategy="zigzag"),
-            dict(dcp_size=2),
-            dict(cpu_offload_gb=16),
-            dict(enable_aiter_allreduce_fusion=True),
-            dict(attention_backend="fa3"),
-            dict(dsa_prefill_backend="flashmla_kv"),
-            dict(dsa_decode_backend="flashmla_kv"),
-            dict(kv_cache_dtype="fp8_e4m3", dsa_decode_backend="trtllm"),
-            dict(kv_cache_dtype="fp8_e4m3", dsa_prefill_backend="prims_ts"),
-            dict(
-                kv_cache_dtype="fp8_e4m3",
-                dsa_prefill_backend="trtllm",
-                dsa_decode_backend="flashmla_kv",
-            ),
-            dict(kv_cache_dtype="fp8_e4m3", enable_hisparse=True),
-            dict(kv_cache_dtype="fp8_e4m3", disaggregation_mode="prefill"),
-            dict(
-                kv_cache_dtype="fp8_e4m3",
-                enable_prefill_cp=True,
-                attn_cp_size=8,
-                cp_strategy="interleave",
-            ),
-            dict(speculative_eagle_topk=2),
+        with override_platform(
+            is_cuda=True,
+            is_npu=False,
+            is_xpu=False,
+            is_hip=False,
+            is_sm90=False,
+            is_sm100=True,
+            device_sm=100,
         ):
-            with self.subTest(**overrides):
-                with self.assertRaises(ValueError):
-                    validate_glm_loop_server_args(
-                        make_server_args(**overrides), make_hf_config()
-                    )
+            for overrides in (
+                dict(pp_size=2),
+                dict(enable_two_batch_overlap=True),
+                dict(attn_cp_size=8),
+                dict(enable_prefill_cp=True, attn_cp_size=8, cp_strategy="zigzag"),
+                dict(dcp_size=2),
+                dict(cpu_offload_gb=16),
+                dict(enable_aiter_allreduce_fusion=True),
+                dict(attention_backend="fa3"),
+                dict(dsa_prefill_backend="flashmla_kv"),
+                dict(dsa_decode_backend="flashmla_kv"),
+                dict(kv_cache_dtype="fp8_e4m3", dsa_decode_backend="trtllm"),
+                dict(kv_cache_dtype="fp8_e4m3", dsa_prefill_backend="prims_ts"),
+                dict(
+                    kv_cache_dtype="fp8_e4m3",
+                    dsa_prefill_backend="trtllm",
+                    dsa_decode_backend="flashmla_kv",
+                ),
+                dict(kv_cache_dtype="fp8_e4m3", enable_hisparse=True),
+                dict(kv_cache_dtype="fp8_e4m3", disaggregation_mode="prefill"),
+                dict(
+                    kv_cache_dtype="fp8_e4m3",
+                    enable_prefill_cp=True,
+                    attn_cp_size=8,
+                    cp_strategy="interleave",
+                ),
+                dict(speculative_eagle_topk=2),
+            ):
+                with self.subTest(**overrides):
+                    with self.assertRaises(ValueError):
+                        validate_glm_loop_server_args(
+                            make_server_args(**overrides), make_hf_config()
+                        )
 
     def test_prefill_cp_runs_interleave_over_whole_kv_layers(self):
         """Interleave prefill CP shards the query rows and stores every layer
@@ -606,6 +665,7 @@ class TestGlmLoopServerArgs(CustomTestCase):
         ):
             with (
                 override_platform(
+                    is_cuda=True,
                     is_npu=False,
                     is_xpu=False,
                     is_hip=False,

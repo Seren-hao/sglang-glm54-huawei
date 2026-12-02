@@ -354,5 +354,26 @@ def test_dsa_indexer_bf16_and_mx_logits_require_sm100(
         assert dsa_utils.use_mx_indexer_logits() is expected
 
 
+@pytest.mark.parametrize(
+    "platform_kwargs,expected",
+    [
+        (dict(is_cuda=True, is_hip=False, is_sm90=True, device_sm=90), True),
+        (dict(is_cuda=True, is_hip=False, is_sm90=False, device_sm=90), True),
+        (dict(is_cuda=True, is_hip=False, is_sm90=False, device_sm=80), False),
+        (dict(is_cuda=True, is_hip=False, is_sm90=False, device_sm=89), False),
+        (dict(is_cuda=True, is_hip=False, is_sm90=False, device_sm=100), False),
+        (dict(is_cuda=True, is_hip=False, is_sm90=False, device_sm=103), False),
+        (dict(is_cuda=False, is_hip=True, is_sm90=False, device_sm=90), False),
+        (dict(is_cuda=False, is_hip=False, is_sm90=False, device_sm=90), False),
+    ],
+)
+def test_glm_loop_hopper_sm90_requires_cuda_not_rocm_cap90(platform_kwargs, expected):
+    from sglang.srt.arg_groups.model_overrides import glm_loop as glm_loop_overrides
+    from sglang.srt.runtime_context import override_platform
+
+    with override_platform(is_npu=False, is_xpu=False, **platform_kwargs):
+        assert glm_loop_overrides._is_hopper_sm90() is expected
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

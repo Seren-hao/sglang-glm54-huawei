@@ -2128,23 +2128,27 @@ class DeepseekSparseAttnBackend(
             )
             forward_batch.using_mha_one_shot_fp8_dequant = mha_dequantize_needed
 
-            # page_table_1_flattened is only used when prefix sharing is enabled:
+            # page_table_1_flattened is needed for prefix sharing and SM90 interleave CP:
             has_prefix_sharing = any(forward_batch.extend_prefix_lens_cpu)
+            sm90_cp_interleave = self._is_sm90_cp_interleave(forward_batch)
             if (
-                has_prefix_sharing
+                (has_prefix_sharing or sm90_cp_interleave)
                 and (
                     topk_transform_method == TopkTransformMethod.RAGGED
                     or mha_dequantize_needed
                 )
             ) or self.dsa_shards_index_k:
-                page_table_1_flattened = torch.cat(
-                    [
-                        page_table[i, :kv_len]
-                        for i, kv_len in enumerate(
-                            indexer_seq_lens_cpu.tolist(),
-                        )
-                    ]
-                )
+                if len(indexer_seq_lens_cpu) == 0:
+                    page_table_1_flattened = page_table.new_empty((0,))
+                else:
+                    page_table_1_flattened = torch.cat(
+                        [
+                            page_table[i, :kv_len]
+                            for i, kv_len in enumerate(
+                                indexer_seq_lens_cpu.tolist(),
+                            )
+                        ]
+                    )
                 assert page_table_1_flattened.shape[0] == sum(indexer_seq_lens_cpu), (
                     f"{page_table_1_flattened.shape[0] = } must be the same as {sum(indexer_seq_lens_cpu) = }"
                 )
@@ -3227,6 +3231,11 @@ class DeepseekSparseAttnBackend(
                     topk_indices = self._pad_topk_indices(topk_indices, q_nope.shape[0])
                 topk_indices_offset = metadata.topk_indices_offset
                 assert topk_indices_offset is not None
+                if topk_indices_offset.shape[0] < topk_indices.shape[0]:
+                    topk_indices_offset = torch.nn.functional.pad(
+                        topk_indices_offset,
+                        (0, topk_indices.shape[0] - topk_indices_offset.shape[0]),
+                    )
                 mask = topk_indices != -1
                 topk_indices_offset = (
                     topk_indices_offset.unsqueeze(1)
@@ -3392,7 +3401,7 @@ class DeepseekSparseAttnBackend(
                 if layer.loop_prefix_layer_id is not None:
                     # A later cycle dequantizes both of its banks itself.
                     pass
-                elif _has_prefix:
+                elif _has_prefix or self._is_sm90_cp_interleave(forward_batch):
                     page_table_1_flattened = (
                         self.forward_metadata.page_table_1_flattened
                     )
@@ -5826,6 +5835,13 @@ class DeepseekSparseAttnBackend(
                 q_nope.device,
             )
         return concat_and_cast_q_fp8_heads(out, q_nope, q_rope)
+
+    def _is_sm90_cp_interleave(self, forward_batch: ForwardBatch) -> bool:
+        return (
+            get_platform().is_cuda
+            and self.device_capability == (9, 0)
+            and can_dsa_prefill_cp_interleave(forward_batch)
+        )
 
     def _pad_topk_indices(
         self, topk_indices: torch.Tensor, num_tokens: int

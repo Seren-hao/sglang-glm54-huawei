@@ -1339,6 +1339,8 @@ def _ragged_token_ids(backend) -> torch.Tensor:
     if metadata.page_table_1_flattened is not None:
         return metadata.page_table_1_flattened
     lens = metadata.indexer_seq_lens_cpu.tolist()
+    if not lens:
+        return metadata.page_table_1.new_empty((0,))
     return torch.cat([metadata.page_table_1[i, :n] for i, n in enumerate(lens)])
 
 
