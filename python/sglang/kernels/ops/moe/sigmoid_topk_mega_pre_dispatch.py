@@ -10,7 +10,7 @@ it covers the routing.
 
 Coverage: CUDA; 256 experts, top-8, one group, fp32 bias, fp32/bf16 scores,
 contiguous bf16 activations whose width is a multiple of 256 in [1024, 8192],
-no shared-expert scales. Today that is GLM-5 on MegaMoE.
+and optional shared-expert scales. Today that is GLM-5 on MegaMoE.
 """
 
 from __future__ import annotations

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import sys
+
 import pytest
 import torch
 
@@ -96,3 +98,7 @@ def test_mxfp8_small_m_gemm_sm100_graph_replay_and_gating():
         x_q, w_q.t(), x_sf_u8, w_sf_u8, out_dtype=torch.bfloat16, backend="cute-dsl"
     )
     torch.testing.assert_close(out.float(), ref.float(), rtol=2e-2, atol=2e-2)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__]))

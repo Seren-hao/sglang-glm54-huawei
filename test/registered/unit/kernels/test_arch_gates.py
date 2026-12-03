@@ -1,6 +1,7 @@
 """Architecture gates of kernel entry points, on faked architectures (no GPU)."""
 
 import importlib.util
+import math
 import sys
 from types import SimpleNamespace
 
@@ -46,6 +47,7 @@ def _hip_arch(gcn_arch: str) -> HipArch:
 _ARCHS = {
     "sm90": (_cuda_arch(9, 0), (9, 0)),
     "sm100": (_cuda_arch(10, 0), (10, 0)),
+    "sm103": (_cuda_arch(10, 3), (10, 3)),
     "sm120": (_cuda_arch(12, 0), (12, 0)),
     "sm121": (_cuda_arch(12, 1), (12, 1)),
     "sm122": (_cuda_arch(12, 2), (12, 2)),
@@ -132,15 +134,10 @@ def test_inkling2_swa_single_wave_tiles_are_family_12_only(fake_arch, arch):
         ("cpu", False),
     ],
 )
-def test_mxfp8_small_m_gemm_sm100_requires_cuda_sm100(
-    fake_arch, monkeypatch, arch, expected
-):
+def test_mxfp8_small_m_gemm_sm100_requires_cuda_sm100(fake_arch, arch, expected):
     from sglang.kernels.ops.gemm import mxfp8_small_m_gemm_sm100 as mx
 
-    if arch == "sm103":
-        monkeypatch.setattr(arch_module, "_DEVICE_ARCH", _cuda_arch(10, 3))
-    else:
-        fake_arch(arch)
+    fake_arch(arch)
     assert mx.is_supported_arch() is expected
 
     dev = torch.device("cuda:0")
@@ -148,8 +145,6 @@ def test_mxfp8_small_m_gemm_sm100_requires_cuda_sm100(
     w = _FakeTensor((2624, 6144), dtype=torch.float8_e4m3fn, device=dev)
     x_sf = _FakeTensor((48 * 512,), dtype=torch.uint8, device=dev)
     w_sf = _FakeTensor((21 * 48 * 512,), dtype=torch.uint8, device=dev)
-    x_sf.numel = lambda: 48 * 512
-    w_sf.numel = lambda: 21 * 48 * 512
     assert (
         mx.can_use_mxfp8_small_m_gemm_sm100(x, x_sf, w, w_sf) is not None
     ) is expected
@@ -236,15 +231,10 @@ def test_inkling2_rel_verify_mxfp8_is_sm120_sm121_only(fake_arch, arch, expected
         ("cpu", False),
     ],
 )
-def test_mxfp8_small_m_gemm_push_sm100_requires_cuda_sm100(
-    fake_arch, monkeypatch, arch, expected
-):
+def test_mxfp8_small_m_gemm_push_sm100_requires_cuda_sm100(fake_arch, arch, expected):
     from sglang.kernels.ops.gemm import mxfp8_small_m_gemm_push_sm100 as mx_push
 
-    if arch == "sm103":
-        monkeypatch.setattr(arch_module, "_DEVICE_ARCH", _cuda_arch(10, 3))
-    else:
-        fake_arch(arch)
+    fake_arch(arch)
     assert mx_push.is_supported_arch() is expected
 
 
@@ -283,6 +273,9 @@ class _FakeTensor:
 
     def is_contiguous(self) -> bool:
         return self._contiguous
+
+    def numel(self) -> int:
+        return math.prod(self.shape)
 
 
 _CUDA_RUNTIMES = {
@@ -440,6 +433,126 @@ def test_bf16_gemv_small_m_requires_cuda_sm100(monkeypatch, runtime, expected):
 
 
 @pytest.mark.parametrize(
+    "current_cap,tensor_cap,expected",
+    [
+        ((10, 0), (8, 0), False),
+        ((8, 0), (10, 3), True),
+    ],
+    ids=["current_sm100_tensor_sm80", "current_sm80_tensor_sm103"],
+)
+def test_glm_loop_small_m_selectors_query_tensor_device_not_current(
+    monkeypatch, current_cap, tensor_cap, expected
+):
+    """Selectors must check the input tensor's device capability rather than a
+    process-global or current-device snapshot."""
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_capability",
+        lambda device=None: tensor_cap if device == 1 else current_cap,
+    )
+    dev = torch.device("cuda:1")
+
+    x_bmm = _FakeTensor((1, 8, 192), dtype=torch.bfloat16, device=dev)
+    w_bmm = _FakeTensor(
+        (8, 192, 512), dtype=torch.bfloat16, device=dev, strides=(98304, 1, 192)
+    )
+    assert bf16_bmm_small_m.can_use_bf16_bmm_small_m(x_bmm, w_bmm) is expected
+
+    x_bmm_mx = _FakeTensor((1, 16, 512), dtype=torch.bfloat16, device=dev)
+    w_bmm_mx = _FakeTensor(
+        (16, 512, 256), dtype=torch.bfloat16, device=dev, strides=(131072, 1, 512)
+    )
+    assert (
+        bf16_bmm_small_m.can_use_bf16_bmm_small_m_mxfp8(x_bmm_mx, w_bmm_mx) is expected
+    )
+
+    hidden = _FakeTensor((4, 6144), dtype=torch.bfloat16, device=dev)
+    residual = _FakeTensor((4, 6144), dtype=torch.bfloat16, device=dev)
+    cycle_input = _FakeTensor((4, 6144), dtype=torch.bfloat16, device=dev)
+    beta_in = _FakeTensor((4, 1), dtype=torch.bfloat16, device=dev)
+    gate_w = _FakeTensor((1, 6144), dtype=torch.bfloat16, device=dev)
+    gate_b = _FakeTensor((1,), dtype=torch.bfloat16, device=dev)
+    assert (
+        glm_loop_region_entry.can_use_glm_loop_region_entry(
+            hidden, residual, cycle_input, beta_in, gate_w, gate_b
+        )
+        is expected
+    )
+
+    assert (
+        glm_loop_swa_window.can_use_glm_loop_swa_window(
+            req_to_token=_FakeTensor((16, 512), dtype=torch.int32, device=dev),
+            req_pool_indices=_FakeTensor((4,), dtype=torch.int32, device=dev),
+            positions=_FakeTensor((4,), dtype=torch.int64, device=dev),
+            out_cache_loc=_FakeTensor((4,), dtype=torch.int64, device=dev),
+            dtype=torch.int32,
+            full_to_swa_map=_FakeTensor((4097,), dtype=torch.int32, device=dev),
+        )
+        is expected
+    )
+
+    x_gemv = _FakeTensor((1, 6144), dtype=torch.bfloat16, device=dev)
+    w_gemv = _FakeTensor((19360, 6144), dtype=torch.bfloat16, device=dev)
+    assert bf16_gemv_small_m.can_use_bf16_gemv_small_m(x_gemv, w_gemv) is expected
+
+
+def test_glm_loop_small_m_jit_guards_reflect_current_device_switch(monkeypatch):
+    """Switching current device from SM100 to SM80 must cause all six JIT guards
+    to reject cold specializations rather than reading a cached SM100 probe."""
+    state = {"cap": (10, 0)}
+    loaded: list[str] = []
+
+    def fake_load_jit(name, *args, **kwargs):
+        loaded.append(name)
+        return SimpleNamespace(name=name)
+
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_capability",
+        lambda device=None: state["cap"],
+    )
+    for mod in (
+        glm_loop_swa_window,
+        glm_loop_region_entry,
+        bf16_bmm_small_m,
+        bf16_gemv_small_m,
+    ):
+        monkeypatch.setattr(mod, "load_jit", fake_load_jit)
+        monkeypatch.setattr(mod, "is_arch_support_pdl", lambda: True)
+
+    calls = [
+        lambda: glm_loop_swa_window._jit_swa_window_module.__wrapped__(
+            False, False, False
+        ),
+        lambda: glm_loop_region_entry._jit_region_entry_module.__wrapped__(
+            False, False, False
+        ),
+        lambda: bf16_bmm_small_m._jit_bmm_module.__wrapped__(1, 192, 6, 1, 1),
+        lambda: bf16_bmm_small_m._jit_bmm_with_decode_prep_module.__wrapped__(
+            1, 192, 6, 1, 1
+        ),
+        lambda: bf16_bmm_small_m._jit_bmm_mxfp8_module.__wrapped__(1, 512, 8, 2, False),
+        lambda: bf16_gemv_small_m._jit_bf16_gemv_module.__wrapped__(1, 4, 2, False),
+    ]
+
+    for call in calls:
+        call()
+    assert len(loaded) == len(calls)
+
+    state["cap"] = (8, 0)
+    for call in calls:
+        with pytest.raises(RuntimeError, match="requires SM90\\+"):
+            call()
+    assert len(loaded) == len(calls)
+
+
+@pytest.mark.parametrize(
     "arch,expected",
     [
         ("sm90", False),
@@ -451,13 +564,10 @@ def test_bf16_gemv_small_m_requires_cuda_sm100(monkeypatch, runtime, expected):
         ("cpu", False),
     ],
 )
-def test_mxfp8_quant_dual_requires_cuda_sm100(fake_arch, monkeypatch, arch, expected):
+def test_mxfp8_quant_dual_requires_cuda_sm100(fake_arch, arch, expected):
     from sglang.kernels.ops.gemm import mxfp8_quant_dual as mqd
 
-    if arch == "sm103":
-        monkeypatch.setattr(arch_module, "_DEVICE_ARCH", _cuda_arch(10, 3))
-    else:
-        fake_arch(arch)
+    fake_arch(arch)
     assert mqd.is_supported_arch() is expected
     x = _FakeTensor((128, 6144), dtype=torch.bfloat16, device=torch.device("cuda:0"))
     assert mqd.can_use_mxfp8_quant_dual(x) is expected
@@ -497,15 +607,10 @@ def test_dsa_indexer_bf16_and_mx_logits_require_sm100(
         ("cpu", False),
     ],
 )
-def test_sigmoid_topk_mega_pre_dispatch_requires_cuda(
-    fake_arch, monkeypatch, arch, expected
-):
+def test_sigmoid_topk_mega_pre_dispatch_requires_cuda(fake_arch, arch, expected):
     from sglang.kernels.ops.moe import sigmoid_topk_mega_pre_dispatch as fused
 
-    if arch == "sm103":
-        monkeypatch.setattr(arch_module, "_DEVICE_ARCH", _cuda_arch(10, 3))
-    else:
-        fake_arch(arch)
+    fake_arch(arch)
     dev = torch.device("cuda:0")
     scores = _FakeTensor((4, 256), dtype=torch.float32, device=dev)
     bias = _FakeTensor((256,), dtype=torch.float32, device=dev)

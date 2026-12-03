@@ -856,7 +856,7 @@ def test_cross_warp_route_bits_barrier_stress() -> None:
 
     op = _op()
     shape = SHAPES[0]
-    E, K, H, I = shape.num_experts, shape.top_k, shape.hidden, shape.inter
+    E, K, H = shape.num_experts, shape.top_k, shape.hidden
     w13, s13, w2, s2 = _trtllm_layout(shape)
     sh_w13, sh_s13, sh_w2, sh_s2 = w13[0], s13[0], w2[0], s2[0]
     g = torch.Generator(device="cuda").manual_seed(2240)

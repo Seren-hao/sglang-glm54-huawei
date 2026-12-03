@@ -11,7 +11,6 @@ from sglang.kernels.ops.layernorm.norm import (
     rmsnorm,
     rmsnorm_mxfp8_g32,
 )
-from sglang.srt.layers.quantization.fp8_utils import flashinfer_mxfp8_quantize
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -26,7 +25,7 @@ def _has_sm100_flashinfer() -> bool:
         return False
     try:
         from flashinfer import mxfp8_quantize  # noqa: F401
-    except Exception:
+    except ImportError:
         return False
     return True
 
@@ -34,6 +33,9 @@ def _has_sm100_flashinfer() -> bool:
 class TestRMSNormMxfp8G32(CustomTestCase):
     @unittest.skipUnless(_has_sm100_flashinfer(), "Requires SM100+ GPU with FlashInfer")
     def test_rmsnorm_and_fused_add_mxfp8_g32_bit_exact(self):
+        # Lazy: fp8_utils defines flashinfer_mxfp8_quantize only on Blackwell with FlashInfer.
+        from sglang.srt.layers.quantization.fp8_utils import flashinfer_mxfp8_quantize
+
         torch.manual_seed(176)
         for dim in (2048, 6144):
             self.assertTrue(can_use_rmsnorm_mxfp8_g32(dim, torch.bfloat16))
@@ -88,6 +90,9 @@ class TestRMSNormMxfp8G32(CustomTestCase):
 
     @unittest.skipUnless(_has_sm100_flashinfer(), "Requires SM100+ GPU with FlashInfer")
     def test_dual_rmsnorm_mxfp8_g32_bit_exact(self):
+        # Lazy: fp8_utils defines flashinfer_mxfp8_quantize only on Blackwell with FlashInfer.
+        from sglang.srt.layers.quantization.fp8_utils import flashinfer_mxfp8_quantize
+
         self.assertTrue(can_use_dual_rmsnorm_mxfp8_g32(2048, 512, torch.bfloat16))
         torch.manual_seed(177)
         qw = torch.randn(2048, device="cuda", dtype=torch.bfloat16) * 0.5 + 1.0

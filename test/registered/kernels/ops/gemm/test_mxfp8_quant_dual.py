@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import sys
+
 import pytest
 import torch
 
@@ -42,3 +44,7 @@ def test_mxfp8_quant_dual_bit_exact(m, k):
         sf_swz_got.view(torch.uint8).reshape(-1),
         sf_swz_ref.view(torch.uint8).reshape(-1),
     )
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__]))

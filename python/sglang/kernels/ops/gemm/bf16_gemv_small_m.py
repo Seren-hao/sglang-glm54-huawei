@@ -18,6 +18,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.kernels.ops._cuda_arch_guard import is_cuda_sm, is_cuda_sm_at_least
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -52,31 +53,11 @@ def gemv_small_m_config(m: int, n: int, k: int) -> Optional[Tuple[int, int]]:
     return None
 
 
-def _is_sm100_device(device_index: Optional[int]) -> bool:
-    if (
-        torch.version.cuda is None
-        or getattr(torch.version, "hip", None) is not None
-        or not torch.cuda.is_available()
-    ):
-        return False
-    cap = (
-        torch.cuda.get_device_capability()
-        if device_index is None
-        else torch.cuda.get_device_capability(device_index)
-    )
-    return cap[0] == 10
-
-
 @cache_once
 def _jit_bf16_gemv_module(
     m: int, num_warps: int, tiles_per_cta: int, out_fp32: bool
 ) -> Module:
-    if (
-        torch.version.cuda is None
-        or getattr(torch.version, "hip", None) is not None
-        or not torch.cuda.is_available()
-        or torch.cuda.get_device_capability()[0] < 9
-    ):
+    if not is_cuda_sm_at_least(9):
         raise RuntimeError("bf16_gemv_small_m requires SM90+")
     params = (m, num_warps, tiles_per_cta, out_fp32, is_arch_support_pdl())
     args = make_cpp_args(*params)
@@ -107,7 +88,7 @@ def can_use_bf16_gemv_small_m(
         or w.ndim != 2
     ):
         return False
-    if not _is_sm100_device(x.device.index):
+    if not is_cuda_sm(10, x.device):
         return False
     m, k = x.shape
     n, wk = w.shape
@@ -148,7 +129,7 @@ def bf16_gemv_small_m(
     out_dtype: Optional[torch.dtype] = None,
     config: Optional[Tuple[int, int]] = None,
 ) -> torch.Tensor:
-    """Compute ``out[M, N] = x[M, K] @ w[N, K].T`` with single-launch SM100 BF16 MMA."""
+    """Compute ``out[M, N] = x[M, K] @ w[N, K].T`` with single-launch SIMT FP32 FMAs."""
     m, k = x.shape
     n = w.shape[0]
     cfg = gemv_small_m_config(m, n, k) if config is None else config

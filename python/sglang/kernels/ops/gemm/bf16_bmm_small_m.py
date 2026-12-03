@@ -1,4 +1,4 @@
-"""Few-row BF16 batched GEMM with PDL support for MLA W_UK / W_UV projections (SM100).
+"""Few-row BF16 batched GEMM with PDL support for MLA W_UK / W_UV projections (SM90+).
 
 Computes ``out[m, h, n] = sum_k x[m, h, k] * w[h, k, n]`` where ``w.transpose(1, 2)``
 is contiguous ``[H, N, K]`` (MLA's ``w_kc`` and ``w_vc`` layout).
@@ -16,6 +16,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.kernels.ops._cuda_arch_guard import is_cuda_sm_at_least
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -24,8 +25,7 @@ MAX_ROWS = 8
 _TILE_N = 16
 _CHUNK_K = 32
 
-# (num_warps, chunks_per_warp, tiles_per_cta) keyed by (H, N, K).
-# Tuned on SM103 (B300): (6, 1, 1) beats (6, 1, 2) by ~70 us/step on W_UK in 8-rank traces.
+# (num_warps, chunks_per_warp, tiles_per_cta) keyed by (H, N, K), tuned on SM103.
 _SHAPE_CONFIGS = {
     (8, 512, 192): (6, 1, 1),  # W_UK: 8 * (512 / 16) = 256 CTAs
     (8, 256, 512): (8, 2, 1),  # W_UV: 8 * (256 / 16) = 128 CTAs
@@ -42,22 +42,6 @@ def bmm_small_m_config(
     return _SHAPE_CONFIGS.get((h, n, k))
 
 
-def _is_sm90_cuda_device(device: torch.device) -> bool:
-    if (
-        torch.version.cuda is None
-        or getattr(torch.version, "hip", None) is not None
-        or not torch.cuda.is_available()
-    ):
-        return False
-    device_index = device.index
-    cap = (
-        torch.cuda.get_device_capability()
-        if device_index is None
-        else torch.cuda.get_device_capability(device_index)
-    )
-    return cap[0] >= 9
-
-
 @cache_once
 def _jit_bmm_module(
     m: int,
@@ -66,7 +50,7 @@ def _jit_bmm_module(
     chunks_per_warp: int,
     tiles_per_cta: int,
 ) -> Module:
-    if not _is_sm90_cuda_device(torch.device("cuda")):
+    if not is_cuda_sm_at_least(9):
         raise RuntimeError("bf16_bmm_small_m requires SM90+")
     params = (m, k, num_warps, chunks_per_warp, tiles_per_cta, is_arch_support_pdl())
     args = make_cpp_args(*params)
@@ -85,7 +69,7 @@ def can_use_bf16_bmm_small_m(x: torch.Tensor, w: torch.Tensor) -> bool:
         not x.is_cuda
         or not w.is_cuda
         or x.device != w.device
-        or not _is_sm90_cuda_device(x.device)
+        or not is_cuda_sm_at_least(9, x.device)
         or x.dtype != torch.bfloat16
         or w.dtype != torch.bfloat16
         or x.ndim != 3
@@ -113,7 +97,7 @@ def bf16_bmm_small_m(
     out: Optional[torch.Tensor] = None,
     config: Optional[Tuple[int, int, int]] = None,
 ) -> torch.Tensor:
-    """Compute ``out[M, H, N] = einsum('mhk,hkn->mhn', x, w)`` using SM100 PDL BF16 MMA."""
+    """Compute ``out[M, H, N] = einsum('mhk,hkn->mhn', x, w)`` using SM90+ PDL BF16 MMA."""
     m, h, k = x.shape
     n = w.shape[2]
     cfg = bmm_small_m_config(m, h, n, k) if config is None else config
@@ -136,7 +120,7 @@ def _jit_bmm_with_decode_prep_module(
     chunks_per_warp: int,
     tiles_per_cta: int,
 ) -> Module:
-    if not _is_sm90_cuda_device(torch.device("cuda")):
+    if not is_cuda_sm_at_least(9):
         raise RuntimeError("bf16_bmm_small_m_with_decode_prep requires SM90+")
     params = (m, k, num_warps, chunks_per_warp, tiles_per_cta, is_arch_support_pdl())
     args = make_cpp_args(*params)
@@ -214,7 +198,7 @@ def _jit_bmm_mxfp8_module(
     chunks_per_warp: int,
     cluster2: bool = False,
 ) -> Module:
-    if not _is_sm90_cuda_device(torch.device("cuda")):
+    if not is_cuda_sm_at_least(9):
         raise RuntimeError("bf16_bmm_small_m_mxfp8 requires SM90+")
     params = (m, k, num_warps, chunks_per_warp, is_arch_support_pdl(), cluster2)
     args = make_cpp_args(*params)
@@ -232,7 +216,7 @@ def can_use_bf16_bmm_small_m_mxfp8(x: torch.Tensor, w: torch.Tensor) -> bool:
         not x.is_cuda
         or not w.is_cuda
         or x.device != w.device
-        or not _is_sm90_cuda_device(x.device)
+        or not is_cuda_sm_at_least(9, x.device)
         or x.dtype != torch.bfloat16
         or w.dtype != torch.bfloat16
         or x.ndim != 3

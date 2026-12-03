@@ -384,7 +384,7 @@ class CustomAllReduceFusion:
         through the push plane at this batch, one-shot, and o_proj(x) can push it."""
         parallel = get_parallel()
         m = int(forward_batch.input_ids.shape[0])
-        can_gemv = isinstance(o_proj, RowParallelLinear) and (
+        can_push_oproj = isinstance(o_proj, RowParallelLinear) and (
             (
                 uses_small_m_block_fp8_gemv(o_proj)
                 and can_use_fp8_block_gemv(m, *o_proj.weight.shape)
@@ -392,7 +392,7 @@ class CustomAllReduceFusion:
             or _uses_small_m_mxfp8_oproj_push(o_proj, m)
         )
         return bool(
-            can_gemv
+            can_push_oproj
             and o_proj.weight.shape[0] == self.hidden_size
             and parallel.attn_tp_size == parallel.tp_size
             and TokenAxis.ATTN_TP not in plan.incoming_residual_rows.sharded

@@ -1,5 +1,6 @@
 """SM90 arch gate and parity tests for fused MoE SiLU+mul blockwise FP8 quant."""
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -60,3 +61,7 @@ def test_sm90_fused_silu_quant_arch_gate(monkeypatch, arch, expected):
         intermediate_size=256,
     )
     assert result is expected
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__]))

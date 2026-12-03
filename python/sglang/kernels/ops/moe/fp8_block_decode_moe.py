@@ -25,16 +25,10 @@ if TYPE_CHECKING:
 MAX_TOKENS = 256  # kMaxM: tokens per call
 _ROUTE_STATIC_SMEM_LIMIT = 48 * 1024
 _FUSED_ROUTER_MAX_WORDS = MAX_TOKENS // 32
-# Single-CTA fused sigmoid top-k routing beats _router_triton_kernel + route_amax
-# up to M=8 on SM103 (-0.46..-0.90 us); at M>=16 CTA 0 serialization flips slower
-# (+0.88 us at M=16, +2.98 us at M=32), so runtime dispatch caps at 8 tokens.
+# Single-CTA fused sigmoid top-k routing serializes in CTA 0 above M=8.
 FUSED_ROUTER_MAX_TOKENS = 8
-# Packed (radix_key << 32 | act_bits) routing offloads sigmoid+bias to the
-# preceding BF16 MMA gate GEMM, removes CTA 1 counter-zero overhead, and beats
-# cuBLASLt + _router_triton_kernel up to M=16 on SM103 (<= 2 tokens/warp in
-# CTA 0); at M=32 CTA 0 serialization (4 tokens/warp) + 2 M-tiles flips slower
-# (+1.76% end-to-end at bs=8), so runtime dispatch caps at 16 tokens while the
-# kernel supports up to 32.
+# Packed (radix_key << 32 | act_bits) routing offloads sigmoid+bias to the gate
+# GEMM; runtime dispatch caps at 12 while the kernel supports up to 32.
 PACKED_ROUTER_MAX_TOKENS = 12
 FC1_PREFETCH, FC2_PREFETCH = 2, 6
 

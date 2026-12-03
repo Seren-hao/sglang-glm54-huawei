@@ -12,32 +12,17 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.kernels.ops._cuda_arch_guard import is_cuda_sm_at_least
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
-
-
-def _is_sm90_cuda_device(device: torch.device) -> bool:
-    if (
-        torch.version.cuda is None
-        or getattr(torch.version, "hip", None) is not None
-        or not torch.cuda.is_available()
-    ):
-        return False
-    device_index = device.index
-    cap = (
-        torch.cuda.get_device_capability()
-        if device_index is None
-        else torch.cuda.get_device_capability(device_index)
-    )
-    return cap[0] >= 9
 
 
 @cache_once
 def _jit_region_entry_module(
     has_residual: bool, do_blend: bool, do_gate: bool
 ) -> Module:
-    if not _is_sm90_cuda_device(torch.device("cuda")):
+    if not is_cuda_sm_at_least(9):
         raise RuntimeError("glm_loop_region_entry requires SM90+")
     params = (has_residual, do_blend, do_gate, is_arch_support_pdl())
     args = make_cpp_args(*params)
@@ -61,7 +46,7 @@ def can_use_glm_loop_region_entry(
     """Whether the inputs qualify for the fused CUDA region-entry kernel."""
     if (
         not hidden.is_cuda
-        or not _is_sm90_cuda_device(hidden.device)
+        or not is_cuda_sm_at_least(9, hidden.device)
         or hidden.dtype != torch.bfloat16
         or hidden.ndim != 2
         or hidden.shape[0] == 0

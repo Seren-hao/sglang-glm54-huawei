@@ -7,7 +7,6 @@ from sglang.kernels.ops.activation.silu_mul_mxfp8_cuda import (
     silu_mul_mxfp8_cuda,
 )
 from sglang.srt.layers.activation import SiluAndMul
-from sglang.srt.layers.quantization.fp8_utils import flashinfer_mxfp8_quantize
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -22,7 +21,7 @@ def _has_sm100_flashinfer() -> bool:
         return False
     try:
         from flashinfer import mxfp8_quantize  # noqa: F401
-    except Exception:
+    except ImportError:
         return False
     return True
 
@@ -30,6 +29,9 @@ def _has_sm100_flashinfer() -> bool:
 class TestSiluMulMxfp8Cuda(CustomTestCase):
     @unittest.skipUnless(_has_sm100_flashinfer(), "Requires SM100+ GPU with FlashInfer")
     def test_parity_and_padding_vs_unfused_flashinfer(self):
+        # Lazy: fp8_utils defines flashinfer_mxfp8_quantize only on Blackwell with FlashInfer.
+        from sglang.srt.layers.quantization.fp8_utils import flashinfer_mxfp8_quantize
+
         act = SiluAndMul().cuda()
         torch.manual_seed(42)
         for rows, k in [
