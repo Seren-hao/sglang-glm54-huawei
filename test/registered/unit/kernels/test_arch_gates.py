@@ -14,6 +14,7 @@ from sglang.kernels.arch.base import DeviceArch
 from sglang.kernels.ops.attention import (
     glm_loop_swa_window,
     inkling2_decode_attention_sm90,
+    inkling2_rel_verify_mxfp8_sm120,
 )
 from sglang.kernels.ops.elementwise import glm_loop_region_entry
 from sglang.kernels.ops.gemm import (
@@ -47,6 +48,7 @@ _ARCHS = {
     "sm100": (_cuda_arch(10, 0), (10, 0)),
     "sm120": (_cuda_arch(12, 0), (12, 0)),
     "sm121": (_cuda_arch(12, 1), (12, 1)),
+    "sm122": (_cuda_arch(12, 2), (12, 2)),
     "sm130": (_cuda_arch(13, 0), (13, 0)),
     "gfx950": (_hip_arch("gfx950"), (9, 5)),
     "cpu": (DeviceArch(), None),
@@ -160,6 +162,27 @@ def test_inkling2_low_m_moe_is_family_12_only(fake_arch, arch, expected):
         device=torch.device("cuda"),
     )
     assert usable is expected
+
+
+@pytest.mark.parametrize(
+    "arch,expected",
+    [
+        ("sm90", False),
+        ("sm100", False),
+        ("sm120", True),
+        ("sm121", True),
+        ("sm122", False),
+        ("sm130", False),
+        ("gfx950", False),
+        ("cpu", False),
+    ],
+)
+def test_inkling2_rel_verify_mxfp8_is_sm120_sm121_only(fake_arch, arch, expected):
+    fake_arch(arch)
+    assert inkling2_rel_verify_mxfp8_sm120._is_supported_arch() is expected
+    if not expected:
+        with pytest.raises(RuntimeError, match="SM120 or SM121"):
+            inkling2_rel_verify_mxfp8_sm120._require_sm12x()
 
 
 class _FakeTensor:

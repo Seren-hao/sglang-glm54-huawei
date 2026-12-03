@@ -69,8 +69,8 @@ class TestHiSparsePoolMapping(CustomTestCase):
         anchors its own group, not the last cycle-0 anchor's."""
         from sglang.srt.managers.hisparse_coordinator import (
             _build_prefetch_groups,
-            _full_pool_layer_index,
             _in_pool_layer_order,
+            _resolve_pool_layer_index,
         )
 
         # 4 prelude, 4 loop x 2 cycles, 3 coda slots; slots 8-11 are the
@@ -83,7 +83,9 @@ class TestHiSparsePoolMapping(CustomTestCase):
             **{layer_id: (i, True) for i, layer_id in enumerate(window)},
         }
 
-        pool_layer_index = _full_pool_layer_index(pool)
+        pool_layer_index = _resolve_pool_layer_index(
+            kvcache=pool, device_pool=pool, callers_pass_model_layer_ids=True
+        )
         groups, _ = _build_prefetch_groups(
             _in_pool_layer_order([bool(x) for x in skips], pool_layer_index)
         )

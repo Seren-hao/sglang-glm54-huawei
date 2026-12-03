@@ -39,7 +39,7 @@ _is_xpu = is_xpu()
 _is_cpu_amx_available = cpu_has_amx_support()
 
 if _is_npu:
-    import torch_npu
+    from sgl_kernel_npu.operators import rope as npu_rope_ops
 
 if _is_xpu:
     try:
@@ -458,7 +458,7 @@ class MRotaryEmbedding(RotaryEmbedding):
             return self.forward_native(positions, query, key, fused_set_kv_buffer_arg)
         rotary_mode = "half" if self.is_neox_style else "interleave"
         mrope_section = [0, 0, 0]
-        query_out, key_out = torch_npu.npu_mrope(
+        query_out, key_out = npu_rope_ops.mrope(
             positions,
             query,
             key,
