@@ -742,9 +742,15 @@ class Envs:
     # kernels (glm_loop_fp8_sparse_decode, SM100 / SM103 / SM107) instead of the Triton
     # split-K; a JIT toolchain older than CUDA 13.0 keeps the split-K.
     SGLANG_ENABLE_GLM_LOOP_FUSED_FP8_DECODE = EnvBool(True)
+    # SM100, 64 heads: auto-select measured FP4 sparse decode shapes.
+    # Set 0 for the BF16 gather or 1 for direct FP4 reads on all supported rows.
+    SGLANG_ENABLE_GLM_LOOP_FUSED_FP4_DECODE = EnvBool(None)
+    # Use the FlashMLA block-16 FP4 kernel on SM100 when the wheel provides it.
+    SGLANG_ENABLE_GLM_LOOP_FLASHMLA_FP4_DECODE = EnvBool(False)
     # Auto-enable compact KV staging addresses on SM100 at 64 heads per rank.
     # Set 0 to use remapped indices, or 1 to opt in on other SM10x configurations.
     SGLANG_ENABLE_GLM_LOOP_COMPACT_KV_DECODE = EnvBool(None)
+    SGLANG_OPT_GLM_LOOP_SINGLE_SPLIT_OUTPUT = EnvBool(True)
     # GLM LoopLM at 64 query heads per rank (DP attention) on an fp8 KV cache: run the
     # decode-phase sparse MLA of up to 32 rows, both banks of a later cycle in one
     # launch and one softmax, on the tcgen05 kernel glm_loop_fp8_dual_bank_decode_h64
@@ -1139,7 +1145,8 @@ class Envs:
     # every layer whose shape, activation (SiTU, or SwiGLU with a limit) and MXFP8
     # activations they cover; anything else runs flashinfer.
     SGLANG_USE_CUDA_MXFP4_DECODE_MOE = EnvBool(False)
-    SGLANG_OPT_FP8_BLOCK_DECODE_MOE_SM_MARGIN = EnvInt(0)
+    # Native MXFP8 SwiGLU on SM100 with the GLM EP8 expert shape.
+    SGLANG_ENABLE_SM100_MXFP8_DECODE_MOE = EnvBool(True)
     # Under --moe-a2a-backend megamoe, run the CUDA-graph forwards of block-FP8 (fp8xfp8) experts with at most 32
     # tokens per rank on the expert-parallel block-FP8 decode MoE (kernels/ops/moe/ep_fp8_block_decode_moe.py) instead
     # of DeepGEMM MegaMoE; eager forwards (prefill) keep MegaMoE.
@@ -1468,9 +1475,6 @@ class Envs:
     # Cache BF16 expansions of Hopper group32 FP8 weights for larger GEMMs.
     # Disable to save the additional weight memory or allow online updates.
     SGLANG_OPT_HOPPER_BLOCK_FP8_BF16 = EnvBool(True)
-    # SM100 / SM103: block-FP8 linears that Triton would run under its default tiles go to the
-    # TMA + tcgen05 kernels that compute the same bits (ops/gemm/fp8_block_gemm_sm100).
-    SGLANG_OPT_SM100_BLOCK_FP8_GEMM = EnvBool(True)
     SGLANG_MOE_NVFP4_DISPATCH = EnvBool(False)
     SGLANG_NVFP4_CKPT_FP8_GEMM_IN_ATTN = EnvBool(False)
     SGLANG_NVFP4_CKPT_FP8_NEXTN_MOE = EnvBool(False)
@@ -1791,6 +1795,11 @@ class Envs:
     SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK = EnvInt(128)
     SGLANG_PPLX_NUM_MAX_DISPATCH_TOKENS_PER_RANK = EnvInt(128)
     SGLANG_ENABLE_MOE_DEFERRED_FINALIZE = EnvBool(True)
+    # Fuse large routed MXFP8 prefill finalization with the sharded shared add.
+    SGLANG_OPT_MXFP8_PREFILL_FINALIZE = EnvBool(True)
+    SGLANG_OPT_MXFP8_DECODE_FINALIZE_RS = EnvBool(True)
+    # Use the validated SM100 large-prefill TRT-LLM tactic when the cubin offers it.
+    SGLANG_OPT_MXFP8_PREFILL_TACTIC = EnvBool(True)
     # The [M*top_k, hidden] HBM round trip pays only at small M; 0 disables.
     # GLM-5.2 (H=6144): neutral at 192 on B300 TP8, crossover 192-223 on GB300 TP4.
     SGLANG_MOE_DEFERRED_FINALIZE_MAX_TOKENS = EnvInt(192)
@@ -1807,6 +1816,8 @@ class Envs:
     # standard dispatcher, and the triton MoE runner; falls back silently
     # otherwise.
     SGLANG_OPT_MOE_QUANT_ONCE = EnvBool(False)
+    # Gather the exact routed and shared MXFP8 operands for saturated EP8 prefill.
+    SGLANG_OPT_MXFP8_DP_GATHER = EnvBool(True)
 
     # ===================================================================
     # DeepGEMM Mega MoE
@@ -2984,6 +2995,9 @@ class _DeprecatedEnv:
 # descriptor, use EnvBoolWithAlias / EnvIntWithAlias instead. Once the
 # deprecation period ends, move the entry to REMOVED_ENVS.
 _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
+    "SGLANG_OPT_FP8_BLOCK_DECODE_MOE_SM_MARGIN": _DeprecatedEnv(
+        note="Block FP8 decode now uses the full SM grid."
+    ),
     "SGLANG_GRPC_WORKER_THREADS": _DeprecatedEnv(
         note="The Python gRPC bridge was removed; the Rust server sizes its own "
         "thread pools."

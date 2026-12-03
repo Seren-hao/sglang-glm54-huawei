@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import torch
 
 from sglang.kernels.ops.communication import sp_collective
@@ -88,3 +90,64 @@ def try_dp_reduce_scatter(group, output, source, sizes) -> bool:
         comm_key=group._dp_collective_key,
     )
     return True
+
+
+class Mxfp8FinalizeTarget(NamedTuple):
+    output: torch.Tensor
+    comm_key: str
+
+    def finalize(self, deferred, shared: torch.Tensor) -> torch.Tensor:
+        rows = deferred.gemm2_out
+        indices = deferred.expanded_idx_to_permuted_idx
+        weights = deferred.expert_weights
+        if not (
+            rows.dtype == shared.dtype == torch.bfloat16
+            and indices.dtype == torch.int32
+            and weights.dtype == torch.float32
+            and rows.shape[-1] == 6144
+            and shared.shape == (384, 6144)
+            and indices.numel() >= 384 * 8
+            and weights.numel() >= 384 * 8
+            and all(
+                t.device == self.output.device and t.is_contiguous()
+                for t in (rows, indices, weights, shared)
+            )
+        ):
+            # Restore the ordinary two-round partial. The FFN exit sees a
+            # different buffer and performs its original reduce-scatter.
+            from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+                finalize_flashinfer_trtllm_deferred_output,
+            )
+
+            return finalize_flashinfer_trtllm_deferred_output(deferred, None) + shared
+        from sglang.srt.utils.log_utils import print_info_once
+
+        print_info_once("Running fused MXFP8 decode finalize and DP reduce-scatter.")
+        sp_collective.mxfp8_finalize_reduce_scatter(
+            rows.view(-1, rows.shape[-1]),
+            indices.view(-1)[: 384 * 8],
+            weights.view(-1, 8)[:384],
+            shared,
+            self.output,
+            self.comm_key,
+        )
+        return self.output
+
+
+def prepare_mxfp8_finalize_target(group, source, sizes):
+    """Match the same equal-shard push decision as ordinary dp_reduce_scatterv."""
+    from sglang.srt.layers.dp_attention import (
+        get_local_dp_buffer,
+        get_local_dp_buffer_len,
+    )
+
+    if (
+        source.shape != (384, 6144)
+        or get_local_dp_buffer_len() != 48
+        or (sizes is not None and (len(sizes) != 8 or any(n != 48 for n in sizes)))
+    ):
+        return None
+    output = get_local_dp_buffer(group)
+    if _prepare(group, source, output, output, gather=False) is None:
+        return None
+    return Mxfp8FinalizeTarget(output, group._dp_collective_key)

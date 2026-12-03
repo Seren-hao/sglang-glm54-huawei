@@ -21,6 +21,28 @@ _SM12X = frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 9))})
 
 register_kernel(
     KernelSpec(
+        op="moe.gather_mxfp8_inputs",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.mxfp8_dp_gather:gather_mxfp8_inputs",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 0))}
+        ),
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="moe.rounded_finalize_add",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.moe_finalize_prefill:rounded_finalize_add",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 0))}
+        ),
+    )
+)
+
+register_kernel(
+    KernelSpec(
         op="moe.trtllm_fp8_block_scale_local_rows",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.moe.trtllm_local_rows:trtllm_fp8_block_scale_local_rows",

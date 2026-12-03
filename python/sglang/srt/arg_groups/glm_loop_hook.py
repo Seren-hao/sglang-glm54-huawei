@@ -3,7 +3,10 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
-from sglang.srt.arg_groups.model_override_base import resolving_view
+from sglang.srt.arg_groups.model_override_base import (
+    attention_backends_of,
+    resolving_view,
+)
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.runtime_context import get_platform
 
@@ -86,6 +89,10 @@ def validate_glm_loop_server_args(server_args: ServerArgs, hf_config) -> None:
             "loop region's boundaries",
         )
 
+    fp4 = cfg.kv_cache_dtype == "fp4_mx_block16"
+    if fp4:
+        _validate_fp4_kv(cfg, text_config, reject)
+
     if text_config.loop_cycles <= 1:
         return
     _validate_hybrid_swa(cfg, hf_config, reject)
@@ -136,12 +143,13 @@ def validate_glm_loop_server_args(server_args: ServerArgs, hf_config) -> None:
         and cfg.dsa_decode_backend in ("flashmla_sparse", "flashmla_kv")
     )
     if cfg.kv_cache_dtype not in ("bf16", "bfloat16") and not (
-        fp8_on_raw or fp8_packed
+        fp8_on_raw or fp8_packed or fp4
     ):
         reject(
             "--kv-cache-dtype",
             cfg.kv_cache_dtype,
-            "the dual-bank read takes bf16, or fp8_e4m3 with both "
+            "the dual-bank read takes bf16, fp4_mx_block16 on flashmla_sparse, "
+            "or fp8_e4m3 with both "
             "--dsa-prefill-backend and --dsa-decode-backend on one row layout: "
             "trtllm and prims_ts read unscaled fp8 rows, flashmla_sparse and "
             "a flashmla_kv decode the tile-scaled rows, and the two layouts "
@@ -177,17 +185,51 @@ def validate_glm_loop_server_args(server_args: ServerArgs, hf_config) -> None:
                 "--dsa-decode-backend flashmla_sparse",
             )
     if fp8_packed:
-        _validate_packed_fp8(cfg, reject, is_sm90=is_sm90)
+        _validate_packed_kv(cfg, reject, allow_prefill_cp=is_sm90)
 
 
-def _validate_packed_fp8(cfg, reject, *, is_sm90: bool = False) -> None:
-    """The tile-scaled fp8 rows flashmla_sparse dequantizes are read on the
+def _validate_fp4_kv(cfg, text_config, reject) -> None:
+    if (
+        attention_backends_of(cfg) != ("dsa", "dsa")
+        or cfg.dsa_prefill_backend != "flashmla_sparse"
+        or cfg.dsa_decode_backend != "flashmla_sparse"
+        or cfg.speculative_draft_attention_backend not in (None, "dsa")
+    ):
+        reject(
+            "--kv-cache-dtype",
+            cfg.kv_cache_dtype,
+            "the packed FP4 rows require DSA with flashmla_sparse for both "
+            "prefill and decode, including the draft worker",
+        )
+    if cfg.speculative_draft_kv_cache_dtype == "fp8_e5m2":
+        reject(
+            "--speculative-draft-kv-cache-dtype",
+            cfg.speculative_draft_kv_cache_dtype,
+            "flashmla_sparse has no E5M2 KV reader",
+        )
+    if (text_config.kv_lora_rank, text_config.qk_rope_head_dim) != (512, 64):
+        reject(
+            "--kv-cache-dtype",
+            cfg.kv_cache_dtype,
+            "the packed FP4 kernels require a 512-wide latent and 64-wide BF16 RoPE",
+        )
+    if cfg.enable_hierarchical_cache or cfg.enable_lmcache:
+        reject(
+            "--kv-cache-dtype",
+            cfg.kv_cache_dtype,
+            "the host KV pool does not preserve the packed DSA FP4 row layout",
+        )
+    _validate_packed_kv(cfg, reject)
+
+
+def _validate_packed_kv(cfg, reject, *, allow_prefill_cp: bool = False) -> None:
+    """The packed rows flashmla_sparse dequantizes are read on the
     static pool of one server; the paths that move or re-address rows are not
     wired to them."""
     for flag, value, requirement in (
         (
             "--enable-prefill-cp",
-            cfg.enable_prefill_cp and not (is_sm90 and cfg.cp_strategy == "interleave"),
+            cfg.enable_prefill_cp and not (allow_prefill_cp and cfg.cp_strategy == "interleave"),
             "a CP rank's ragged rows are not the batch's, which the "
             "dequantized banks index",
         ),
@@ -204,14 +246,14 @@ def _validate_packed_fp8(cfg, reject, *, is_sm90: bool = False) -> None:
         (
             "--disaggregation-mode",
             None if cfg.disaggregation_mode == "null" else cfg.disaggregation_mode,
-            "KV transfer is not validated for the tile-scaled fp8 window rows",
+            "KV transfer is not validated for these packed window rows",
         ),
     ):
         if value:
             reject(
                 flag,
                 value,
-                f"with --kv-cache-dtype fp8_e4m3 on flashmla_sparse: {requirement}",
+                f"with --kv-cache-dtype {cfg.kv_cache_dtype} on flashmla_sparse: {requirement}",
             )
 
 

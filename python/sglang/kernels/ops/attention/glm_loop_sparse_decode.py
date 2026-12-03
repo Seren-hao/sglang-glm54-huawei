@@ -11,7 +11,8 @@ Shapes (last dim contiguous):
           or [rows, >= H, 512] with its RoPE part in q_rope [rows, >= H, 64]
   kv_*:   [slots, 1, 576] bf16 or fp8 e4m3 at unit scale, V is the first 512 dims of a
           row; fp8 rows widen to bf16 exactly, so the query and the softmax weights stay
-          bf16 either way
+          bf16 either way. A packed DSA FP4 bank is uint8 [slots, 1, 416] with
+          a 256-byte E2M1 latent, 32 UE8M0 scales, and 64 BF16 RoPE values
   idx_*:  [rows, topk_*] int32 physical slots, -1 masked
   out:    [rows, H, 512] bf16
 
@@ -79,6 +80,53 @@ def _decode_config(rows: int, num_heads: int, device=None):
 
 
 @triton.jit
+def _load_dsa_fp4_latent(base, valid, group: tl.constexpr):
+    """Load 128 latent columns from the packed DSA row as a BF16 dot operand."""
+    byte = tl.arange(0, _G // 2)
+    packed = tl.load(
+        base + group * (_G // 2) + byte[None, :], mask=valid[:, None], other=0
+    )
+    # Each FP4 pair widens exactly to two IEEE half values on Blackwell.
+    half2 = tl.inline_asm_elementwise(
+        asm="""{
+            .reg .b8 b0, b1, b2, b3;
+            mov.b32 {b0, b1, b2, b3}, $4;
+            cvt.rn.f16x2.e2m1x2 $0, b0;
+            cvt.rn.f16x2.e2m1x2 $1, b1;
+            cvt.rn.f16x2.e2m1x2 $2, b2;
+            cvt.rn.f16x2.e2m1x2 $3, b3;
+        }""",
+        constraints="=r,=r,=r,=r,r",
+        args=[packed],
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=4,
+    )
+    exponent = tl.load(
+        base + 256 + group * (_G // 16) + (byte // 8)[None, :],
+        mask=valid[:, None],
+        other=0,
+    )
+    scale = (exponent.to(tl.uint32) << 23).to(tl.float32, bitcast=True)
+    even = half2.to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
+    odd = (half2 >> 16).to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
+    # Widen before scaling: UE8M0 covers exponents outside the FP16 range.
+    values = tl.interleave(
+        (even * scale).to(tl.bfloat16), (odd * scale).to(tl.bfloat16)
+    )
+    # Keep the BF16 attention kernel's MMA K packing and accumulation order.
+    # Without this barrier Triton traces the operand back to the FP4 byte load.
+    return tl.inline_asm_elementwise(
+        asm="mov.b16 $0, $1;",
+        constraints="=h,h",
+        args=[values],
+        dtype=tl.bfloat16,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit
 def _split_kernel(
     q_ptr,
     stride_qt,
@@ -107,6 +155,10 @@ def _split_kernel(
     BLOCK_H: tl.constexpr,
     BLOCK_K: tl.constexpr,
     COMPACT_KV: tl.constexpr,
+    DSA_FP4: tl.constexpr,
+    KV_STAGES: tl.constexpr,
+    OUT,
+    DIRECT_OUTPUT: tl.constexpr,
 ):
     """grid = (rows, head_blocks, SPLITS_A + SPLITS_B); one (row, head block, split),
     each split ``TILES_*`` tiles of ``BLOCK_K`` keys of its bank."""
@@ -150,7 +202,7 @@ def _split_kernel(
     acc3 = tl.zeros((BLOCK_H, _G), dtype=tl.float32)
 
     k_offs = tl.arange(0, BLOCK_K)
-    for j in tl.range(tile_start, tile_start + tiles, num_stages=3):
+    for j in tl.range(tile_start, tile_start + tiles, num_stages=KV_STAGES):
         key = j * BLOCK_K + k_offs
         slot = tl.load(idx_row + key)
         valid = slot >= 0
@@ -158,16 +210,30 @@ def _split_kernel(
             # The index supplies the mask. Dequantized rows follow query/key order.
             slot = t * keys_per_query + key
         kv_base = kv_ptr + tl.where(valid, slot, 0).to(tl.int64)[:, None] * stride_k
-        kv0 = tl.load(kv_base + g[None, :], mask=valid[:, None], other=0.0)
-        kv1 = tl.load(kv_base + (_G + g)[None, :], mask=valid[:, None], other=0.0)
-        kv2 = tl.load(kv_base + (2 * _G + g)[None, :], mask=valid[:, None], other=0.0)
-        kv3 = tl.load(kv_base + (3 * _G + g)[None, :], mask=valid[:, None], other=0.0)
-        kv_tail = tl.load(kv_base + (D_V + dt)[None, :], mask=valid[:, None], other=0.0)
-        kv0 = kv0.to(tl.bfloat16)
-        kv1 = kv1.to(tl.bfloat16)
-        kv2 = kv2.to(tl.bfloat16)
-        kv3 = kv3.to(tl.bfloat16)
-        kv_tail = kv_tail.to(tl.bfloat16)
+        if DSA_FP4:
+            kv0 = _load_dsa_fp4_latent(kv_base, valid, 0)
+            kv1 = _load_dsa_fp4_latent(kv_base, valid, 1)
+            kv2 = _load_dsa_fp4_latent(kv_base, valid, 2)
+            kv3 = _load_dsa_fp4_latent(kv_base, valid, 3)
+            rope_base = (kv_base + 288).to(tl.pointer_type(tl.bfloat16))
+            kv_tail = tl.load(rope_base + dt[None, :], mask=valid[:, None], other=0.0)
+        else:
+            kv0 = tl.load(kv_base + g[None, :], mask=valid[:, None], other=0.0)
+            kv1 = tl.load(kv_base + (_G + g)[None, :], mask=valid[:, None], other=0.0)
+            kv2 = tl.load(
+                kv_base + (2 * _G + g)[None, :], mask=valid[:, None], other=0.0
+            )
+            kv3 = tl.load(
+                kv_base + (3 * _G + g)[None, :], mask=valid[:, None], other=0.0
+            )
+            kv_tail = tl.load(
+                kv_base + (D_V + dt)[None, :], mask=valid[:, None], other=0.0
+            )
+            kv0 = kv0.to(tl.bfloat16)
+            kv1 = kv1.to(tl.bfloat16)
+            kv2 = kv2.to(tl.bfloat16)
+            kv3 = kv3.to(tl.bfloat16)
+            kv_tail = kv_tail.to(tl.bfloat16)
 
         scores = tl.dot(q0, tl.trans(kv0))
         scores += tl.dot(q1, tl.trans(kv1))
@@ -189,10 +255,16 @@ def _split_kernel(
 
     has_data = l_i > 0.0
     inv = 1.0 / tl.where(has_data, l_i, 1.0)
-    lse = tl.where(has_data, tl.log2(tl.where(has_data, l_i, 1.0)) + m_i, _NEG_LARGE)
-    row = (t * SPLITS + s) * (tl.num_programs(1) * BLOCK_H) + h_offs
-    tl.store(lse_ws_ptr + row, lse)
-    acc_row = acc_ws_ptr + row[:, None] * D_V
+    if DIRECT_OUTPUT:
+        # With one split the reduce has a single weight of one.
+        acc_row = OUT + (t * H + h_offs[:, None]) * D_V
+    else:
+        lse = tl.where(
+            has_data, tl.log2(tl.where(has_data, l_i, 1.0)) + m_i, _NEG_LARGE
+        )
+        row = (t * SPLITS + s) * (tl.num_programs(1) * BLOCK_H) + h_offs
+        tl.store(lse_ws_ptr + row, lse)
+        acc_row = acc_ws_ptr + row[:, None] * D_V
     tl.store(acc_row + g[None, :], acc0 * inv[:, None])
     tl.store(acc_row + (_G + g)[None, :], acc1 * inv[:, None])
     tl.store(acc_row + (2 * _G + g)[None, :], acc2 * inv[:, None])
@@ -284,6 +356,9 @@ def _slot_stride(kv: torch.Tensor) -> int:
         f"GLM LoopLM sparse decode reads [slots, (1,) {kv.shape[-1]}] rows of "
         f"contiguous values; got shape {tuple(kv.shape)}, stride {kv.stride()}"
     )
+    if kv.dtype == torch.uint8:
+        # The RoPE suffix in each packed FP4 row is read through a BF16 pointer.
+        assert kv.storage_offset() % 2 == 0 and kv.stride(0) % 2 == 0
     return kv.stride(0)
 
 
@@ -302,13 +377,15 @@ def sparse_mla_decode(
     q_rope: Optional[torch.Tensor] = None,
     fused_fp8: bool = False,
     compact_kv: bool = False,
+    enable_single_split_output: bool = False,
 ) -> torch.Tensor:
     """``[rows, num_heads, d_v]`` bf16: one softmax over bank a (and bank b).
 
     ``fused_fp8`` runs an fp8 KV cache on the fused CUDA kernels
     (``glm_loop_fp8_sparse_decode``) where they apply; the split-K below serves the rest.
     With ``compact_kv``, the BF16 KV banks contain one row per index in query/key
-    order; the original indices still mark masked keys.
+    order; the original indices still mark masked keys. Packed DSA FP4 uses physical
+    indices and converts the selected rows inside the attention kernel on Blackwell.
     """
     if q_rope is None:
         q_rope = q[..., d_v:]
@@ -329,10 +406,14 @@ def sparse_mla_decode(
     rows = q.shape[0]
     assert q.dtype == q_rope.dtype == torch.bfloat16
     assert q.stride(-1) == 1 and q_rope.stride(-1) == 1
-    assert kv_a.dtype in (torch.bfloat16, torch.float8_e4m3fn), kv_a.dtype
+    dsa_fp4 = kv_a.dtype == torch.uint8
+    assert dsa_fp4 or kv_a.dtype in (torch.bfloat16, torch.float8_e4m3fn), kv_a.dtype
     assert kv_b is None or kv_b.dtype == kv_a.dtype
     d_tail = q_rope.shape[-1]
-    assert d_v == 512 and d_tail == 64 and kv_a.shape[-1] == d_v + d_tail
+    assert d_v == 512 and d_tail == 64
+    kv_width = 416 if dsa_fp4 else d_v + d_tail
+    assert kv_a.shape[-1] == kv_width
+    assert kv_b is None or kv_b.shape[-1] == kv_width
     assert idx_a.dtype == torch.int32 and idx_a.stride(-1) == 1
     if compact_kv:
         assert kv_a.dtype == torch.bfloat16 and kv_a.shape[0] == idx_a.numel()
@@ -350,12 +431,29 @@ def sparse_mla_decode(
         assert (topk_b // _BLOCK_K) % splits_b == 0
     assert (topk_a // _BLOCK_K) % splits_a == 0
     splits = splits_a + splits_b
+    # Keep the reference's key partitions while tuning the FP4 loads on SM100.
+    kv_stages = 3
+    if dsa_fp4 and num_heads == 64:
+        if rows in (4, 12, 16):
+            kv_stages = 1
+        elif rows == 42 and splits == 1 and enable_single_split_output:
+            block_h = 32
+            head_blocks = triton.cdiv(num_heads, block_h)
     h_pad = head_blocks * block_h
     entries = rows * splits * h_pad
-    lse_ws, acc_ws = workspace.take(entries=entries, d_v=d_v, device=q.device)
     out = torch.empty((rows, num_heads, d_v), dtype=torch.bfloat16, device=q.device)
     if rows == 0:
         return out
+    direct_output = (
+        enable_single_split_output
+        and splits == 1
+        and valid_rows is None
+        and h_pad == num_heads
+    )
+    if direct_output:
+        lse_ws = acc_ws = out
+    else:
+        lse_ws, acc_ws = workspace.take(entries=entries, d_v=d_v, device=q.device)
     kv_b_arg = kv_a if kv_b is None else kv_b
     idx_b_arg = idx_a if idx_b is None else idx_b
     _split_kernel[(rows, head_blocks, splits)](
@@ -386,9 +484,15 @@ def sparse_mla_decode(
         BLOCK_H=block_h,
         BLOCK_K=_BLOCK_K,
         COMPACT_KV=compact_kv,
+        DSA_FP4=dsa_fp4,
+        KV_STAGES=kv_stages,
+        OUT=out,
+        DIRECT_OUTPUT=direct_output,
         num_warps=num_warps,
         num_stages=2,
     )
+    if direct_output:
+        return out
     d_chunk = 128
     _reduce_kernel[(rows, num_heads, d_v // d_chunk)](
         lse_ws,

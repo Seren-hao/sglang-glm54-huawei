@@ -201,13 +201,11 @@ chunks into one output allocation, so this configuration can retain the default
 384 MiB FlashInfer attention workspace. The FP32 LM head keeps the final logits
 in FP32 through the DP gather.
 
-On SM100 and SM103 with FlashInfer 0.7.3 or 0.7.4, block-FP8 SwiGLU MoE uses local expert
-rows for activation batches of at least 1024 tokens when EP is enabled. This
-keeps the checkpoint weights, routing and FP8 arithmetic unchanged. The first
-launch on a machine compiles a separate cached JIT module while the model
-loads, which takes several minutes and needs `nvcc`. Set
-`SGLANG_ENABLE_TRTLLM_MOE_LOCAL_ROWS=0` to serve on the standard FlashInfer
-implementation instead.
+On SM100 and SM103 with FlashInfer 0.7.3, block-FP8 SwiGLU MoE uses local expert
+rows for activation batches of at least 1024 tokens when EP is enabled. The
+first use compiles a separate cached JIT module. Set
+`SGLANG_ENABLE_TRTLLM_MOE_LOCAL_ROWS=0` to use the standard FlashInfer
+implementation.
 
 On SM100 the routed experts also run as MXFP8 when they are expert-parallel, as
 in every layout on this page: their 128x128 block-FP8 weights are requantized as

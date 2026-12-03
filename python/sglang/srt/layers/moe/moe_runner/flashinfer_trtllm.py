@@ -43,11 +43,6 @@ from sglang.srt.layers.moe.moe_runner.base import (
     register_fused_func,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
-from sglang.srt.model_executor.forward_context import (
-    get_forward_context,
-    has_forward_context,
-)
-from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
     get_context,
     get_disagg,
@@ -1412,19 +1407,54 @@ def _try_cuda_fp8_block_decode_moe(
     quant_info: FlashInferTrtllmFp8MoeQuantInfo,
     runner_config: MoeRunnerConfig,
 ) -> Optional[FlashInferTrtllmDeferredFinalizeOutput]:
-    """A routed deferred-finalize call of block-FP8 experts (fp32 scales per
-    128 x 128) on the CUDA decode kernels (--moe-runner-backend
-    flashinfer_trtllm_fp8_block_decode),
-    or None when they do not cover it."""
-    from sglang.srt.layers.moe.utils import get_moe_runner_backend
+    """Return deferred local expert rows on a supported CUDA decode layout.
 
-    if not get_moe_runner_backend().is_flashinfer_trtllm_fp8_block_decode():
+    The explicit block-FP8 backend uses its native layout. On SM100 the standard
+    backend can also use the small-M MXFP8 specialization for compatible shapes.
+    """
+    from sglang.srt.layers.moe.utils import MoeRunnerBackend, get_moe_runner_backend
+
+    backend = get_moe_runner_backend()
+    native_mx = (
+        backend == MoeRunnerBackend.FLASHINFER_TRTLLM
+        and quant_info.use_mxfp8
+        and envs.SGLANG_ENABLE_SM100_MXFP8_DECODE_MOE.get()
+        and quant_info.global_num_experts == 256
+        and quant_info.local_num_experts == 32
+        and quant_info.intermediate_size == 2048
+        and hidden_states.shape[1] == 6144
+        and 16 <= hidden_states.shape[0] <= 96
+        and hidden_states.dtype == torch.bfloat16
+        and hidden_states.is_contiguous()
+        and current_arch().is_sm(10, 0)
+        and quant_info.gemm1_alpha is None
+        and quant_info.gemm1_beta is None
+        and quant_info.gemm1_clamp_limit is None
+        and runner_config.gemm1_clamp_limit is None
+        and runner_config.swiglu_limit is None
+    )
+    if not native_mx and not backend.is_flashinfer_trtllm_fp8_block_decode():
         return None
+    if native_mx:
+        import flashinfer
+        from flashinfer.autotuner import AutoTuner
+
+        if (
+            Version(flashinfer.__version__) != Version("0.7.4")
+            or AutoTuner.get().is_tuning_mode
+        ):
+            return None
+
     routing = _get_routing_for_flashinfer_routed(topk_output, promote_half_scores=True)
     packed = not isinstance(routing, tuple)
     ids = routing if packed else routing[0]
     num_tokens, hidden = hidden_states.shape
-    trtllm_layout = getattr(quant_info.w13_weight, "mxfp8_trtllm_layout", False)
+    if native_mx and (packed or ids.shape[1] != 8 or ids.data_ptr() % 16):
+        return None
+    # The ordinary MXFP8 path always supplies shuffled TRT-LLM weights.
+    trtllm_layout = native_mx or getattr(
+        quant_info.w13_weight, "mxfp8_trtllm_layout", False
+    )
     mismatch = None
     if quant_info.weight_block_k != (32 if trtllm_layout else 128):
         mismatch = f"weight block {quant_info.weight_block_k}"
@@ -1453,21 +1483,13 @@ def _try_cuda_fp8_block_decode_moe(
         return None
     if num_tokens > fp8_block_decode_moe.MAX_TOKENS:
         return None
+    if native_mx:
+        print_info_once(
+            "Using SM100 fused MXFP8 decode MoE for 16-96 rows, 32 local experts."
+        )
     limit = runner_config.gemm1_clamp_limit
     if limit is None:
         limit = runner_config.swiglu_limit
-    sm_margin = (
-        envs.SGLANG_OPT_FP8_BLOCK_DECODE_MOE_SM_MARGIN.get()
-        if num_tokens <= 4
-        and has_forward_context()
-        and get_forward_context().forward_mode
-        in (
-            ForwardMode.DECODE,
-            ForwardMode.TARGET_VERIFY,
-            ForwardMode.DRAFT_EXTEND_V2,
-        )
-        else 0
-    )
     shared_mxfp8 = _deferred_finalize_shared_mxfp8.get()
     if shared_mxfp8 is not None and trtllm_layout and limit is None:
         sh_w13, sh_w13_scale, sh_w2, sh_w2_scale = shared_mxfp8
@@ -1486,7 +1508,6 @@ def _try_cuda_fp8_block_decode_moe(
                 swiglu_limit=limit,
                 expert_offset=quant_info.local_expert_offset,
                 packed=packed,
-                sm_margin=sm_margin,
             )
         )
     else:
@@ -1504,7 +1525,7 @@ def _try_cuda_fp8_block_decode_moe(
                 packed=packed,
                 sm_domain=getattr(quant_info.w13_weight, "fp8_block_sm_domain", None),
                 mx=trtllm_layout,
-                sm_margin=sm_margin,
+                flashinfer_quant=native_mx,
             )
         )
     if shared_output is not None:
@@ -1606,18 +1627,6 @@ def _try_cuda_fp8_block_decode_moe_fused_router(
         if topk_config.routed_scaling_factor is None
         else float(topk_config.routed_scaling_factor)
     )
-    sm_margin = (
-        envs.SGLANG_OPT_FP8_BLOCK_DECODE_MOE_SM_MARGIN.get()
-        if num_tokens <= 4
-        and has_forward_context()
-        and get_forward_context().forward_mode
-        in (
-            ForwardMode.DECODE,
-            ForwardMode.TARGET_VERIFY,
-            ForwardMode.DRAFT_EXTEND_V2,
-        )
-        else 0
-    )
     if shared_mxfp8 is not None and trtllm_layout and limit is None:
         sh_w13, sh_w13_scale, sh_w2, sh_w2_scale = shared_mxfp8
         if is_packed_ka:
@@ -1639,7 +1648,6 @@ def _try_cuda_fp8_block_decode_moe_fused_router(
                     apply_scale=bool(topk_config.apply_routed_scaling_factor_on_output),
                     swiglu_limit=limit,
                     expert_offset=quant_info.local_expert_offset,
-                    sm_margin=sm_margin,
                 )
             )
         else:
@@ -1662,7 +1670,6 @@ def _try_cuda_fp8_block_decode_moe_fused_router(
                     apply_scale=bool(topk_config.apply_routed_scaling_factor_on_output),
                     swiglu_limit=limit,
                     expert_offset=quant_info.local_expert_offset,
-                    sm_margin=sm_margin,
                 )
             )
     else:
@@ -1684,7 +1691,6 @@ def _try_cuda_fp8_block_decode_moe_fused_router(
                 expert_offset=quant_info.local_expert_offset,
                 sm_domain=getattr(quant_info.w13_weight, "fp8_block_sm_domain", None),
                 mx=trtllm_layout,
-                sm_margin=sm_margin,
             )
         )
     if shared_output is not None:
@@ -1700,6 +1706,97 @@ def _try_cuda_fp8_block_decode_moe_fused_router(
         expert_weights=topk_weights,
         expanded_idx_to_permuted_idx=expanded_idx,
         top_k=topk_config.top_k,
+    )
+
+
+# The runner holds no activation or weight tensors. Cache the cubin capability
+# check once per device; the caller restricts it to one exact MoE shape.
+_sm100_large_mxfp8_runners = {}
+
+
+def _try_large_mxfp8_prefill(kwargs):
+    import flashinfer
+
+    from sglang.srt.layers.moe.utils import MoeRunnerBackend, get_moe_runner_backend
+
+    x = kwargs["hidden_states"]
+    if not (
+        envs.SGLANG_OPT_MXFP8_PREFILL_TACTIC.get()
+        and get_moe_runner_backend() == MoeRunnerBackend.FLASHINFER_TRTLLM
+        and Version(flashinfer.__version__) == Version("0.7.4")
+        and torch.cuda.get_device_capability(x.device) == (10, 0)
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+
+    from flashinfer.autotuner import AutoTuner
+    from flashinfer.fused_moe.backends.trtllm import MoERunner
+    from flashinfer.fused_moe.core import get_trtllm_moe_sm100_module
+    from flashinfer.fused_moe.shared.inputs import MoeRunnerInputs
+    from flashinfer.tllm_enums import (
+        ActivationType,
+        DtypeTrtllmGen,
+        RoutingInputMode,
+        WeightLayout,
+    )
+
+    routing = kwargs["topk_ids"]
+    if not (
+        isinstance(routing, tuple)
+        and routing[0].dtype == torch.int32
+        and routing[1].dtype == torch.float32
+        and kwargs["top_k"] == 8
+        and kwargs["num_experts"] == 256
+        and kwargs["local_num_experts"] == 32
+        and kwargs["intermediate_size"] == 2048
+        and kwargs.get("activation_type", ActivationType.Swiglu)
+        == ActivationType.Swiglu
+        and kwargs["gemm1_alpha"] is None
+        and kwargs["gemm1_beta"] is None
+        and kwargs["gemm1_clamp_limit"] is None
+        and not kwargs["enable_pdl"]
+        and not AutoTuner.get().is_tuning_mode
+    ):
+        return None
+
+    inputs = MoeRunnerInputs(
+        output=x.new_empty((x.shape[0], 0), dtype=torch.bfloat16),
+        routing_logits=None,
+        topk_ids=routing[0],
+        expert_weights=routing[1],
+        hidden_states=x,
+        hidden_states_scale=kwargs["hidden_states_scale"],
+        gemm1_lora_delta=None,
+        per_token_scale=None,
+    ).to_list()
+    tactic = (256, 1)
+    if x.device not in _sm100_large_mxfp8_runners:
+        runner = MoERunner(
+            get_trtllm_moe_sm100_module().moe_op,
+            top_k=kwargs["top_k"],
+            num_local_experts=kwargs["local_num_experts"],
+            dtype_act=DtypeTrtllmGen.MxE4m3,
+            dtype_weights=DtypeTrtllmGen.MxE4m3,
+            fp8_quantization_type=kwargs["fp8_quantization_type"],
+            hidden_size=x.shape[1],
+            intermediate_size=kwargs["intermediate_size"],
+            use_shuffled_weight=True,
+            num_experts=kwargs["num_experts"],
+        )
+        legal = any(tuple(t) == tactic for t in runner.get_valid_tactics(inputs, None))
+        _sm100_large_mxfp8_runners[x.device] = runner if legal else None
+        print_info_once(
+            f"MXFP8 prefill M=65536: using {'tactic (256, 1)' if legal else 'FlashInfer default (tactic unavailable)'}."
+        )
+    runner = _sm100_large_mxfp8_runners[x.device]
+    if runner is None:
+        return None
+    return runner.forward(
+        inputs,
+        tactic=list(tactic),
+        routing_input_mode=RoutingInputMode.UnpackedPrecomputed,
+        weight_layout=WeightLayout.MajorK,
+        **kwargs,
     )
 
 
@@ -1896,10 +1993,17 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
                     deferred_kwargs["activation_type"] = ActivationType(
                         quant_info.activation_type
                     )
-                output = _make_deferred_finalize_output(
-                    trtllm_fp8_block_scale_routed_moe(**deferred_kwargs),
-                    top_k=routed_top_k,
-                )
+                result = None
+                if (
+                    a_q.shape == (65536, 6144)
+                    and materialized_topk
+                    and quant_info.use_mxfp8
+                    and not torch.compiler.is_compiling()
+                ):
+                    result = _try_large_mxfp8_prefill(deferred_kwargs)
+                if result is None:
+                    result = trtllm_fp8_block_scale_routed_moe(**deferred_kwargs)
+                output = _make_deferred_finalize_output(result, top_k=routed_top_k)
             else:
                 trtllm_fp8_block_scale_routed_moe_out_wrapper(
                     **routed_kwargs,

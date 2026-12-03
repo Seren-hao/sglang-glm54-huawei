@@ -192,6 +192,34 @@ def unregister_comm(key: str) -> None:
     _NAMED_COMMS.pop(key, None)
 
 
+@cache_once
+def _jit_mxfp8_finalize_module():
+    return load_jit(
+        "mxfp8_finalize_reduce_scatter",
+        cuda_files=["moe/moe_finalize_dp_reduce_scatter.cuh"],
+        cuda_wrappers=[("run", "mxfp8_dp_finalize::run")],
+    )
+
+
+@register_custom_op(mutates_args=["output"])
+def mxfp8_finalize_reduce_scatter(
+    rows: torch.Tensor,
+    indices: torch.Tensor,
+    weights: torch.Tensor,
+    shared: torch.Tensor,
+    output: torch.Tensor,
+    comm_key: str,
+) -> None:
+    _jit_mxfp8_finalize_module().run(
+        _NAMED_COMMS[comm_key].get(8),
+        rows,
+        indices.view(-1),
+        weights,
+        shared.view(-1),
+        output.view(-1),
+    )
+
+
 @register_custom_op(mutates_args=["output"])
 def _reduce_scatter_res_op(
     world_size: int,

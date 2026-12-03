@@ -29,7 +29,6 @@ pytestmark = pytest.mark.skipif(
         (2048, 224, "single", True, 512, 256),
         (2048, 224, "logits", True, 512, 256),
         (8192, 224, "unpacked", False, 6144, 2048),
-        (2048, 0, "ep1", False, 6144, 256),
     ],
 )
 def test_local_rows_preserves_native_output(
@@ -46,10 +45,7 @@ def test_local_rows_preserves_native_output(
         get_trtllm_moe_sm100_module,
     )
 
-    local_num_experts = 256 if routing == "ep1" else 32
-    kwargs = make_fp8_moe_inputs(
-        rows, hidden, intermediate, offset, local_num_experts=local_num_experts
-    )
+    kwargs = make_fp8_moe_inputs(rows, hidden, intermediate, offset)
     kwargs["enable_pdl"] = pdl
     ids, weights = kwargs["topk_ids"]
     outside = 0 if offset else 224

@@ -576,6 +576,12 @@ def _dsa_kv_cache_dtype_default(view: Any) -> dict:
         )
     if kv_cache_dtype == "bf16":
         kv_cache_dtype = "bfloat16"
+    # GLM LoopLM's sparse backend unpacks its FP4 latent with a BF16 RoPE tail.
+    if kv_cache_dtype == "fp4_mx_block16":
+        from sglang.srt.configs.glm_loop import is_glm_loop_config
+
+        if is_glm_loop_config(hf_config) and get_platform().is_cuda:
+            return {}
     assert kv_cache_dtype in [
         "bfloat16",
         "fp8_e4m3",
@@ -954,10 +960,7 @@ def _is_glm_loop_ep1_mxfp8_decode_default(
     quant_cfg: Any,
     view: Any,
 ) -> bool:
-    if model_arch != "GlmLoopForConditionalGeneration" or quantization not in (
-        "fp8",
-        "mxfp8",
-    ):
+    if model_arch != "GlmLoopForConditionalGeneration" or quantization != "mxfp8":
         return False
     if getattr(view, "tp_size", 1) <= 1 or getattr(view, "ep_size", 1) != 1:
         return False
@@ -965,13 +968,9 @@ def _is_glm_loop_ep1_mxfp8_decode_default(
     if not isinstance(raw_cfg, dict):
         return False
     block_size = raw_cfg.get("weight_block_size")
-    if quantization == "mxfp8":
-        return block_size is None or (
-            isinstance(block_size, (list, tuple)) and list(block_size) == [1, 32]
-        )
-    if envs.SGLANG_OPT_TRTLLM_MOE_BLOCK_FP8_AS_MXFP8.get() is False:
-        return False
-    return isinstance(block_size, (list, tuple)) and list(block_size) == [128, 128]
+    return block_size is None or (
+        isinstance(block_size, (list, tuple)) and list(block_size) == [1, 32]
+    )
 
 
 @register_post_process

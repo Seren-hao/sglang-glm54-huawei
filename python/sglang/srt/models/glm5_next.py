@@ -111,6 +111,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     PPProxyTensors,
 )
+from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     sharded_weight_loader,
@@ -131,6 +132,7 @@ from sglang.srt.models.deepseek_common.utils import (
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.deepseek_v2 import DeepseekV2MLP as Glm5NextMLP
 from sglang.srt.models.deepseek_v2 import DeepseekV2MoE as Glm5NextMoE
+from sglang.srt.models.deepseek_v2 import GatheredMxfp8MoEInput
 from sglang.srt.models.glm4v import glm4v_vision_reduces_over_attn_tp
 from sglang.srt.models.glm_ocr import (
     GlmOcrRMSNorm,
@@ -1192,7 +1194,25 @@ class Glm5NextDecoderLayer(nn.Module):
             get_attn_tp_context().clear_attn_inputs()
 
             hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-            hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+            if (
+                not sp_active
+                and self.is_layer_sparse
+                and not self.config.mhc
+                and not torch.compiler.is_compiling()
+                and self.mlp.supports_mxfp8_dp_gather
+            ):
+                hidden_states = self.ffn_boundary.prepare(
+                    hidden_states,
+                    forward_batch,
+                    dp_operand_gather=self.mlp.gather_prefill_operand,
+                )
+            else:
+                hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+
+        if isinstance(hidden_states, GatheredMxfp8MoEInput):
+            with self.ffn_boundary.exit(forward_batch) as ffn_exit:
+                hidden_states = self.mlp.forward_gathered_mxfp8(hidden_states)
+            return ffn_exit.finish(hidden_states), topk_indices
 
         if isinstance(self.mlp, Glm5NextMLP):
             gemm_output_zero_allocator = None
@@ -1227,10 +1247,26 @@ class Glm5NextDecoderLayer(nn.Module):
             _mlp_ctx = nullcontext()
 
         with self.ffn_boundary.exit(forward_batch) as ffn_exit, _mlp_ctx:
+            extra = {}
+            if (
+                self.is_layer_sparse
+                and not self.is_nextn
+                and not self.config.mhc
+                and hidden_states.shape[0] == 384
+                and forward_batch.forward_mode.is_target_verify()
+                and not torch.compiler.is_compiling()
+                and not forward_batch.can_run_tbo
+                and not is_batch_invariant_mode_enabled()
+                and self.mlp.supports_mxfp8_dp_finalize
+                and get_is_capture_mode()
+            ):
+                target = ffn_exit.prepare_mxfp8_finalize_scatter(
+                    hidden_states, forward_batch
+                )
+                if target is not None:
+                    extra["dp_finalize_target"] = target
             hidden_states = self.mlp(
-                hidden_states,
-                forward_batch,
-                gemm_output_zero_allocator,
+                hidden_states, forward_batch, gemm_output_zero_allocator, **extra
             )
         hidden_states = ffn_exit.finish(hidden_states)
 

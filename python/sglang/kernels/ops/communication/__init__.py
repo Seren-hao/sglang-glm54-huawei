@@ -55,6 +55,18 @@ for _mod, _fns in (
 del _mod, _fns, _fn
 
 
+register_kernel(
+    KernelSpec(
+        op="communication.mxfp8_finalize_reduce_scatter",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.communication.sp_collective:mxfp8_finalize_reduce_scatter",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 0))}
+        ),
+    )
+)
+
+
 # Kernels introduced with Kimi-K3, inventoried by logical operator group.
 for _mod, _fn in [
     ("gemm_ag", "gemm_ag_up_proj"),

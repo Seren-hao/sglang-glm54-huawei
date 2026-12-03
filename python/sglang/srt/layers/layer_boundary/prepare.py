@@ -190,6 +190,7 @@ def _reduce_update_read_dp_gather(
     cache=None,
     gathers_residual: bool,
     reduces_attention_tp: bool,
+    gather_operand=dp_gather,
     places_cp_shards: bool = False,
     group: SumGroup = SumGroup.ATTN_TP,
     read: ResidualReadout = NORM_READOUT,
@@ -223,7 +224,7 @@ def _reduce_update_read_dp_gather(
         )
     cp_shard_counts = _cp_shard_token_rows(forward_batch) if places_cp_shards else None
     return (
-        dp_gather(hidden_states, forward_batch, cp_shard_counts),
+        gather_operand(hidden_states, forward_batch, cp_shard_counts),
         residual,
     )
 
@@ -311,6 +312,7 @@ def _run_entry(
     written: bool = False,
     update: ResidualUpdate = PLAIN_ADD,
     read_context=None,
+    dp_operand_gather=None,
     **call,
 ):
     """A boundary's half into a stage: complete what the value carries, a sum
@@ -411,6 +413,12 @@ def _run_entry(
                 hidden_states = complete_owed(owed)
             else:
                 hidden_states = owed.partial
+    if (
+        dp_operand_gather is not None
+        and isinstance(step, partial)
+        and step.func is _reduce_update_read_dp_gather
+    ):
+        call["gather_operand"] = dp_operand_gather
     if bind is not None:
         call["read"] = read
     return step(hidden_states, residual, forward_batch, norm, update=update, **call)

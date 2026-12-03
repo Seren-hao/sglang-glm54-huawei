@@ -7,10 +7,6 @@ import torch
 
 from sglang.kernels.jit.utils import cache_once
 
-# FlashInfer releases whose DeepSeek activation kernel the local-row kernel mirrors;
-# compare the two kernels line for line before adding one.
-SUPPORTED_FLASHINFER_VERSIONS = ("0.7.3", "0.7.4")
-
 
 @cache_once
 def _local_rows_module():
@@ -22,11 +18,8 @@ def _local_rows_module():
     from flashinfer.jit.fused_moe import trtllm_gen_fused_moe_build_inputs
     from flashinfer.jit.utils import write_if_different
 
-    if flashinfer.__version__ not in SUPPORTED_FLASHINFER_VERSIONS:
-        raise RuntimeError(
-            "TRTLLM local-row MoE requires FlashInfer "
-            f"{' or '.join(SUPPORTED_FLASHINFER_VERSIONS)}"
-        )
+    if flashinfer.__version__ != "0.7.3":
+        raise RuntimeError("TRTLLM local-row MoE requires FlashInfer 0.7.3")
     if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
         raise RuntimeError("TRTLLM local-row MoE requires SM100 or SM103")
 
@@ -42,15 +35,11 @@ def _local_rows_module():
 
     LAUNCH_ACTIVATION(data, activationDeepSeekKernel, numTokensPerCta, grid,
                       DEEP_SEEK_ACTIVATION_NUM_THREADS_PER_CTA, 0, stream);"""
-    replacement = """    int const localGridY = std::max(
-        1,
-        std::min(
-            8192,
-            (data.numTokens * data.topK + ::sglang::kLocalRowsActSubwarps - 1) /
-                ::sglang::kLocalRowsActSubwarps));
+    replacement = """    int const localGridY =
+        std::min(8192, (data.numTokens * data.topK + numTokensPerCta - 1) / numTokensPerCta);
     const dim3 grid(gridSizeX, localGridY, 1);
-    LAUNCH_ACTIVATION(data, ::sglang::activationDeepSeekLocalRowsKernel, 1,
-                      grid, ::sglang::kLocalRowsActThreads, 0, stream);"""
+    LAUNCH_ACTIVATION(data, ::sglang::activationDeepSeekLocalRowsKernel, numTokensPerCta,
+                      grid, DEEP_SEEK_ACTIVATION_NUM_THREADS_PER_CTA, 0, stream);"""
     entry = "void run(Data const& data, void* stream) {"
     if source.count(launch) != 1 or source.count(entry) != 4:
         raise RuntimeError("Unsupported FlashInfer TRTLLM activation source layout")
@@ -75,11 +64,6 @@ def _local_rows_module():
         extra_include_paths=include_paths,
     )
     return _build_trtllm_moe_namespace(spec)
-
-
-def prewarm_local_rows() -> None:
-    """Build and load the module before the server accepts requests."""
-    _local_rows_module()
 
 
 def trtllm_fp8_block_scale_local_rows(
@@ -115,7 +99,7 @@ def trtllm_fp8_block_scale_local_rows(
 ) -> None:
     """Finalized block-FP8 MoE with activation work over local permuted rows.
 
-    Uses the installed FlashInfer's routing, GEMMs, scales and finalize unchanged. The
+    Uses FlashInfer 0.7.3's routing, GEMMs, scales and finalize unchanged. The
     output is BF16; inputs and routing follow its block-scale MoE contract.
     """
     from flashinfer.fused_moe.core import (

@@ -823,6 +823,58 @@ class TestAllSWAConfigurator(CustomTestCase):
 class TestEagleConfigurator(CustomTestCase):
     """EAGLE: draft KV cache must be accounted for so total allocation fits in budget."""
 
+    def test_glm_loop_fp4_full_window_and_draft(self):
+        import torch
+
+        from sglang.srt.model_executor.pool_configurator import (
+            create_memory_pool_configurator,
+        )
+
+        mr = _make_model_runner(
+            self,
+            num_layers=2,
+            use_mla_backend=True,
+            is_hybrid_swa=True,
+            full_attention_layer_ids=[0],
+            swa_attention_layer_ids=[1],
+            swa_kv_lora_rank=512,
+            swa_qk_rope_head_dim=64,
+            speculative_algorithm="EAGLE",
+        )
+        _configure_dsa_model(mr)
+        hf = mr.model_config.hf_config
+        hf.architectures = ["GlmLoopForConditionalGeneration"]
+        hf.loop_prelude_layers = hf.loop_coda_layers = 0
+        hf.loop_layers, hf.loop_cycles = 1, 2
+        mr.kv_cache_dtype = torch.float4_e2m1fn_x2
+        mr.kv_cache_dtype_str = "fp4_mx_block16"
+        mr.model_dtype = torch.bfloat16
+        mr.spec_algorithm.is_eagle.return_value = True
+        mr.spec_aux_config.eagle_draft_num_layers = 1
+        mr.spec_aux_config.draft_model_config = None
+
+        for draft_dtype, draft_bytes in ((None, 416), ("bf16", 1152)):
+            with (
+                self.subTest(draft_dtype=draft_dtype),
+                get_spec().override(speculative_draft_kv_cache_dtype=draft_dtype),
+            ):
+                cfg = create_memory_pool_configurator(mr)
+                self.assertEqual(cfg._full_per_token, 416)
+                self.assertEqual(cfg._swa_per_token, 416)
+                # Full target and draft own an additional 132-byte index key each.
+                self.assertEqual(cfg._full_cell_bytes(), 416 + 132 + draft_bytes + 132)
+                self.assertEqual(cfg._swa_cell_bytes(), 416)
+
+        # NextN itself has a plain DSA pool with one full layer.
+        mr.is_hybrid_swa = False
+        mr.is_draft_worker = True
+        mr.layer_info.num_effective_layers = 1
+        with patch(
+            "sglang.srt.model_executor.pool_configurator.is_float4_e2m1fn_x2",
+            return_value=True,
+        ):
+            self.assertEqual(create_memory_pool_configurator(mr)._cell_size, 416 + 132)
+
     def test_eagle_does_not_exceed_budget(self):
         """Total memory (target + draft KV cache) must not exceed available."""
         available = 10_000_000

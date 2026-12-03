@@ -121,12 +121,15 @@ def _jit_module(
     tile_domains: bool = False,
     oversized: bool = False,
     mx: bool = False,
+    flashinfer_quant: bool = False,
 ) -> tuple[Module, int]:
     activation, tag = cpp_activation(swiglu_limit)
     args = make_cpp_args(
         num_experts, top_k, hidden, inter, block_n, fc1_prefetch, fc2_prefetch
     )
-    flags = ", ".join(str(f).lower() for f in (tile_domains, oversized, mx))
+    flags = ", ".join(
+        str(f).lower() for f in (tile_domains, oversized, mx, flashinfer_quant)
+    )
     cls = f"FP8BlockDecodeMoE<{args}, {activation}, {domains}, {flags}>"
     cuda_wrappers = [("run", f"{cls}::run")]
     if is_fused_router_supported_shape(num_experts, top_k, hidden, inter):
@@ -140,6 +143,7 @@ def _jit_module(
         "tiles" if tile_domains else "experts",
         "os" if oversized else "std",
         "mx" if mx else "fold",
+        *(("fi_input",) if flashinfer_quant else ()),
         cuda_files=["moe/fp8_block_decode/moe_fp8_block.cuh"],
         cuda_wrappers=cuda_wrappers,
     )
@@ -164,7 +168,7 @@ def fp8_block_decode_moe(
     tile_domains: bool = False,  # with sm_domain: the domains split each expert's tiles (MegaMoE's layout)
     oversized: bool = False,  # SM107: deeper pipeline in the oversized shared-memory carveout
     mx: bool = False,  # block-scaled MMA on the runner's MXFP8 experts; tokens and intermediate in MXFP8
-    sm_margin: int = 0,
+    flashinfer_quant: bool = False,  # match the CuTe input quantizer and TRT-LLM MXFP8 epilogues
 ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Returns (gemm2_out [T * top-k, H] bf16, expanded_idx [T * top-k] int32, weights):
     out[t] = sum_k topk_weights[t, k] * gemm2_out[expanded_idx[t * top-k + k]], where expanded_idx is -1
@@ -189,6 +193,7 @@ def fp8_block_decode_moe(
         tile_domains,
         oversized,
         mx,
+        flashinfer_quant,
     )
     num_tokens, device = x.shape[0], x.device
     rows = num_tokens * top_k
@@ -213,7 +218,6 @@ def fp8_block_decode_moe(
         expanded_idx,
         weights,
         sm_domain,
-        sm_margin,
     )
     return gemm2_out, expanded_idx, weights
 

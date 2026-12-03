@@ -528,8 +528,10 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 * kv_size
             )
             cell_size = per_layer_bytes * effective_num_layers
-            if is_float4_e2m1fn_x2(kv_cache_dtype):
-                # kv_scale_buffer
+            if is_float4_e2m1fn_x2(kv_cache_dtype) and not is_deepseek_dsa(
+                model_config.hf_config
+            ):
+                # Plain MLA has a separate scale buffer. DSA's row already includes scales.
                 scale_block_size = 16
                 cell_size = (cell_size // 2) + (
                     (
@@ -1008,6 +1010,19 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 )
 
         self._draft_cell_size = _dflash_draft_cell_size(kvc)
+        self._draft_full_per_token = self._full_per_token
+        if (
+            self._draft_full_layers_num
+            and self.kv_cache_dtype_str == "fp4_mx_block16"
+            and model_config.attention_arch == AttentionArch.MLA
+            and is_deepseek_dsa(model_config.hf_config)
+            and get_spec().speculative_draft_kv_cache_dtype is not None
+        ):
+            draft_dtype = _eagle_draft_kv_cache_dtype(kvc)
+            draft_model = kvc.spec_aux_config.draft_model_config or model_config
+            self._draft_full_per_token = calculate_mla_kv_cache_dim(
+                model_config=draft_model, kv_cache_dtype=draft_dtype
+            ) * torch._utils._element_size(draft_dtype)
         self._fused_full_entry = kvc.fused_entry_bytes("full")
         window = kvc.target_window_sub_pool()
         self._fused_swa_entry = (
@@ -1032,7 +1047,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
 
     def _draft_full_layer_bytes(self) -> int:
         """Bytes per token of one private draft full layer, its index keys included."""
-        return self._full_per_token + self._index_per_layer
+        return self._draft_full_per_token + self._index_per_layer
 
     def _full_cell_bytes(self) -> int:
         """Bytes per full-side token: the fused entry when the draft is placed

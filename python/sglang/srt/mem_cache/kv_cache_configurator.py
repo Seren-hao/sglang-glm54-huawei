@@ -2845,7 +2845,7 @@ class KVCacheConfigurator:
         if swa_row_width != (
             self.model_config.swa_kv_lora_rank + self.model_config.swa_qk_rope_head_dim
         ):
-            # The packed fp8 rows are the MLA pool's DSA layout.
+            # Later loop cycles store the same packed DSA rows as the full pool.
             swa_pool_kwargs.update(use_dsa=True, override_kv_cache_dim=swa_row_width)
 
         return SWAKVPool(
@@ -4277,14 +4277,31 @@ def calculate_swa_mla_kv_cache_dim(
     from sglang.srt.configs.glm_loop import is_glm_loop_config
 
     row_width = model_config.swa_kv_lora_rank + model_config.swa_qk_rope_head_dim
+    if not is_glm_loop_config(model_config.hf_config):
+        return row_width
+    if kv_cache_dtype == getattr(torch, "float4_e2m1fn_x2", None):
+        return _glm_loop_fp4_row_width(
+            model_config.swa_kv_lora_rank, model_config.swa_qk_rope_head_dim
+        )
     full_is_packed = calculate_mla_kv_cache_dim(
         model_config=model_config, kv_cache_dtype=kv_cache_dtype
     ) != (model_config.kv_lora_rank + model_config.qk_rope_head_dim)
-    if full_is_packed and is_glm_loop_config(model_config.hf_config):
+    if full_is_packed:
         return fp8_ds_mla_row_width(
             model_config.swa_kv_lora_rank, model_config.swa_qk_rope_head_dim
         )
     return row_width
+
+
+def _glm_loop_fp4_row_width(kv_lora_rank: int, qk_rope_head_dim: int) -> int:
+    from sglang.kernels.ops.kvcache.dsa_fp4 import DSA_FP4_ROW_BYTES
+
+    if (kv_lora_rank, qk_rope_head_dim) != (512, 64):
+        raise ValueError(
+            "GLM LoopLM FP4 KV requires a 512-value latent and 64-value BF16 RoPE, "
+            f"got {kv_lora_rank} and {qk_rope_head_dim}."
+        )
+    return DSA_FP4_ROW_BYTES
 
 
 def calculate_mla_kv_cache_dim(
@@ -4298,6 +4315,12 @@ def calculate_mla_kv_cache_dim(
     # For non-DSA models, MLA kv cache dim is simply kv_lora_rank + qk_rope_head_dim
     if not is_dsa_model:
         return kv_cache_dim
+
+    if kv_cache_dtype == getattr(torch, "float4_e2m1fn_x2", None):
+        from sglang.srt.configs.glm_loop import is_glm_loop_config
+
+        if is_glm_loop_config(model_config.hf_config):
+            return _glm_loop_fp4_row_width(kv_lora_rank, qk_rope_head_dim)
 
     # TRTLLM and Prims-TS use the raw MLA KV layout. In disaggregated serving
     # only the backend for the local role determines the local pool layout; the

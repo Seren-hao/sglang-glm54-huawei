@@ -1847,6 +1847,8 @@ class FusedMoE(torch.nn.Module):
         shared_mxfp8: Optional[
             Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
         ] = None,
+        *,
+        input_scale: Optional[torch.Tensor] = None,
     ):
         assert self.quant_method is not None
         from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
@@ -1856,6 +1858,15 @@ class FusedMoE(torch.nn.Module):
         dispatch_output = self._dispatch_with_pre_quant(
             hidden_states, topk_output, pre_quant_input
         )
+
+        if input_scale is not None:
+            # An already-gathered MXFP8 operand is the actual routed input.
+            # The native TRT-LLM runner consumes its token-major scale directly.
+            assert (
+                dispatch_output.format.is_standard()
+                and dispatch_output.hidden_states_scale is None
+            )
+            dispatch_output = dispatch_output._replace(hidden_states_scale=input_scale)
 
         with flashinfer_trtllm_deferred_finalize_context(shared_mxfp8=shared_mxfp8):
             combine_input = self.run_moe_core(dispatch_output=dispatch_output)

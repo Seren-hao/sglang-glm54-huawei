@@ -37,7 +37,6 @@ from sglang.srt.runtime_context import (
 logger = logging.getLogger(__name__)
 from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
     concat_cast_kv_fp8_pad,
-    dequantize_k_cache_paged_dsa,
     gather_cast_kv_fp8_pad_paged,
     gather_dequant_requant_fp8_paged_dsa,
 )
@@ -148,6 +147,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import (
     is_cuda,
+    is_float4_e2m1fn_x2,
     is_gfx95_supported,
     is_hip,
     is_xpu,
@@ -928,6 +928,8 @@ class DeepseekSparseAttnBackend(
     # branch of __init__ allocates one.
     _multi_ctas_kv_counter_buffer: Optional[torch.Tensor] = None
     draft_decode_len: int = 0
+    dsa_kv_cache_store_fp4: bool = False
+    loop_fused_fp4_decode: Optional[bool] = False
 
     def _call_flash_mla_sparse_fwd_small_heads(self, *args):
         from sglang.kernels.ops.attention.flash_mla_interface import (
@@ -981,6 +983,10 @@ class DeepseekSparseAttnBackend(
         assert self.use_dsa, "DSA backend only supports DeepSeek DSA"
         self.dsa_kv_cache_store_fp8 = (
             model_runner.token_to_kv_pool.dsa_kv_cache_store_fp8
+        )
+        self.dsa_kv_cache_store_fp4 = (
+            is_float4_e2m1fn_x2(model_runner.kv_cache_dtype)
+            and model_runner.token_to_kv_pool.dsa_kv_cache_store_fp4
         )
         self.kv_scale_ue8m0 = model_runner.token_to_kv_pool.kv_scale_ue8m0
         self.dsa_index_topk = get_dsa_index_topk(hf_config)
@@ -1292,6 +1298,10 @@ class DeepseekSparseAttnBackend(
         else:
             self.device_capability = torch.cuda.get_device_capability()
         self.device_sm_major = self.device_capability[0]
+        if self.dsa_kv_cache_store_fp4 and self.device_capability == (10, 0):
+            self.loop_fused_fp4_decode = (
+                envs.SGLANG_ENABLE_GLM_LOOP_FUSED_FP4_DECODE.get()
+            )
         self.kv_cache_dtype = model_runner.kv_cache_dtype
         self.sparse_prefill_small_heads = _small_heads_prefill_enabled(
             self.device_sm_major,
@@ -2148,13 +2158,18 @@ class DeepseekSparseAttnBackend(
             # page_table_1_flattened is needed for prefix sharing and SM90 interleave CP:
             has_prefix_sharing = any(forward_batch.extend_prefix_lens_cpu)
             sm90_cp_interleave = self._is_sm90_cp_interleave(forward_batch)
+            # A first FP4 chunk must read rounded rows as well.
+            gather_fp4 = (
+                self.dsa_kv_cache_store_fp4
+                and topk_transform_method == TopkTransformMethod.RAGGED
+            )
             if (
                 (has_prefix_sharing or sm90_cp_interleave)
                 and (
                     topk_transform_method == TopkTransformMethod.RAGGED
                     or mha_dequantize_needed
                 )
-            ) or self.dsa_shards_index_k:
+            ) or gather_fp4 or self.dsa_shards_index_k:
                 if len(indexer_seq_lens_cpu) == 0:
                     page_table_1_flattened = page_table.new_empty((0,))
                 else:
@@ -3544,12 +3559,16 @@ class DeepseekSparseAttnBackend(
                 if layer.loop_prefix_layer_id is not None:
                     # A later cycle dequantizes both of its banks itself.
                     pass
-                elif _has_prefix or self._is_sm90_cp_interleave(forward_batch):
+                elif (
+                    _has_prefix
+                    or self._is_sm90_cp_interleave(forward_batch)
+                    or self.dsa_kv_cache_store_fp4
+                ):
                     page_table_1_flattened = (
                         self.forward_metadata.page_table_1_flattened
                     )
                     assert page_table_1_flattened is not None
-                    kv_cache = dequantize_k_cache_paged_dsa(
+                    kv_cache = dsa_loop.gather_packed_kv(
                         kv_cache, page_table_1_flattened
                     )
                 else:
@@ -3583,7 +3602,7 @@ class DeepseekSparseAttnBackend(
                     layer=layer,
                     dsa_impl=dsa_impl,
                     fused_topk_is_ragged=ragged,
-                    packed_fp8=self.dsa_kv_cache_store_fp8,
+                    packed_kv=dsa_loop.is_packed_kv(self, kv_cache),
                 )
                 return dsa_loop.forward_dual_bank(
                     self,
@@ -3595,9 +3614,7 @@ class DeepseekSparseAttnBackend(
                     v_head_dim=layer.v_head_dim,
                     ragged=ragged,
                 )
-            if self.dsa_kv_cache_store_fp8 and not ragged:
-                # Packed fp8 rows at physical slots: the bf16 kernels read the
-                # selected rows dequantized.
+            if not ragged and dsa_loop.is_packed_kv(self, kv_cache):
                 kv_cache, page_table_1 = dsa_loop.dequant_selected(
                     kv_cache, page_table_1
                 )
@@ -3877,7 +3894,7 @@ class DeepseekSparseAttnBackend(
                     sm_scale=layer.scaling,
                     v_head_dim=layer.v_head_dim,
                 )
-            if self.dsa_kv_cache_store_fp8:
+            if dsa_loop.is_packed_kv(self, kv_cache):
                 kv_cache, page_table_1 = dsa_loop.dequant_selected(
                     kv_cache, page_table_1
                 )
@@ -6119,6 +6136,7 @@ class DeepseekSparseAttnBackend(
             (
                 self.dsa_kv_cache_store_fp8
                 or self.dsa_prefill_impl == "flashmla_sparse_q8"
+                or self.dsa_kv_cache_store_fp4
             )
             # flashmla_sparse_q8 always gathers KV into a contiguous fp8 buffer;
             # it is RAGGED whatever the pool dtype, since its dispatch lives there.

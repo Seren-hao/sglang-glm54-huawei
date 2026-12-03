@@ -244,6 +244,23 @@ def handle_kv4_compatibility(server_args: Any) -> None:
                 "the prefill dequant workspace."
             )
 
+        if (
+            cfg.kv_cache_dtype == "fp4_mx_block16"
+            and prefill_backend == decode_backend == "dsa"
+        ):
+            from sglang.srt.configs.glm_loop import is_glm_loop_config
+
+            model_config = model_config_of(server_args)
+            if is_glm_loop_config(model_config.hf_config):
+                import torch
+
+                if model_config.dtype != torch.bfloat16:
+                    raise ValueError(
+                        "GLM LoopLM FP4 KV requires a BF16 attention query."
+                    )
+                # validate_glm_loop_server_args checked both sparse readers.
+                return
+
         # SM100 trtllm_mha owns physical, kernel-native NVFP4 scales. The
         # transfer and host-tier pools do not preserve that layout yet. Keep
         # these combinations fail-fast while allowing target verification to

@@ -106,6 +106,7 @@ from sglang.srt.layers.quantization.utils import (
     is_layer_skipped,
     per_tensor_dequantize,
     requantize_with_max_scale,
+    swizzle_blockscale,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
 from sglang.srt.layers.utils.common import set_weight_attrs
@@ -2959,6 +2960,14 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 w2_q = layer.w2_weight.data
                 w13_s = layer.w13_weight_scale_inv.data
                 w2_s = layer.w2_weight_scale_inv.data
+                # Serialized UE8M0 is row-major. The SM100 ES GEMMs read 128x4
+                # scale atoms. Keep canonical scales for subsequent weight reloads.
+                copy_or_rebind_param(
+                    layer, "w13_cutlass_scale", swizzle_blockscale(w13_s)
+                )
+                copy_or_rebind_param(
+                    layer, "w2_cutlass_scale", swizzle_blockscale(w2_s)
+                )
             elif (
                 get_moe_runner_backend().is_flashinfer_trtllm()
                 or get_moe_runner_backend().is_flashinfer_trtllm_routed()
@@ -3177,23 +3186,6 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             or get_moe_runner_backend().is_flashinfer_trtllm_routed()
         ) and self._owns_moe_runner:
             self._prepare_flashinfer_trtllm_activation_params(layer)
-            if self.block_quant and not self.use_mxfp8 and not self.is_fp4_expert:
-                from sglang.srt.layers.moe.flashinfer_trtllm_moe import (
-                    prewarm_fp8_local_rows,
-                )
-                from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
-                    get_activation_type,
-                )
-
-                prewarm_fp8_local_rows(
-                    device=layer.w13_weight.device,
-                    num_experts=int(layer.num_experts),
-                    local_num_experts=int(layer.num_local_experts),
-                    activation_type=get_activation_type(
-                        self.moe_runner_config.activation,
-                        is_gated=self.moe_runner_config.is_gated,
-                    ),
-                )
 
         if (
             get_moe_runner_backend().is_flashinfer_trtllm_fp8_block_decode()
@@ -3684,12 +3676,14 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
             topk_weights, topk_ids, _ = dispatch_output.topk_output
             use_mxfp8 = getattr(self.quant_config, "use_mxfp8", False)
+            w13_scale = getattr(layer, "w13_cutlass_scale", layer.w13_weight_scale_inv)
+            w2_scale = getattr(layer, "w2_cutlass_scale", layer.w2_weight_scale_inv)
             output = cutlass_fused_experts_fp8(
                 x,
                 layer.w13_weight.transpose(1, 2),
                 layer.w2_weight.transpose(1, 2),
-                layer.w13_weight_scale_inv.transpose(1, 2),
-                layer.w2_weight_scale_inv.transpose(1, 2),
+                w13_scale.transpose(1, 2),
+                w2_scale.transpose(1, 2),
                 topk_weights,
                 topk_ids,
                 self.ab_strides1,

@@ -96,6 +96,7 @@ class TestGlmLoopAttention(CustomTestCase):
         self.backend._loop_window_offsets = {}
         self.backend.physical_page_size = 64
         self.backend.kv_cache_dim = 576
+        self.backend.dsa_kv_cache_store_fp8 = False
         self.backend.loop_fused_fp8_decode = False
         self.backend.loop_fused_h64_decode = False
         self.backend._trtllm_fused_q = False
@@ -653,6 +654,134 @@ class TestGlmLoopAttention(CustomTestCase):
                     torch.testing.assert_close(actual, expected, atol=0.008, rtol=0.02)
                     self.assertEqual(actual[-1].count_nonzero().item(), 0)
 
+    def test_fp4_window_prefill_and_verify_match_dequantized_attention(self):
+        from sglang.srt.layers.quantization.kvfp4_tensor import (
+            FP4MXBlock16KVQuantizeUtil,
+        )
+
+        packed, dequantized = [], []
+        for kv in self.kv:
+            latent, scales = FP4MXBlock16KVQuantizeUtil.batched_quantize(
+                kv[..., :512].contiguous()
+            )
+            rope = kv[..., 512:].contiguous()
+            packed.append(
+                torch.cat((latent, scales[:, None], rope.view(torch.uint8)), -1)
+            )
+            decoded = FP4MXBlock16KVQuantizeUtil.batched_dequantize(latent, scales)
+            dequantized.append(torch.cat((decoded, rope), -1))
+
+        self.backend.dsa_kv_cache_store_fp4 = True
+        self.backend.loop_fused_fp8_decode = True
+        self.backend.loop_split_decode_workspace = SparseDecodeWorkspace()
+        self.layer.tp_q_head_num = 64
+        self.layer.v_head_dim = 512
+        for mode in (ForwardMode.EXTEND, ForwardMode.TARGET_VERIFY):
+            batch, query, prefix, positions, owners = self._inputs(mode, 64)
+            self.kv = dequantized
+            expected = self._reference(query, prefix, positions, owners)
+            self.kv = packed
+            self._use_window_pool(positions, owners)
+            if mode.is_target_verify():
+                actual = forward_split_decode(
+                    self.backend,
+                    layer=self.layer,
+                    forward_batch=batch,
+                    q=query,
+                    prefix_slots=prefix,
+                    sm_scale=256**-0.5,
+                )
+            else:
+                lengths = [
+                    max(p for p, r in zip(positions, owners) if r == i) + 1
+                    for i in (0, 1)
+                ]
+                full_ids = torch.cat([self.table[i, :n] for i, n in enumerate(lengths)])
+                ragged_ids = torch.zeros_like(self.table.flatten())
+                ragged_ids[full_ids] = torch.arange(
+                    full_ids.numel(), device=self.device
+                )
+                ragged_prefix = torch.where(prefix < 0, -1, ragged_ids[prefix]).int()
+                self.backend.forward_metadata = SimpleNamespace(
+                    page_table_1_flattened=full_ids,
+                    topk_indices_offset=torch.tensor(
+                        [lengths[0] * owner for owner in owners], device=self.device
+                    ),
+                )
+                actual = forward_dual_bank(
+                    self.backend,
+                    layer=self.layer,
+                    forward_batch=batch,
+                    q_all=query,
+                    prefix_slots=ragged_prefix,
+                    sm_scale=256**-0.5,
+                    v_head_dim=512,
+                    ragged=True,
+                )
+            torch.testing.assert_close(actual, expected, atol=0.008, rtol=0.02)
+
+    def test_flashmla_fp4_verify_graph_matches_dense_reference(self):
+        from sglang.kernels.ops.kvcache.dsa_fp4 import gather_dsa_fp4, store_dsa_fp4
+
+        if self.backend.device_capability != (
+            10,
+            0,
+        ) or not dsa_loop._flashmla_has_sparse_decode(torch.uint8):
+            self.skipTest(
+                "requires B200 and the FlashMLA GLM block-16 FP4 decode kernel"
+            )
+        self.layer.tp_q_head_num = 64
+        self.layer.v_head_dim = 512
+        self.backend.dsa_kv_cache_store_fp4 = True
+        self.backend.loop_fused_fp4_decode = None
+        batch, q, slots, positions, owners = self._inputs(ForwardMode.TARGET_VERIFY, 64)
+        packed = []
+        dequantized = []
+        for source in self.kv:
+            rows = torch.zeros(
+                source.shape[0], 1, 416, device=self.device, dtype=torch.uint8
+            )
+            loc = torch.arange(source.shape[0], device=self.device)
+            store_dsa_fp4(rows, loc, source[..., :512], source[..., 512:])
+            packed.append(rows)
+            dequantized.append(gather_dsa_fp4(rows, loc))
+
+        def call():
+            return forward_split_decode(
+                self.backend,
+                layer=self.layer,
+                forward_batch=batch,
+                q=q,
+                prefix_slots=slots,
+                sm_scale=256**-0.5,
+            )
+
+        with (
+            envs.SGLANG_ENABLE_GLM_LOOP_FLASHMLA_FP4_DECODE.override(True),
+            mock.patch.object(dsa_loop, "FLASHMLA_DECODE_MIN_ROWS", 1),
+        ):
+            self.kv = packed
+            call()
+            self.assertTrue(
+                any(
+                    key[-1] == torch.uint8
+                    for key in self.backend.loop_flashmla_schedules
+                )
+            )
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                out = call()
+            for _ in range(2):
+                graph.replay()
+                self.kv = dequantized
+                expected = self._reference(q, slots, positions, owners)
+                torch.testing.assert_close(out, expected, atol=0.008, rtol=0.02)
+                self.assertEqual(out[-1].count_nonzero().item(), 0)
+                # New values at the same addresses must be picked up by the replay.
+                self.kv = packed
+                slots[:, 1::2].fill_(-1)
+                q.neg_()
+
     def test_split_decode_equals_one_softmax(self):
         """The split-K decode spreads one row's keys over splits of both banks;
         its reduce must form one softmax over all of them, skip -1 slots, and
@@ -734,16 +863,19 @@ class TestGlmLoopAttention(CustomTestCase):
         batch, query, prefix, _, _ = self._inputs(ForwardMode.TARGET_VERIFY, 64)
         prefix[0, :3] = torch.tensor([0, -1, 1], device=self.device)
         prefix[-1].fill_(-1)
+        strided_prefix = torch.stack((prefix, torch.full_like(prefix, -1)), dim=-1)[
+            ..., 0
+        ]
         compact = envs.SGLANG_ENABLE_GLM_LOOP_COMPACT_KV_DECODE
 
-        def run(enabled):
+        def run(enabled, slots=prefix):
             with compact.override(enabled):
                 return forward_split_decode(
                     self.backend,
                     layer=self.layer,
                     forward_batch=batch,
                     q=query,
-                    prefix_slots=prefix,
+                    prefix_slots=slots,
                     sm_scale=256**-0.5,
                 )
 
@@ -756,6 +888,10 @@ class TestGlmLoopAttention(CustomTestCase):
                 )
                 torch.testing.assert_close(
                     actual.view(torch.int16), expected.view(torch.int16)
+                )
+                torch.testing.assert_close(
+                    run(False, strided_prefix).view(torch.int16),
+                    expected.view(torch.int16),
                 )
                 self.assertEqual(actual[-1].count_nonzero().item(), 0)
 
@@ -1457,6 +1593,131 @@ class TestGlmLoopAttention(CustomTestCase):
 
 
 class TestGlmLoopCompactKVDispatch(CustomTestCase):
+    def test_fp4_single_bank_dispatch(self):
+        from sglang.kernels.ops.attention import glm_loop_sparse_decode
+
+        kv = torch.empty((1, 1, 416), dtype=torch.uint8)
+        expanded = torch.empty((1, 1, 576), dtype=torch.bfloat16)
+        layer = SimpleNamespace(
+            layer_id=0, loop_prefix_layer_id=None, tp_q_head_num=64, v_head_dim=512
+        )
+        backend = SimpleNamespace(
+            device_capability=(10, 0),
+            device_sm_major=10,
+            dsa_kv_cache_store_fp4=True,
+            kv_layers=SimpleNamespace(read=lambda _: SimpleNamespace(key=lambda: kv)),
+            loop_split_decode_workspace=None,
+            loop_fused_fp8_decode=False,
+        )
+        for rows, override, single_split, fused in (
+            (42, None, True, True),
+            (42, True, True, True),
+            (42, False, True, False),
+            (42, None, False, False),
+            (42, True, False, True),
+            (11, None, True, False),
+            (11, True, True, True),
+        ):
+            indices = torch.zeros((rows, 2048), dtype=torch.int32)
+            backend.loop_fused_fp4_decode = override
+            with (
+                self.subTest(rows=rows, override=override, single_split=single_split),
+                envs.SGLANG_ENABLE_GLM_LOOP_COMPACT_KV_DECODE.override(True),
+                envs.SGLANG_OPT_GLM_LOOP_SINGLE_SPLIT_OUTPUT.override(single_split),
+                mock.patch.object(
+                    dsa_loop, "dequant_selected", return_value=(expanded, indices)
+                ) as dequant,
+                mock.patch.object(
+                    glm_loop_sparse_decode, "sparse_mla_decode"
+                ) as decode,
+            ):
+                forward_split_decode(
+                    backend,
+                    layer=layer,
+                    forward_batch=None,
+                    q=torch.empty((rows, 64, 576), dtype=torch.bfloat16),
+                    prefix_slots=indices,
+                    sm_scale=256**-0.5,
+                )
+                decode.assert_called_once()
+                args = decode.call_args.kwargs
+                self.assertIs(args["kv_a"], kv if fused else expanded)
+                self.assertIs(args["idx_a"], indices)
+                self.assertEqual(args["compact_kv"], not fused)
+                self.assertEqual(
+                    args["enable_single_split_output"],
+                    fused and rows == 42 and single_split,
+                )
+                if fused:
+                    dequant.assert_not_called()
+                else:
+                    dequant.assert_called_once_with(
+                        kv, indices, keep_physical_slots=True
+                    )
+
+    def test_flashmla_fp4_dispatch_guards(self):
+        from sglang.kernels.ops.attention import glm_loop_sparse_decode
+
+        kv = torch.empty(64, 1, 416, dtype=torch.uint8)
+        layer = SimpleNamespace(
+            layer_id=0, loop_prefix_layer_id=None, tp_q_head_num=64, v_head_dim=512
+        )
+        backend = SimpleNamespace(
+            device_sm_major=10,
+            dsa_kv_cache_store_fp4=True,
+            kv_layers=SimpleNamespace(read=lambda _: SimpleNamespace(key=lambda: kv)),
+            loop_split_decode_workspace=None,
+            loop_fused_fp8_decode=False,
+        )
+        # Each invocation is a real dispatch, with only the GPU kernels replaced.
+        for enabled, marker, fused, sm, rows, index_offset, expected in (
+            (True, True, None, (10, 0), 48, 0, True),
+            (False, True, None, (10, 0), 48, 0, False),
+            (True, False, None, (10, 0), 48, 0, False),
+            (True, True, False, (10, 0), 48, 0, False),
+            (True, True, None, (10, 3), 48, 0, False),
+            (True, True, None, (10, 0), 6, 0, True),
+            (True, True, None, (10, 0), 1, 0, False),
+            (True, True, None, (10, 0), 48, 1, False),
+        ):
+            backend.device_capability = sm
+            backend.loop_fused_fp4_decode = fused
+            q = torch.empty(rows, 64, 576, dtype=torch.bfloat16)
+            slots = torch.empty(rows * 2048 + 1, dtype=torch.int32)
+            slots = slots[index_offset : index_offset + rows * 2048].view(rows, 2048)
+            with (
+                self.subTest(
+                    enabled=enabled,
+                    marker=marker,
+                    fused=fused,
+                    sm=sm,
+                    rows=rows,
+                    offset=index_offset,
+                ),
+                envs.SGLANG_ENABLE_GLM_LOOP_FLASHMLA_FP4_DECODE.override(enabled),
+                mock.patch.object(
+                    dsa_loop, "_flashmla_has_sparse_decode", return_value=marker
+                ),
+                mock.patch.object(dsa_loop, "_flashmla_split_decode") as native,
+                mock.patch.object(
+                    dsa_loop, "dequant_selected", return_value=(kv, slots)
+                ),
+                mock.patch.object(glm_loop_sparse_decode, "sparse_mla_decode") as split,
+            ):
+                forward_split_decode(
+                    backend,
+                    layer=layer,
+                    forward_batch=None,
+                    q=q,
+                    prefix_slots=slots,
+                    sm_scale=256**-0.5,
+                )
+                self.assertEqual(native.called, expected)
+                self.assertEqual(split.called, not expected)
+                if expected:
+                    self.assertIs(native.call_args.kwargs["kv"], kv)
+                    self.assertIs(native.call_args.kwargs["slots"], slots)
+
     def test_compact_kv_dispatch_guards(self):
         from sglang.kernels.ops.attention import glm_loop_sparse_decode
 
@@ -1532,6 +1793,125 @@ class TestGlmLoopCompactKVDispatch(CustomTestCase):
                     ],
                     [expected, expected],
                 )
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 0),
+    "the physical FP4 split decode targets SM100",
+)
+class TestGlmLoopPhysicalFp4SplitDecode(CustomTestCase):
+    def test_matches_gather_then_compact_decode(self):
+        gen = torch.Generator(device="cuda").manual_seed(32)
+
+        # Give each group its own exponent and vary it across physical rows.
+        # Smaller and larger nibbles in each byte exercise both FP4 code paths.
+        def bank(slots, padding):
+            storage = torch.empty(
+                (slots, 1, 416 + 2 * padding), device="cuda", dtype=torch.uint8
+            )
+            kv = storage[..., padding : padding + 416]
+            kv[..., :256].random_(0, 256, generator=gen)
+            kv[..., 256:288].random_(122, 128, generator=gen)
+            kv[..., 288:].view(torch.bfloat16).normal_(generator=gen)
+            return kv
+
+        physical_a, physical_b = bank(4097, 0), bank(2887, 2)
+        for rows, dual in itertools.product(
+            (1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 18, 24, 30, 36, 42, 48), (False, True)
+        ):
+            with self.subTest(rows=rows, dual=dual):
+                q = torch.randn(
+                    (rows, 64, 576), dtype=torch.bfloat16, device="cuda", generator=gen
+                )
+
+                def slots(cols, capacity):
+                    ids = torch.randint(
+                        1,
+                        capacity,
+                        (rows, cols),
+                        device="cuda",
+                        dtype=torch.int32,
+                        generator=gen,
+                    )
+                    ids[:, ::9] = -1
+                    ids[:, 3] = ids[:, 4]
+                    ids[:, 7] = 0
+                    ids[0, 64:128] = -1
+                    if rows > 1:
+                        ids[1].fill_(-1)
+                    return ids
+
+                ia = slots(2048, len(physical_a))
+                ib = slots(128, len(physical_b)) if dual else None
+                valid = (
+                    torch.ones(rows, dtype=torch.bool, device="cuda") if dual else None
+                )
+                if dual and rows > 1:
+                    valid[-1] = False
+                direct = rows in (42, 48) and not dual
+                old_ws, new_ws = SparseDecodeWorkspace(), SparseDecodeWorkspace()
+
+                def launch(compact, workspace):
+                    a, b = physical_a, physical_b if dual else None
+                    if compact:
+                        a, _ = dsa_loop.dequant_selected(
+                            a, ia, keep_physical_slots=True
+                        )
+                        if dual:
+                            b, _ = dsa_loop.dequant_selected(
+                                b, ib, keep_physical_slots=True
+                            )
+                    return sparse_mla_decode(
+                        q=q,
+                        num_heads=64,
+                        kv_a=a,
+                        idx_a=ia,
+                        kv_b=b,
+                        idx_b=ib,
+                        sm_scale=256**-0.5,
+                        d_v=512,
+                        workspace=workspace,
+                        valid_rows=valid,
+                        compact_kv=compact,
+                        enable_single_split_output=direct
+                        and (rows == 48 or not compact),
+                    )
+
+                def check(actual, expected):
+                    # Integer views distinguish all BF16 bit patterns, including signed zero.
+                    torch.testing.assert_close(
+                        actual.view(torch.int16),
+                        expected.view(torch.int16),
+                        rtol=0,
+                        atol=0,
+                    )
+                    self.assertTrue(torch.isfinite(actual).all().item())
+                    if rows > 1:
+                        self.assertEqual(actual[1].count_nonzero().item(), 0)
+                    if dual:
+                        self.assertEqual(actual[~valid].count_nonzero().item(), 0)
+
+                expected = launch(True, old_ws)
+                check(launch(False, new_ws), expected)
+                if direct and torch.cuda.get_device_capability() == (10, 0):
+                    self.assertEqual(old_ws.acc is None, rows == 48)
+                    self.assertIsNone(new_ws.acc)
+
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    actual = launch(False, new_ws)
+                # Replay at fixed addresses with changing query, slots, and physical cache data.
+                q.mul_(0.5)
+                ia.copy_(ia.roll(17, dims=-1))
+                physical_a[..., 288:].view(torch.bfloat16).neg_()
+                if dual:
+                    ib.copy_(ib.roll(5, dims=-1))
+                    physical_b[..., 256:288].random_(122, 128, generator=gen)
+                    valid.fill_(True)
+                    valid[0] = False
+                graph.replay()
+                expected = launch(True, old_ws)
+                check(actual, expected)
 
 
 if __name__ == "__main__":

@@ -133,6 +133,7 @@ from sglang.srt.layers.moe.token_dispatcher.base import (
 )
 from sglang.srt.layers.moe.topk import (
     BypassedTopKOutput,
+    StandardTopKOutput,
     TopK,
     TopKOutputFormat,
     fused_shared_expert_weight,
@@ -247,6 +248,7 @@ from sglang.srt.utils import (
     BumpAllocator,
     LazyValue,
     is_sm90_supported,
+    print_info_once,
     use_intel_amx_backend,
 )
 from sglang.srt.utils.custom_op import register_custom_op
@@ -699,6 +701,15 @@ def _scale_routed_and_add_shared(
     return routed
 
 
+class GatheredMxfp8MoEInput(NamedTuple):
+    routed: torch.Tensor
+    routed_scale: torch.Tensor
+    shared: torch.Tensor
+    shared_scale: torch.Tensor
+    topk_weights: torch.Tensor
+    topk_ids: torch.Tensor
+
+
 class DeepseekV2MoE(nn.Module):
     def __init__(
         self,
@@ -1068,6 +1079,40 @@ class DeepseekV2MoE(nn.Module):
         # forward (weights and runner are final by then). None = undecided.
         self._moe_quant_once: Optional[bool] = None
 
+        # Only the routed TRT-LLM FP8 path returns this permuted-row ABI.
+        self._supports_rounded_mxfp8_finalize = (
+            _is_cuda
+            and get_platform().is_sm100
+            and self.shared_experts is not None
+            and not self._shared_expert_tp1
+            and not self._fuse_shared_experts_inside_sbo
+            and not self.num_fused_shared_experts
+            and not self._enable_a2a_moe
+            and not get_lora().enable_lora
+            and isinstance(self.experts, FusedMoE)
+            and self.experts.supports_routed_deferred_finalize
+            and self.experts.runner_backend.value == "flashinfer_trtllm"
+            and getattr(self.experts.quant_method, "use_mxfp8", False)
+            and not self.experts.reduce_results
+            and self.experts.hidden_size == 6144
+            and self.experts.top_k == 8
+            and self.experts.num_local_experts == 32
+            and self.experts.num_experts == 256
+            and self.experts.intermediate_size_per_partition == 2048
+        )
+        self._rounded_prefill_finalize = (
+            self._supports_rounded_mxfp8_finalize
+            and envs.SGLANG_OPT_MXFP8_PREFILL_FINALIZE.get()
+        )
+        if self._rounded_prefill_finalize:
+            print_info_once(
+                "Rounded MXFP8 prefill finalize enabled for large eager batches."
+            )
+        elif getattr(getattr(self.experts, "quant_method", None), "use_mxfp8", False):
+            print_info_once(
+                "Using native MXFP8 finalize (optimization disabled or unsupported layout)."
+            )
+
         if get_moe_runner_backend().is_gluon():
             if getattr(config, "model_type", None) != "glm_moe_dsa":
                 raise RuntimeError(
@@ -1125,6 +1170,7 @@ class DeepseekV2MoE(nn.Module):
         skip_shared_experts: bool = False,
         return_moe_output: bool = False,
         leave_output_sum: bool = False,
+        dp_finalize_target=None,
     ) -> Union[torch.Tensor, MoEOutput]:
         """``return_moe_output`` asks for the pieces unmerged, as `MoEOutput`; only
         the TP paths honor it. Distinct from `get_forward().defer_moe_finalize`,
@@ -1210,6 +1256,7 @@ class DeepseekV2MoE(nn.Module):
                     use_vision_topk=use_vision_topk,
                     return_moe_output=return_moe_output,
                     leave_output_sum=leave_output_sum,
+                    dp_finalize_target=dp_finalize_target,
                 )
             else:
                 return self.forward_normal(
@@ -1473,6 +1520,7 @@ class DeepseekV2MoE(nn.Module):
         use_vision_topk: bool = False,
         return_moe_output: bool = False,
         leave_output_sum: bool = False,
+        dp_finalize_target=None,
     ) -> Union[torch.Tensor, MoEOutput]:
         # Note(kpham-sgl): issue order satisfies 3 constraints:
         # - no stream explosion: main (routed) issued before alt block -> capture reuses 1 alt stream;
@@ -1671,7 +1719,13 @@ class DeepseekV2MoE(nn.Module):
             return_moe_output
             and isinstance(self.experts.quant_method, Mxfp4FlashinferTrtllmMoEMethod)
         )
-        if deferred_finalize:
+        use_dp_finalize = (
+            dp_finalize_target is not None
+            and not deferred_finalize
+            and topk_output.format == TopKOutputFormat.STANDARD
+            and topk_output.topk_weights.dtype == torch.float32
+        )
+        if deferred_finalize or use_dp_finalize:
             final_hidden_states = self.experts.forward_deferred_finalize(
                 hidden_states,
                 topk_output,
@@ -1717,6 +1771,9 @@ class DeepseekV2MoE(nn.Module):
 
             # The routed-input pre-quant was already joined inside the routed MoE apply.
             current_stream.wait_stream(self.alt_stream)
+
+        if use_dp_finalize:
+            return dp_finalize_target.finalize(final_hidden_states, shared_output)
 
         if deferred_finalize and get_forward().defer_moe_finalize:
             # deferred_finalize excludes _shared_expert_tp1, so the shared add folds in.
@@ -1816,6 +1873,127 @@ class DeepseekV2MoE(nn.Module):
             final_hidden_states += shared_output
         return final_hidden_states
 
+    @cached_property
+    def supports_mxfp8_dp_finalize(self) -> bool:
+        if not (
+            self._supports_rounded_mxfp8_finalize
+            and envs.SGLANG_OPT_MXFP8_DECODE_FINALIZE_RS.get()
+            and envs.SGLANG_OPT_DP_COLLECTIVES.get()
+            and not self.reduce_results
+            and self.alt_stream is not None
+            and 0 < self._deferred_finalize_max_tokens < 384
+            and get_parallel().attn_dp_size
+            == get_parallel().tp_size
+            == self.moe_ep_size
+            == 8
+            and get_parallel().attn_tp_size == get_parallel().attn_cp_size == 1
+            and torch.cuda.get_device_capability() == (10, 0)
+        ):
+            return False
+        import flashinfer
+
+        return flashinfer.__version__ == "0.7.4"
+
+    @cached_property
+    def supports_mxfp8_dp_gather(self) -> bool:
+        if (
+            not self._rounded_prefill_finalize
+            or not envs.SGLANG_OPT_MXFP8_DP_GATHER.get()
+        ):
+            return False
+
+        import flashinfer
+
+        from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
+
+        # The wire format matches this version's saturation and exceptional values.
+        return (
+            flashinfer.__version__ == "0.7.4"
+            and not self.is_nextn
+            and not self.is_hash
+            and not self.experts._dwdp_bound
+            and not self.experts.moe_runner_config.inplace
+            and self.gate.e_score_correction_bias_vl is None
+            and self.topk.topk_config.aot_gate_numerics
+            and self.topk.topk_config.output_format == TopKOutputFormat.STANDARD
+            and not self.topk.enable_waterfill
+            and not is_expert_remapping_enabled()
+            and get_exec().moe.ep_dispatch_algorithm not in ("fake", "lp")
+            and get_exec().moe.expert_distribution_recorder_mode is None
+            and not get_exec().features.enable_return_routed_experts
+            and isinstance(self.experts.dispatcher, StandardDispatcher)
+            and self.experts.dispatcher.skip_local_expert_mapping
+            and getattr(
+                self.shared_experts.gate_up_proj.quant_method, "use_mxfp8", False
+            )
+            and self.shared_experts.gate_up_proj.quant_method.mxfp8_dense_backend.is_deep_gemm()
+            and get_parallel().attn_cp_size == 1
+            and get_parallel().attn_dp_size == 8
+            and get_parallel().moe_ep_size == 8
+        )
+
+    def gather_prefill_operand(self, local, forward_batch, cp_shard_counts):
+        from sglang.srt.layers.dp_attention import (
+            get_global_dp_buffer_len,
+            is_dp_gatherv_active,
+        )
+        from sglang.srt.layers.layer_boundary.ops import dp_gather
+
+        sizes = forward_batch.global_num_tokens_cpu
+        if (
+            cp_shard_counts is None
+            and local.dtype == torch.bfloat16
+            and is_dp_gatherv_active()
+            and forward_batch.dp_padding_mode is not None
+            and not forward_batch.dp_padding_mode.is_max_len()
+            and sizes is not None
+            and len(sizes) == 8
+            and all(n == 8192 for n in sizes)
+            and get_global_dp_buffer_len() == 65536
+            and not get_is_capture_mode()
+            and not is_in_tc_piecewise_cuda_graph()
+            and not is_in_breakable_cuda_graph()
+        ):
+            # Match the full BF16 gather's treatment of short or padded local
+            # slots. Rank-local sizes must never select a different collective.
+            if local.shape[0] < 8192:
+                padded = local.new_zeros((8192, local.shape[1]))
+                padded[: local.shape[0]].copy_(local)
+                local = padded
+            else:
+                local = local[:8192]
+            topk = self._gate_and_topk(local, None, None, False)
+            from sglang.kernels.ops.moe.mxfp8_dp_gather import gather_mxfp8_inputs
+
+            print_info_once(
+                "Gathering quantized MXFP8 routed and shared inputs on saturated prefill rows."
+            )
+            return GatheredMxfp8MoEInput(
+                *gather_mxfp8_inputs(local, topk, get_parallel().tp_group, sizes)
+            )
+        return dp_gather(local, forward_batch, cp_shard_counts)
+
+    def forward_gathered_mxfp8(self, operand: GatheredMxfp8MoEInput):
+        from sglang.kernels.ops.moe.moe_finalize_prefill import rounded_finalize_add
+
+        # Materialized routed kernels consume only the ids and weights.
+        topk = StandardTopKOutput(operand.topk_weights, operand.topk_ids, None)
+        routed = self.experts.forward_deferred_finalize(
+            operand.routed, topk, input_scale=operand.routed_scale
+        )
+        shared = self._forward_shared_experts(
+            operand.shared, pre_quant_input=(operand.shared, operand.shared_scale)
+        )
+        return self._finalize_normal_output(
+            rounded_finalize_add(
+                routed.gemm2_out,
+                routed.expanded_idx_to_permuted_idx,
+                routed.expert_weights,
+                shared,
+            ),
+            None,
+        )
+
     def forward_normal(
         self,
         hidden_states: torch.Tensor,
@@ -1902,6 +2080,26 @@ class DeepseekV2MoE(nn.Module):
                 self.experts.dispatcher.register_post_combine_hook(_post_combine_hook)
             )
 
+        rounded_finalize = (
+            self._rounded_prefill_finalize
+            and 8192 <= hidden_states.shape[0] <= 65536
+            and hidden_states.dtype == torch.bfloat16
+            and not self.experts._dwdp_bound
+            and not skip_shared_experts
+            and not (return_moe_output or leave_output_sum)
+            and not torch.compiler.is_compiling()
+            and not get_is_capture_mode()
+            and not is_in_tc_piecewise_cuda_graph()
+            and not is_in_breakable_cuda_graph()
+            and (
+                topk_output.format == TopKOutputFormat.STANDARD
+                or topk_output.format == TopKOutputFormat.BYPASSED
+                and (
+                    topk_output.num_token_non_padded is not None
+                    or topk_output.expert_location_dispatch_info is not None
+                )
+            )
+        )
         deferred_finalize_max_tokens = self._effective_deferred_finalize_max_tokens()
         deferred_finalize = (
             _is_cuda
@@ -1927,7 +2125,7 @@ class DeepseekV2MoE(nn.Module):
             )
         )
 
-        if deferred_finalize:
+        if rounded_finalize or deferred_finalize:
             final_hidden_states = self.experts.forward_deferred_finalize(
                 hidden_states,
                 topk_output,
@@ -1964,6 +2162,20 @@ class DeepseekV2MoE(nn.Module):
                 gemm_output_zero_allocator,
                 pre_quant_input=pre_quant_input,
             )
+
+        if rounded_finalize:
+            from sglang.kernels.ops.moe.moe_finalize_prefill import rounded_finalize_add
+
+            print_info_once(
+                "Running rounded MXFP8 prefill finalize with sharded shared output."
+            )
+            final_hidden_states = rounded_finalize_add(
+                final_hidden_states.gemm2_out,
+                final_hidden_states.expanded_idx_to_permuted_idx,
+                final_hidden_states.expert_weights,
+                shared_output,
+            )
+            return self._finalize_normal_output(final_hidden_states, None)
 
         if return_moe_output or leave_output_sum:
             return MoEOutput(

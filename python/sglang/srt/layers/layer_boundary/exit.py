@@ -615,6 +615,7 @@ class FfnExit:
         "_declared_sum",
         "_scope",
         "_stream",
+        "_scattered_output",
     )
 
     def __init__(
@@ -626,6 +627,7 @@ class FfnExit:
         update_context=None,
     ):
         self._stream = stream
+        self._scattered_output = None
         self.boundary = boundary
         # The same path the entry took: the flags that select it hold for the
         # whole call, and a stage keeps no state between its entry and exit.
@@ -638,6 +640,32 @@ class FfnExit:
         # next input's only on an input-scattered batch.
         self._declared_sum = steps.exit.sum_left_to_next_input
         self._scope = get_forward().scoped(defer_moe_finalize=self.defer_moe_finalize)
+
+    def prepare_mxfp8_finalize_scatter(self, source, forward_batch):
+        """Let a GLM MoE complete this exit's selected equal-shard DP reduction."""
+        from sglang.srt.layers.communication.dp_collective import (
+            prepare_mxfp8_finalize_target,
+        )
+        from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
+
+        steps = self.boundary.plan.path_for(forward_batch)
+        if (
+            self.defer_moe_finalize
+            or self._declared_sum is not None
+            or self._update.applied_at_exit
+            or steps.writes_at_handoff
+            or steps.output.transform is not None
+            or steps.output.sum_impl is not None
+            or self.boundary._dp_reduce_scatter_step(forward_batch, steps)
+            is not dp_reduce_scatterv
+        ):
+            return None
+        target = prepare_mxfp8_finalize_target(
+            get_parallel().tp_group, source, get_dp_global_num_tokens()
+        )
+        if target is not None:
+            self._scattered_output = target.output
+        return target
 
     def __enter__(self) -> FfnExit:
         self._scope.__enter__()
@@ -652,8 +680,13 @@ class FfnExit:
         if not isinstance(hidden_states, torch.Tensor):
             # A deferred MoE finalize handoff, consumed by the next attention input.
             assert self.defer_moe_finalize, "unrequested deferred MoE handoff"
-        else:
+        elif (
+            self._scattered_output is None
+            or hidden_states is not self._scattered_output
+        ):
             hidden_states, residual = self._complete(hidden_states, residual)
+        # A producer writing this invocation's selected local buffer has
+        # already done the sum and row move. Record its usual residual update.
         return self.boundary._record_output(
             hidden_states, residual, self._stream, self._update, self._declared_sum
         )

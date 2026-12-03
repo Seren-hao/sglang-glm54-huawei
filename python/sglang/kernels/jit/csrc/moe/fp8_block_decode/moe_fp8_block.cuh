@@ -145,23 +145,48 @@ struct Shape {
 
 // lanes 4 j .. 4 j + 3 hold the 32-element block j of a bf16 row, one 16-byte vector (8 elements, vector i) each: the
 // block's e4m3 bytes under its UE8M0 scale into x8[8 i, 8 i + 8), the scale byte into sf[i / 4]
-SGL_DEVICE void quant_mx8(const AlignedVector<uint32_t, 4>& v, uint32_t i, uint8_t* x8, uint8_t* sf) {
-  uint32_t m = 0;
+// FlashInfer's BF16 input quantizer ignores NaNs when a finite group value exists,
+// clamps before converting to E4M3, and treats the smallest UE8M0 bin specially.
+SGL_DEVICE uint32_t flashinfer_mx_input_scale(const AlignedVector<uint32_t, 4>& v) {
+  uint32_t pair = v[0] & 0x7fff7fffu;
 #pragma unroll
-  for (uint32_t j = 0; j < 4; ++j) {
-    m = max(m, max(v[j] & 0x7FFFu, (v[j] >> 16) & 0x7FFFu));
+  for (uint32_t j = 1; j < 4; ++j) {
+    asm("max.bf16x2 %0, %1, %2;" : "=r"(pair) : "r"(pair), "r"(v[j] & 0x7fff7fffu));
   }
-  m = max(m, __shfl_xor_sync(warp::kFullMask, m, 1));
-  m = max(m, __shfl_xor_sync(warp::kFullMask, m, 2));
-  const uint32_t sb = mxfp4_moe::ue8m0_round_up(__uint_as_float(m << 16));
-  const float inv = __uint_as_float((254u - sb) << 23);
+  float amax = fmaxf(__uint_as_float(pair << 16), __uint_as_float(pair & 0xffff0000u));
+  amax = fmaxf(amax, __shfl_xor_sync(warp::kFullMask, amax, 1));
+  amax = fmaxf(amax, __shfl_xor_sync(warp::kFullMask, amax, 2));
+  const uint32_t bits = __float_as_uint(__fmul_rn(amax, 1.0f / 448.0f));
+  const uint32_t exp = (bits >> 23) & 0xffu, mant = bits & 0x7fffffu;
+  return min(254u, exp + (mant != 0 && (exp != 0 || mant > 0x400000u)));
+}
+
+template <bool kFlashInferInput = false>
+SGL_DEVICE void quant_mx8(const AlignedVector<uint32_t, 4>& v, uint32_t i, uint8_t* x8, uint8_t* sf) {
+  uint32_t sb;
+  if constexpr (kFlashInferInput) {
+    sb = flashinfer_mx_input_scale(v);
+  } else {
+    uint32_t m = 0;
+#pragma unroll
+    for (uint32_t j = 0; j < 4; ++j) {
+      m = max(m, max(v[j] & 0x7FFFu, (v[j] >> 16) & 0x7FFFu));
+    }
+    m = max(m, __shfl_xor_sync(warp::kFullMask, m, 1));
+    m = max(m, __shfl_xor_sync(warp::kFullMask, m, 2));
+    sb = mxfp4_moe::ue8m0_round_up(__uint_as_float(m << 16));
+  }
+  const float inv = kFlashInferInput && sb == 0 ? 0.0f : __uint_as_float((254u - sb) << 23);
   uint32_t w[4];
 #pragma unroll
   for (uint32_t j = 0; j < 4; ++j) {
-    w[j] = __nv_cvt_float2_to_fp8x2(
-        make_float2(__uint_as_float(v[j] << 16) * inv, __uint_as_float(v[j] & 0xFFFF0000u) * inv),
-        __NV_SATFINITE,
-        __NV_E4M3);
+    float lo = __uint_as_float(v[j] << 16) * inv;
+    float hi = __uint_as_float(v[j] & 0xffff0000u) * inv;
+    if constexpr (kFlashInferInput) {
+      lo = fmaxf(-448.0f, fminf(448.0f, lo));
+      hi = fmaxf(-448.0f, fminf(448.0f, hi));
+    }
+    w[j] = __nv_cvt_float2_to_fp8x2(make_float2(lo, hi), __NV_SATFINITE, __NV_E4M3);
   }
   *reinterpret_cast<uint2*>(x8 + 8 * i) = make_uint2(w[0] | (w[1] << 16), w[2] | (w[3] << 16));
   if (i % 4 == 0) sf[i / 4] = static_cast<uint8_t>(sb);
@@ -169,7 +194,7 @@ SGL_DEVICE void quant_mx8(const AlignedVector<uint32_t, 4>& v, uint32_t i, uint8
 
 // The MXFP4 decode MoE's routing in CTAs 0 and 1; CTA 2 + t: |x| max of token t (bf16 magnitudes order like their
 // bits). The amax loads run before the MoE kernel's weight stream fills the memory system.
-template <class S, bool kPacked, uint32_t kWords, bool kMx>
+template <class S, bool kPacked, uint32_t kWords, bool kMx, bool kFlashInferInput = false>
 __global__ void __launch_bounds__(kRouteThreads, 1) route_amax_kernel(
     const RouteParams p,
     const uint32_t* __restrict__ x,
@@ -189,7 +214,7 @@ __global__ void __launch_bounds__(kRouteThreads, 1) route_amax_kernel(
     if (tid < S::kHidden / 8) {
       AlignedVector<uint32_t, 4> v;
       v.load(x + size_t(t) * (S::kHidden / 2), tid);
-      quant_mx8(v, tid, x8 + size_t(t) * S::kHidden, x_sf + size_t(t) * (S::kHidden / 32));
+      quant_mx8<kFlashInferInput>(v, tid, x8 + size_t(t) * S::kHidden, x_sf + size_t(t) * (S::kHidden / 32));
     }
     return;
   }
@@ -973,7 +998,8 @@ template <
     bool kEP = false,
     bool kMx = false,
     bool kCkpt = false,
-    bool kHasFusedShared = false>
+    bool kHasFusedShared = false,
+    bool kFlashInferEpilogue = false>
 SGL_DEVICE void moe_kernel_impl(
     const CUtensorMap& tmap_w13,
     const CUtensorMap& tmap_w2,
@@ -1684,7 +1710,12 @@ SGL_DEVICE void moe_kernel_impl(
           const float other = __shfl_xor_sync(warp::kFullMask, d[0][n], kCkpt ? 1 : 8);
           // kAct(gate, up): [up; gate] rows hold up first, [gate; up] gate first
           d[1][n] = first ? (kCkpt ? kAct(d[0][n], other) : kAct(other, d[0][n])) : 0.0f;
-          const uint32_t m = warp::reduce_max(__float_as_uint(fabsf(d[1][n])));
+          uint32_t magnitude = __float_as_uint(fabsf(d[1][n]));
+          if constexpr (kFlashInferEpilogue) {
+            // Unsigned max with IEEE fmax NaN semantics and no contribution from the unused half of each pair.
+            magnitude = first && magnitude <= 0x7f800000u ? magnitude + 1u : 0u;
+          }
+          const uint32_t m = warp::reduce_max(magnitude);
           if (lane_id == 0) smem.xch[q][n] = m;
         }
         ptx::bar_sync(BAR_EPI_ALL, 128);
@@ -1694,12 +1725,23 @@ SGL_DEVICE void moe_kernel_impl(
 #pragma unroll
         for (uint32_t n = 0; n < kBlockN; ++n) {
           if (n < n_tok) {
-            const uint32_t sb = mxfp4_moe::ue8m0_round_up(__uint_as_float(max(smem.xch[q][n], smem.xch[q ^ 1u][n])));
-            if (lane_id == n) my_sb = sb;
-            if (first) {
-              act8[size_t(row_base + n) * kInter + ch] =
-                  __nv_fp8_e4m3(d[1][n] * __uint_as_float((254u - sb) << 23)).__x;
+            const uint32_t magnitude = max(smem.xch[q][n], smem.xch[q ^ 1u][n]);
+            uint32_t sb;
+            float inv;
+            if constexpr (kFlashInferEpilogue) {
+              // TRT-LLM's FC1 epilogue uses a unit scale when fmax.ftz gives zero.
+              // Its E8M0-to-BF16 reciprocal also represents 2^-127 when sb == 254.
+              const uint32_t bits = magnitude ? magnitude - 1u : 0x7fc00000u;
+              const float amax = bits < 0x00800000u ? 448.0f : __uint_as_float(bits);
+              sb = __nv_cvt_float_to_e8m0(__fmul_rn(amax, 1.0f / 448.0f), __NV_SATFINITE, cudaRoundPosInf);
+              const auto reciprocal = __nv_cvt_e8m0_to_bf16raw(static_cast<uint8_t>(254u - sb));
+              inv = __uint_as_float(static_cast<uint32_t>(reciprocal.x) << 16);
+            } else {
+              sb = mxfp4_moe::ue8m0_round_up(__uint_as_float(magnitude));
+              inv = __uint_as_float((254u - sb) << 23);
             }
+            if (lane_id == n) my_sb = sb;
+            if (first) act8[size_t(row_base + n) * kInter + ch] = __nv_fp8_e4m3(d[1][n] * inv).__x;
           }
         }
         const uint32_t kb = 2 * tile + q / 2;
@@ -1788,7 +1830,16 @@ SGL_DEVICE void moe_kernel_impl(
 #pragma unroll
               for (uint32_t i = 0; i < 8; ++i) {
                 const uint32_t n = c * 8 + i;
-                if (n < n_tok) p.gemm2_out[size_t(row_base + n) * kHidden + o] = __float2bfloat16_rn(d[m][n]);
+                if (n < n_tok) {
+                  const auto pos = size_t(row_base + n) * kHidden + o;
+                  if constexpr (kFlashInferEpilogue) {
+                    uint32_t packed;
+                    asm("cvt.rn.satfinite.bf16x2.f32 %0, %1, %1;" : "=r"(packed) : "f"(d[m][n]));
+                    reinterpret_cast<uint16_t*>(p.gemm2_out)[pos] = static_cast<uint16_t>(packed);
+                  } else {
+                    p.gemm2_out[pos] = __float2bfloat16_rn(d[m][n]);
+                  }
+                }
               }
             }
           }
@@ -1819,14 +1870,16 @@ template <
     uint32_t kBudget,
     bool kEP = false,
     bool kMx = false,
-    bool kCkpt = false>
+    bool kCkpt = false,
+    bool kFlashInferEpilogue = false>
 __global__ __launch_bounds__(kThreads, 1) void moe_kernel(
     const __grid_constant__ CUtensorMap tmap_w13,
     const __grid_constant__ CUtensorMap tmap_w2,
     const __grid_constant__ CUtensorMap tmap_x,
     const __grid_constant__ CUtensorMap tmap_act,
     const Params p) {
-  moe_kernel_impl<Sh, kFc1Prefetch, kFc2Prefetch, kAct, kDomains, kTileDomains, kBudget, kEP, kMx, kCkpt>(
+  moe_kernel_impl<
+      Sh, kFc1Prefetch, kFc2Prefetch, kAct, kDomains, kTileDomains, kBudget, kEP, kMx, kCkpt, false, kFlashInferEpilogue>(
       tmap_w13, tmap_w2, tmap_x, tmap_act, nullptr, nullptr, p);
 }
 
@@ -1904,13 +1957,9 @@ std::array<CUtensorMap, 4> make_maps(const void* w13, const void* w2, uint8_t* w
 // one CTA per SM, the PDL secondary of the routing kernel; kOversized: in SM107's oversized shared memory
 template <auto kKernel, bool kOversized>
 void launch(
-    DLDevice dev,
-    uint32_t smem,
-    const std::array<CUtensorMap, 4>& maps,
-    const device::fp8_block_moe::Params& params,
-    uint32_t sm_margin = 0) {
+    DLDevice dev, uint32_t smem, const std::array<CUtensorMap, 4>& maps, const device::fp8_block_moe::Params& params) {
   constexpr uint32_t kThreads = device::fp8_block_moe::kThreads;
-  const uint32_t num_sms = runtime::get_sm_count(dev.device_id) - sm_margin;
+  const uint32_t num_sms = runtime::get_sm_count(dev.device_id);
   if constexpr (kOversized) {
 #if CUDART_VERSION >= 13040
     int oversized_bytes = 0;
@@ -1957,8 +2006,8 @@ template <
     uint32_t kDomains = 1,
     bool kTileDomains = false,  // see moe_kernel
     bool kOversized = false,
-    bool kMx = false>  // block-scaled MMA on the flashinfer_trtllm runner's MXFP8 experts; tokens and intermediate
-                       // in MXFP8
+    bool kMx = false,               // block-scaled MMA on the TRT-LLM MXFP8 expert layout
+    bool kFlashInferQuant = false>  // match the CuTe input quantizer and TRT-LLM epilogues
 struct FP8BlockDecodeMoE {
   using Sh = device::fp8_block_moe::Shape<kNumExperts, kTopK, kHidden, kInter, kBlockN>;
 
@@ -1978,8 +2027,7 @@ struct FP8BlockDecodeMoE {
       tvm::ffi::TensorView gemm2_out,
       tvm::ffi::TensorView expanded_idx,
       tvm::ffi::Optional<tvm::ffi::TensorView> topk_weights,
-      tvm::ffi::Optional<tvm::ffi::TensorView> sm_domain,
-      int64_t sm_margin) {
+      tvm::ffi::Optional<tvm::ffi::TensorView> sm_domain) {
     using namespace host;
     using namespace device::fp8_block_moe;
     auto T = SymbolicSize{"num_tokens"};
@@ -2035,8 +2083,6 @@ struct FP8BlockDecodeMoE {
       CHECK_HOST(reinterpret_cast<uintptr_t>(topk_weights.value().data_ptr()) % 8 == 0);
     }
     const DLDevice dev = device.unwrap();
-    CHECK_HOST(sm_margin >= 0 && sm_margin < runtime::get_sm_count(dev.device_id)) << "sm_margin = " << sm_margin;
-    CHECK_HOST(kDomains == 1 || sm_margin == 0) << "sm_margin requires a single locality domain";
 
     const auto ws = static_cast<uint8_t*>(workspace.data_ptr());
     const auto counters = reinterpret_cast<uint32_t*>(ws + Sh::kCountersOffset);
@@ -2057,7 +2103,8 @@ struct FP8BlockDecodeMoE {
     };
     const uint32_t num_words = div_ceil(num_tokens, 32u);
     const auto pick = [&]<uint32_t kWords>() {
-      return packed ? route_amax_kernel<Sh, true, kWords, kMx> : route_amax_kernel<Sh, false, kWords, kMx>;
+      return packed ? route_amax_kernel<Sh, true, kWords, kMx, kFlashInferQuant>
+                    : route_amax_kernel<Sh, false, kWords, kMx, kFlashInferQuant>;
     };
     const auto route = num_words <= 1   ? pick.template operator()<1>()
                        : num_words <= 2 ? pick.template operator()<2>()
@@ -2069,8 +2116,18 @@ struct FP8BlockDecodeMoE {
     constexpr uint32_t kBudget = kOversized ? kOversizedSmemBudget : kSmemBudget;
     constexpr uint32_t kSmem = host::fp8_block_moe::kSmem<Sh, kBudget, kMx>;
     static_assert(kSmem <= kBudget, "smem");
-    constexpr auto kernel =
-        moe_kernel<Sh, kFc1Prefetch, kFc2Prefetch, kAct, kDomains, kTileDomains, kBudget, false, kMx>;
+    constexpr auto kernel = moe_kernel<
+        Sh,
+        kFc1Prefetch,
+        kFc2Prefetch,
+        kAct,
+        kDomains,
+        kTileDomains,
+        kBudget,
+        false,
+        kMx,
+        false,
+        kFlashInferQuant>;
     if constexpr (kDomains > 1) {
       CHECK_HOST(sm_domain.has_value()) << "kDomains > 1 needs the SM locality-domain map";
       TensorMatcher({static_cast<int64_t>(runtime::get_sm_count(dev.device_id))})
@@ -2098,8 +2155,7 @@ struct FP8BlockDecodeMoE {
         dev,
         kSmem,
         host::fp8_block_moe::make_maps<Sh, kMx>(w13.data_ptr(), w2.data_ptr(), ws, num_tokens, num_tokens * kTopK),
-        params,
-        static_cast<uint32_t>(sm_margin));
+        params);
   }
 
   static void run_fused_router(
@@ -2259,8 +2315,7 @@ struct FP8BlockDecodeMoE {
           dev,
           kSmem,
           host::fp8_block_moe::make_maps<Sh, kMx>(w13.data_ptr(), w2.data_ptr(), ws, num_tokens, num_tokens * kTopK),
-          params,
-          static_cast<uint32_t>(sm_margin));
+          params);
     }
   }
 };
@@ -2300,8 +2355,7 @@ struct FP8BlockDecodeMoEFusedShared {
       const void* sh_w2_ptr,
       uint8_t* ws,
       uint32_t num_tokens,
-      const device::fp8_block_moe::Params& params,
-      uint32_t sm_margin) {
+      const device::fp8_block_moe::Params& params) {
     using namespace host;
     using namespace device::fp8_block_moe;
     constexpr uint32_t kBudget = kSmemBudget;
@@ -2312,7 +2366,7 @@ struct FP8BlockDecodeMoEFusedShared {
     const auto maps = host::fp8_block_moe::make_maps<Sh, kMx>(w13_ptr, w2_ptr, ws, num_tokens, total_rows);
     const auto sh_maps = make_shared_maps(sh_w13_ptr, sh_w2_ptr);
     runtime::set_max_dynamic_smem_per_device<kernel>(dev, kSmem);
-    const uint32_t num_sms = runtime::get_sm_count(dev.device_id) - sm_margin;
+    const uint32_t num_sms = runtime::get_sm_count(dev.device_id);
     const uint32_t grid = num_sms * runtime::get_blocks_per_sm(kernel, kThreads, kSmem);
     LaunchKernel(grid, kThreads, dev, kSmem)
         .enable_pdl(true)(kernel, maps[0], maps[1], maps[2], maps[3], sh_maps[0], sh_maps[1], params);
@@ -2470,8 +2524,7 @@ struct FP8BlockDecodeMoEFusedShared {
         sh_w2.data_ptr(),
         ws,
         num_tokens,
-        params,
-        static_cast<uint32_t>(sm_margin));
+        params);
   }
 
   static void run_fused_router_shared(
@@ -2612,8 +2665,7 @@ struct FP8BlockDecodeMoEFusedShared {
           sh_w2.data_ptr(),
           ws,
           num_tokens,
-          params,
-          static_cast<uint32_t>(sm_margin));
+          params);
     }
   }
 
@@ -2748,8 +2800,7 @@ struct FP8BlockDecodeMoEFusedShared {
           sh_w2.data_ptr(),
           ws,
           num_tokens,
-          params,
-          static_cast<uint32_t>(sm_margin));
+          params);
     }
   }
 };

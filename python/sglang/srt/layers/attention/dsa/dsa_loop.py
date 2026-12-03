@@ -58,6 +58,8 @@ SPARSE_TOPK_GRANULARITY = 128
 #     split count has halved; kt_trt_split_decode.py).
 SPLIT_DECODE_MAX_ROWS = 64
 TRTLLM_SPLIT_DECODE_MAX_ROWS = 16
+# B200, 64 heads and Top-K 2048: decode batches and EAGLE verify rows.
+_FP4_DECODE_ROWS = frozenset((*range(1, 9), 12, 16, 18, 24, 30, 36, 42, 48))
 # FlashMLA's tcgen05 sparse decode on a bf16 or unscaled fp8 cache runs exactly this many
 # heads; under DP attention a rank holds them all. It splits the KV itself, so it takes any
 # row count from FLASHMLA_DECODE_MIN_ROWS on. Measured on VR at 64 heads, Top-K 2048 +
@@ -91,7 +93,7 @@ def split_decode_applies(
 ) -> bool:
     """Whether this flashmla_sparse decode-phase call runs ``forward_split_decode``."""
     rows = q_all.shape[0]
-    packed = _is_packed_fp8(backend, kv_cache)
+    packed = is_packed_kv(backend, kv_cache)
     return (
         _split_decode_call(backend, layer=layer, forward_batch=forward_batch)
         and attn_sink is None
@@ -107,40 +109,47 @@ def split_decode_applies(
     )
 
 
-def _is_packed_fp8(backend, kv_cache: torch.Tensor) -> bool:
-    """Whether ``kv_cache`` holds fp8_ds_mla rows: e4m3 latent with a scale per
-    128 dims and a bf16 RoPE tail, which the bf16 kernels read dequantized."""
-    return backend.dsa_kv_cache_store_fp8 and kv_cache.dtype == torch.float8_e4m3fn
+def is_packed_kv(backend, kv_cache: torch.Tensor) -> bool:
+    """Whether the DSA KV rows contain a block-scaled latent and a BF16 RoPE tail."""
+    return (
+        kv_cache.dtype == torch.float8_e4m3fn and backend.dsa_kv_cache_store_fp8
+    ) or (kv_cache.dtype == torch.uint8 and backend.dsa_kv_cache_store_fp4)
+
+
+def gather_packed_kv(
+    kv_cache: torch.Tensor, slots: torch.Tensor, *, allow_negative_slots: bool = False
+) -> torch.Tensor:
+    """Gather packed DSA rows in token order with BF16 latent and RoPE columns."""
+    if kv_cache.dtype == torch.uint8:
+        from sglang.kernels.ops.kvcache.dsa_fp4 import gather_dsa_fp4
+
+        return gather_dsa_fp4(kv_cache, slots)
+
+    from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
+        dequantize_k_cache_paged_dsa,
+    )
+
+    return dequantize_k_cache_paged_dsa(
+        kv_cache, slots.contiguous(), allow_negative_slots=allow_negative_slots
+    )
 
 
 def dequant_selected(
     kv_cache: torch.Tensor, slots: torch.Tensor, *, keep_physical_slots: bool = False
 ):
-    """``(rows, indices)``: the bf16 rows of a packed fp8 cache at ``slots``
+    """``(rows, indices)``: the bf16 rows of a packed cache at ``slots``
     ``[queries, keys]`` (-1 masked), and the indices that address them, query q's
     k-th key at row ``q * keys + k``. A masked key reads the reserved slot 0.
     ``keep_physical_slots`` leaves the indices unchanged for a consumer that
     derives each compact address from its query/key position and uses the slots
     only for masking.
     """
-    from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
-        dequantize_k_cache_paged_dsa,
-    )
-
+    rows = gather_packed_kv(kv_cache, slots.reshape(-1), allow_negative_slots=True)
     if keep_physical_slots:
-        return (
-            dequantize_k_cache_paged_dsa(
-                kv_cache, slots.reshape(-1), allow_negative_slots=True
-            ),
-            slots,
-        )
+        return rows, slots
 
-    valid = slots >= 0
-    rows = dequantize_k_cache_paged_dsa(
-        kv_cache, torch.where(valid, slots, 0).reshape(-1)
-    )
     local = torch.arange(slots.numel(), dtype=slots.dtype, device=slots.device)
-    return rows, torch.where(valid, local.view_as(slots), -1)
+    return rows, torch.where(slots >= 0, local.view_as(slots), -1)
 
 
 def flashmla_decode_applies(
@@ -179,6 +188,7 @@ def trtllm_query_in_place(backend, layer: RadixAttention) -> bool:
 _FLASHMLA_DECODE_MARKERS = {
     torch.bfloat16: "HAS_BF16_SPARSE_DECODE",
     torch.float8_e4m3fn: "HAS_FP8_576_SPARSE_DECODE",
+    torch.uint8: "HAS_GLM_FP4_576_SPARSE_DECODE",
 }
 
 
@@ -719,23 +729,7 @@ def forward_split_decode(
 
     num_rows = q.shape[0]
     current_kv = backend.kv_layers.read(layer.layer_id).key()
-    packed = _is_packed_fp8(backend, current_kv)
-    if not packed and flashmla_decode_applies(
-        backend, layer, rows=num_rows, kv_dtype=current_kv.dtype
-    ):
-        if q_rope is not None:
-            q = _whole_query(
-                q[:, : layer.tp_q_head_num], q_rope[:, : layer.tp_q_head_num]
-            )
-        return _flashmla_split_decode(
-            backend,
-            layer=layer,
-            forward_batch=forward_batch,
-            q=q,
-            prefix_slots=prefix_slots,
-            current_kv=current_kv,
-            sm_scale=sm_scale,
-        )
+    packed = is_packed_kv(backend, current_kv)
     kv_a, idx_a = current_kv, prefix_slots
     kv_b = idx_b = valid_rows = None
     if layer.loop_prefix_layer_id is not None:
@@ -749,24 +743,100 @@ def forward_split_decode(
         )
         kv_a = backend.kv_layers.read(layer.loop_prefix_layer_id).key()
         kv_b = current_kv
-    # Split-K reads the physical slots directly with unit key stride.
-    compact_kv = False
-    if (
+    use_flashmla_fp4 = (
+        packed
+        and kv_a.dtype == torch.uint8
+        and backend.loop_fused_fp4_decode is not False
+        and envs.SGLANG_ENABLE_GLM_LOOP_FLASHMLA_FP4_DECODE.get()
+        and backend.device_capability == (10, 0)
+        # One EAGLE request verifies six rows; smaller ordinary decodes use split-K.
+        and (num_rows == 6 or num_rows >= FLASHMLA_DECODE_MIN_ROWS)
+        and _flashmla_decode_supported(backend, layer, kv_a.dtype)
+        and _flashmla_fp4_bank_supported(kv_a, idx_a, 2048)
+        and (kv_b is None or _flashmla_fp4_bank_supported(kv_b, idx_b, 128))
+        and q.stride(-1) == 1
+        and q.stride(0) % 8 == 0
+        and q.stride(1) % 8 == 0
+        and q.data_ptr() % 16 == 0
+    )
+    if use_flashmla_fp4 or (
+        not packed
+        and flashmla_decode_applies(backend, layer, rows=num_rows, kv_dtype=kv_a.dtype)
+    ):
+        if use_flashmla_fp4:
+            from sglang.srt.utils.log_utils import print_info_once
+
+            print_info_once("GLM LoopLM FlashMLA sparse decode reads block-16 FP4 KV.")
+        if q_rope is not None:
+            q = _whole_query(
+                q[:, : layer.tp_q_head_num], q_rope[:, : layer.tp_q_head_num]
+            )
+        return _flashmla_split_decode(
+            backend,
+            layer=layer,
+            forward_batch=forward_batch,
+            q=q,
+            kv=kv_a,
+            slots=idx_a,
+            extra_kv=kv_b,
+            extra_slots=idx_b,
+            valid_rows=valid_rows,
+            sm_scale=sm_scale,
+        )
+    physical_indices = (
         packed
         and backend.device_sm_major == 10
         and idx_a.stride(-1) == 1
         and (idx_b is None or idx_b.stride(-1) == 1)
-    ):
+    )
+    single_split_output = (
+        idx_b is None
+        and num_rows in (42, 48)
+        and envs.SGLANG_OPT_GLM_LOOP_SINGLE_SPLIT_OUTPUT.get()
+    )
+    fused_fp4 = (
+        physical_indices
+        and kv_a.dtype == torch.uint8
+        and layer.tp_q_head_num == 64
+        and idx_a.shape[1] == 2048
+        and (idx_b is None or idx_b.shape[1] == 128)
+        and (
+            backend.loop_fused_fp4_decode
+            if backend.loop_fused_fp4_decode is not None
+            else (
+                num_rows in _FP4_DECODE_ROWS
+                and (num_rows != 42 or idx_b is not None or single_split_output)
+            )
+        )
+    )
+    if fused_fp4:
+        from sglang.srt.utils.log_utils import print_info_once
+
+        print_info_once("GLM LoopLM sparse decode reads block-16 FP4 KV in attention.")
+    compact_kv = False
+    if physical_indices and not fused_fp4:
         compact_override = envs.SGLANG_ENABLE_GLM_LOOP_COMPACT_KV_DECODE.get()
         compact_kv = (
             backend.device_capability == (10, 0) and layer.tp_q_head_num == 64
             if compact_override is None
             else compact_override
         )
-    if packed:
+    if packed and not fused_fp4:
         kv_a, idx_a = dequant_selected(kv_a, idx_a, keep_physical_slots=compact_kv)
         if kv_b is not None:
             kv_b, idx_b = dequant_selected(kv_b, idx_b, keep_physical_slots=compact_kv)
+    direct_output = (
+        single_split_output
+        and (fused_fp4 or (compact_kv and num_rows == 48))
+        and backend.device_capability == (10, 0)
+        and layer.tp_q_head_num == 64
+    )
+    if direct_output:
+        from sglang.srt.utils.log_utils import print_info_once
+
+        print_info_once(
+            "GLM LoopLM SM100 single-split verify writes BF16 output directly."
+        )
     return sparse_mla_decode(
         q=q,
         q_rope=q_rope,
@@ -781,6 +851,7 @@ def forward_split_decode(
         valid_rows=valid_rows,
         fused_fp8=backend.loop_fused_fp8_decode,
         compact_kv=compact_kv,
+        enable_single_split_output=direct_output,
     )
 
 
@@ -796,45 +867,50 @@ def _whole_query(q: torch.Tensor, q_rope: torch.Tensor) -> torch.Tensor:
     return torch.cat([q, q_rope], dim=-1)
 
 
+def _flashmla_fp4_bank_supported(kv, slots, width: int) -> bool:
+    from sglang.kernels.ops.kvcache.dsa_fp4 import DSA_FP4_ROW_BYTES
+
+    return (
+        kv.dtype == torch.uint8
+        and kv.shape[1:] == (1, DSA_FP4_ROW_BYTES)
+        and kv.is_contiguous()
+        and kv.data_ptr() % 16 == 0
+        and slots.dtype == torch.int32
+        and slots.shape[-1] == width
+        and slots.stride(-1) == 1
+        and slots.stride(0) % 2 == 0
+        and slots.data_ptr() % 8 == 0
+    )
+
+
 def _flashmla_split_decode(
     backend,
     *,
     layer: RadixAttention,
     forward_batch: ForwardBatch,
     q: torch.Tensor,
-    prefix_slots: torch.Tensor,
-    current_kv: torch.Tensor,
+    kv: torch.Tensor,
+    slots: torch.Tensor,
+    extra_kv: Optional[torch.Tensor],
+    extra_slots: Optional[torch.Tensor],
+    valid_rows: Optional[torch.Tensor],
     sm_scale: float,
 ) -> torch.Tensor:
-    """``forward_split_decode`` on FlashMLA's sparse decode (bf16, or an unscaled
-    fp8 cache dequantized to bf16 keys): both banks of a later cycle in one
-    softmax (the window as its extra cache), split over the SMs and combined in
-    fp32 by FlashMLA."""
+    """Read one or both physical KV banks in a single FlashMLA softmax."""
     from sglang.kernels.ops.attention.flash_mla_interface import flash_mla_with_kvcache
 
     num_rows = q.shape[0]
     q = q[:, : layer.tp_q_head_num].unsqueeze(1)
     extra = {}
-    valid_rows = None
-    kv = current_kv
-    if layer.loop_prefix_layer_id is not None:
-        current_slots, valid_rows, _ = _current_bank_window(
-            backend,
-            layer=layer,
-            forward_batch=forward_batch,
-            num_rows=num_rows,
-            dtype=prefix_slots.dtype,
-            leading_in_range=False,
-        )
-        kv = backend.kv_layers.read(layer.loop_prefix_layer_id).key()
+    if extra_kv is not None:
         extra = dict(
-            extra_k_cache=current_kv.view(-1, 1, 1, current_kv.shape[-1]),
-            extra_indices_in_kvcache=current_slots.unsqueeze(1),
+            extra_k_cache=extra_kv.view(-1, 1, 1, extra_kv.shape[-1]),
+            extra_indices_in_kvcache=extra_slots.unsqueeze(1),
         )
     schedule = _flashmla_schedule(
         backend,
         forward_batch,
-        (num_rows, prefix_slots.shape[-1], bool(extra), kv.dtype),
+        (num_rows, slots.shape[-1], bool(extra), kv.dtype),
     )
     out, _ = flash_mla_with_kvcache(
         q=q,
@@ -844,8 +920,8 @@ def _flashmla_split_decode(
         head_dim_v=layer.v_head_dim,
         tile_scheduler_metadata=schedule,
         softmax_scale=sm_scale,
-        is_fp8_kvcache=kv.dtype == torch.float8_e4m3fn,
-        indices=prefix_slots.unsqueeze(1),
+        is_fp8_kvcache=kv.dtype in (torch.float8_e4m3fn, torch.uint8),
+        indices=slots.unsqueeze(1),
         use_legacy=False,
         **extra,
     )
@@ -941,7 +1017,7 @@ def forward_flashmla_kv_decode(
 def _packed_pages(backend, kv_cache: torch.Tensor) -> torch.Tensor:
     """A packed fp8 pool as the ``[pages, page size, 1, bytes]`` blocks
     FlashMLA's decode addresses by token row."""
-    if not _is_packed_fp8(backend, kv_cache):
+    if kv_cache.dtype != torch.float8_e4m3fn or not backend.dsa_kv_cache_store_fp8:
         raise NotImplementedError(
             "GLM LoopLM decodes on flashmla_kv over the tile-scaled fp8 rows; "
             f"got a {kv_cache.dtype} cache of {kv_cache.shape[-1]}-byte rows. "
@@ -1355,16 +1431,12 @@ def _ragged_banks(
     dtype: torch.dtype,
 ):
     """``(prefix rows, current rows, window slots, valid_rows)`` of a RAGGED
-    prefill over a packed fp8 cache: both banks dequantized to bf16 in the
+    prefill over a packed cache: both banks dequantized to bf16 in the
     batch's ragged row order, and each query's causal window over that order.
 
     The current bank is read back from the cache like the prefix one, so its
-    keys carry the same fp8 rounding a later chunk or a decode step sees.
+    keys carry the same rounding a later chunk or a decode step sees.
     """
-    from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
-        dequantize_k_cache_paged_dsa,
-    )
-
     full_ids = _ragged_token_ids(backend)
     # A token past the window has no slot there and is read by no query.
     window_ids = _window_slot_ids(
@@ -1382,8 +1454,8 @@ def _ragged_banks(
     slots = torch.where(logical >= 0, logical + bases.reshape(-1, 1), -1)
     slots = torch.where(valid_rows.reshape(-1, 1), slots, 0).to(dtype)
     return (
-        dequantize_k_cache_paged_dsa(prefix_kv, full_ids),
-        dequantize_k_cache_paged_dsa(current_kv, window_ids),
+        gather_packed_kv(prefix_kv, full_ids),
+        gather_packed_kv(current_kv, window_ids),
         slots,
         valid_rows,
     )
@@ -1426,7 +1498,8 @@ def forward_dual_bank(
     current_kv = backend.kv_layers.read(layer.layer_id).key()
     # Dequantized banks are addressed by the indices built below, not by the
     # pool slots the extra-KV launch rebuilds for its window.
-    reads_pool_rows = not ragged and not _is_packed_fp8(backend, prefix_kv)
+    packed = is_packed_kv(backend, prefix_kv)
+    reads_pool_rows = not ragged and not packed
     if ragged:
         prefix_kv, current_kv, current_slots, valid_rows = _ragged_banks(
             backend,
@@ -1446,7 +1519,7 @@ def forward_dual_bank(
             dtype=prefix_slots.dtype,
             leading_in_range=False,
         )
-        if _is_packed_fp8(backend, prefix_kv):
+        if packed:
             prefix_kv, prefix_slots = dequant_selected(prefix_kv, prefix_slots)
             current_kv, current_slots = dequant_selected(current_kv, current_slots)
     for name, kv_cache in (("prefix", prefix_kv), ("current", current_kv)):
@@ -1854,12 +1927,12 @@ def check_dual_bank_supported(
     layer: RadixAttention,
     dsa_impl: str,
     fused_topk_is_ragged: bool,
-    packed_fp8: bool = False,
+    packed_kv: bool = False,
 ) -> None:
     """Reject the routes whose index space the two banks cannot share.
 
     A RAGGED transform hands back rows of the batch's gathered KV. Both banks
-    follow it only over a packed fp8 cache, which flashmla_sparse dequantizes
+    follow it only over a packed cache, which flashmla_sparse dequantizes
     in that same row order (``_ragged_banks``).
     """
     if dsa_impl not in ("flashmla_sparse", "trtllm", "prims_ts", "flashmla_kv"):
@@ -1867,7 +1940,7 @@ def check_dual_bank_supported(
             "GLM LoopLM later cycles run on flashmla_sparse, trtllm or prims_ts, "
             f"and decode on flashmla_kv; got {dsa_impl!r} for layer {layer.layer_id}"
         )
-    if fused_topk_is_ragged and not (packed_fp8 and dsa_impl == "flashmla_sparse"):
+    if fused_topk_is_ragged and not (packed_kv and dsa_impl == "flashmla_sparse"):
         raise NotImplementedError(
             "GLM LoopLM later cycles need physical Top-K slots; the RAGGED "
             "transform is selected by flashmla_sparse_q8"

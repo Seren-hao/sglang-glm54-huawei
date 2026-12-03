@@ -5078,6 +5078,7 @@ def _prefix_valid_mla_write_loc(loc_2d, commit_lens, cache_k_nope):
 
 
 class MLATokenToKVPool(KVCache, MLAKVView):
+    dsa_kv_cache_store_fp4 = False
     # fp8_ds_mla tile scales rounded up to powers of two (Kimi-K3.1)
     kv_scale_ue8m0 = False
     fp8_cast_on_write = False
@@ -5118,11 +5119,18 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             and dtype == torch.float8_e4m3fn
             and override_kv_cache_dim is not None
         )
+        self.dsa_kv_cache_store_fp4 = (
+            use_dsa
+            and dtype == getattr(torch, "float4_e2m1fn_x2", None)
+            and override_kv_cache_dim is not None
+        )
+        if self.dsa_kv_cache_store_fp4:
+            self.store_dtype = torch.uint8
         # When override_kv_cache_dim is provided with dsa model, we assume the
         # override kv cache dim is correct and use it directly.
         self.kv_cache_dim = (
             override_kv_cache_dim
-            if self.dsa_kv_cache_store_fp8
+            if self.dsa_kv_cache_store_fp8 or self.dsa_kv_cache_store_fp4
             else (kv_lora_rank + qk_rope_head_dim)
         )
 
@@ -5228,7 +5236,7 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         if self.layer_transfer_counter is not None:
             self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
 
-        if self.store_dtype != self.dtype:
+        if self.store_dtype != self.dtype and not self.dsa_kv_cache_store_fp4:
             return self.kv_buffer[layer_id - self.start_layer].view(self.dtype)
 
         return self.kv_buffer[layer_id - self.start_layer]
@@ -5237,6 +5245,10 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         if self.layer_transfer_counter is not None:
             self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
 
+        if self.dsa_kv_cache_store_fp4:
+            # Packed latent and its block scales, without the BF16 RoPE tail.
+            latent_bytes = self.kv_cache_dim - 2 * self.qk_rope_head_dim
+            return self.kv_buffer[layer_id - self.start_layer][..., :latent_bytes]
         if self.store_dtype != self.dtype:
             return self.kv_buffer[layer_id - self.start_layer][
                 ..., : self.kv_lora_rank
@@ -5322,6 +5334,14 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             "door means an attention backend took a write path that never "
             "declared which loc space it emits."
         )
+        if self.dsa_kv_cache_store_fp4:
+            self._write_mla_kv_buffer(
+                self.kv_buffer[layer_id - self.start_layer],
+                loc,
+                cache_k[..., : self.kv_lora_rank],
+                cache_k[..., self.kv_lora_rank :],
+            )
+            return
         if cache_k.dtype != self.dtype:
             cache_k = cache_k.to(self.dtype)
 
@@ -5343,6 +5363,11 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             self.write_loc_is_dcp_resolved
             and (self.use_dsa or self.dsa_kv_cache_store_fp8)
         ), "the DSA write paths have no resolved-loc variant"
+        if self.dsa_kv_cache_store_fp4:
+            from sglang.kernels.ops.kvcache.dsa_fp4 import store_dsa_fp4
+
+            store_dsa_fp4(dst_buffer, loc, cache_k_nope, cache_k_rope)
+            return
         if (
             _is_hip
             and self.use_dsa
@@ -5456,6 +5481,13 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             layer_id_override if layer_id_override is not None else layer.layer_id
         )
         kv_buffer = self.get_key_buffer(layer_id)
+        if self.dsa_kv_cache_store_fp4:
+            from sglang.kernels.ops.kvcache.dsa_fp4 import gather_dsa_fp4
+
+            rows = gather_dsa_fp4(kv_buffer, loc)
+            if dst_dtype is not None:
+                rows = rows.to(dst_dtype)
+            return rows.split((self.kv_lora_rank, self.qk_rope_head_dim), dim=-1)
         dst_dtype = dst_dtype or self.dtype
         cache_k_nope = torch.empty(
             (loc.shape[0], 1, self.kv_lora_rank),

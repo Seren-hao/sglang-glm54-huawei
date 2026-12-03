@@ -535,11 +535,7 @@ def test_fp8_block_decode_moe_shape_predicate() -> None:
     assert not is_supported_shape(256, 8, 9216, 256)
 
 
-def test_glm_loop_ep1_mxfp8_decode_default_on_blackwell(monkeypatch) -> None:
-    from types import SimpleNamespace
-
-    from sglang.srt.arg_groups.model_override_base import ResolvedView
-    from sglang.srt.arg_groups.overrides import _deepseek_moe_quant_resolution
+def test_explicit_mxfp8_decode_backend_requantizes_block_fp8(monkeypatch) -> None:
     from sglang.srt.environ import envs
     from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
     from sglang.srt.layers.quantization import fp8 as fp8_mod
@@ -549,55 +545,20 @@ def test_glm_loop_ep1_mxfp8_decode_default_on_blackwell(monkeypatch) -> None:
     if not get_platform().is_sm100:
         pytest.skip("SM100/SM103 Blackwell only")
 
-    hf_config = SimpleNamespace(
-        architectures=["GlmLoopForConditionalGeneration"],
-        quantization_config={"quant_method": "fp8", "weight_block_size": [128, 128]},
-    )
-    view = ResolvedView(
-        SimpleNamespace(
-            quantization=None,
-            _quantization_explicitly_unset=False,
-            tp_size=8,
-            ep_size=1,
-            moe_a2a_backend="none",
-            moe_runner_backend="auto",
-            _model_config=SimpleNamespace(hf_config=hf_config),
-        )
-    )
     quant_cfg = Fp8Config(
         is_checkpoint_fp8_serialized=True,
         weight_block_size=[128, 128],
     )
-    quant_cfg.block_fp8_moe_as_mxfp8 = False
-    method = Fp8MoEMethod(quant_cfg)
     monkeypatch.setattr(fp8_mod, "get_moe_a2a_backend", lambda: MoeA2ABackend.NONE)
-
+    monkeypatch.setattr(
+        fp8_mod,
+        "get_moe_runner_backend",
+        lambda: MoeRunnerBackend.FLASHINFER_TRTLLM_MXFP8_DECODE,
+    )
     with envs.SGLANG_OPT_TRTLLM_MOE_BLOCK_FP8_AS_MXFP8.override(None):
-        resolved = _deepseek_moe_quant_resolution(view)
-        assert resolved["moe_runner_backend"] == "flashinfer_trtllm_mxfp8_decode"
-        monkeypatch.setattr(
-            fp8_mod,
-            "get_moe_runner_backend",
-            lambda: MoeRunnerBackend(resolved["moe_runner_backend"]),
-        )
-        assert method._runs_block_fp8_as_mxfp8() is True
-
-        monkeypatch.setattr(
-            fp8_mod,
-            "get_moe_runner_backend",
-            lambda: MoeRunnerBackend.FLASHINFER_TRTLLM,
-        )
-        assert method._runs_block_fp8_as_mxfp8() is False
-
+        assert Fp8MoEMethod(quant_cfg).block_fp8_as_mxfp8
     with envs.SGLANG_OPT_TRTLLM_MOE_BLOCK_FP8_AS_MXFP8.override(False):
-        resolved_off = _deepseek_moe_quant_resolution(view)
-        assert resolved_off["moe_runner_backend"] == "flashinfer_trtllm"
-        monkeypatch.setattr(
-            fp8_mod,
-            "get_moe_runner_backend",
-            lambda: MoeRunnerBackend(resolved_off["moe_runner_backend"]),
-        )
-        assert method._runs_block_fp8_as_mxfp8() is False
+        assert not Fp8MoEMethod(quant_cfg).block_fp8_as_mxfp8
 
 
 @pytest.mark.parametrize("mx", [False, True])
