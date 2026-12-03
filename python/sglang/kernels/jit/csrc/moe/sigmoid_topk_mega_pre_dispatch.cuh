@@ -39,12 +39,15 @@ struct Params {
   int64_t* __restrict__ buf_topk_idx;
   float* __restrict__ buf_topk_weights;
   const int32_t* __restrict__ num_token_non_padded;
+  int32_t* __restrict__ shared_x_sf;
   int64_t score_stride;
   uint64_t buf_x_sf_stride_bytes;
+  uint64_t shared_x_sf_col_stride;
   uint32_t num_tokens;
   uint32_t padded_max;
   uint32_t hidden;
   uint32_t num_route_ctas;
+  uint32_t shared_block_m;
   float routed_scaling_factor;
   float topk_weight_scale;
   bool renormalize;
@@ -105,8 +108,16 @@ SGL_DEVICE void quantize_row(const Params& p, const uint32_t token, const uint32
   out_vec.store(token_out, chunk);
 
   if (chunk % kThreadsPerGroup == 0) {
-    p.buf_x_sf[static_cast<uint64_t>(token) * p.buf_x_sf_stride_bytes + chunk / kThreadsPerGroup] =
-        static_cast<uint8_t>(ue8m0_exp);
+    const uint32_t group_id = chunk / kThreadsPerGroup;
+    p.buf_x_sf[static_cast<uint64_t>(token) * p.buf_x_sf_stride_bytes + group_id] = static_cast<uint8_t>(ue8m0_exp);
+    if (p.shared_x_sf != nullptr) {
+      const uint32_t m = token % p.shared_block_m;
+      const uint32_t shared_row = token / p.shared_block_m * ((p.shared_block_m + 127u) / 128u * 128u) +
+                                  m / 128u * 128u + m % 32u * 4u + m % 128u / 32u;
+      const uint64_t off = shared_row + static_cast<uint64_t>(group_id / 4u) * p.shared_x_sf_col_stride;
+      reinterpret_cast<uint8_t*>(p.shared_x_sf)[off * sizeof(int32_t) + group_id % 4u] =
+          static_cast<uint8_t>(ue8m0_exp);
+    }
   }
 }
 
@@ -153,6 +164,8 @@ struct SigmoidTopkMegaPreDispatchKernel {
       const tvm::ffi::TensorView buf_topk_idx,
       const tvm::ffi::TensorView buf_topk_weights,
       const tvm::ffi::Optional<tvm::ffi::TensorView> num_token_non_padded,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> shared_x_sf,
+      int64_t shared_block_m,
       double routed_scaling_factor,
       bool renormalize,
       bool apply_scale,
@@ -188,7 +201,8 @@ struct SigmoidTopkMegaPreDispatchKernel {
     RuntimeCheck(hidden % (dev::kVecElems * device::kWarpThreads) == 0, "hidden must be a multiple of 256");
     RuntimeCheck(block_size <= dev::kMaxBlockThreads, "hidden must be at most 8192");
     RuntimeCheck(
-        block_size >= dev::kRouteTokensPerCta * device::kWarpThreads, "hidden must be at least 1024 (a warp per routed token)");
+        block_size >= dev::kRouteTokensPerCta * device::kWarpThreads,
+        "hidden must be at least 1024 (a warp per routed token)");
     RuntimeCheck(num_groups == static_cast<uint32_t>(G4.unwrap()) * 4u, "buf_x_sf width must be hidden / 128");
     const auto buf_x_sf_stride_bytes = static_cast<uint64_t>(buf_x_sf.stride(0)) * sizeof(int32_t);
     RuntimeCheck(buf_x_sf_stride_bytes % 16u == 0, "buf_x_sf row stride must be 16B-aligned");
@@ -206,6 +220,20 @@ struct SigmoidTopkMegaPreDispatchKernel {
       live_count = static_cast<const int32_t*>(count.data_ptr());
     }
 
+    int32_t* shared_sf_ptr = nullptr;
+    uint64_t shared_sf_stride = 0;
+    if (shared_x_sf.has_value()) {
+      RuntimeCheck(shared_block_m > 0, "shared_block_m must be positive");
+      auto S = SymbolicSize{"shared_sf_rows"};
+      const auto sf = shared_x_sf.value();
+      TensorMatcher({S, G4}).with_strides({1, -1}).with_dtype<int32_t>().with_device(device).verify(sf);
+      const auto rows = (num_tokens + shared_block_m - 1) / shared_block_m * ((shared_block_m + 127) / 128 * 128);
+      RuntimeCheck(S.unwrap() >= rows, "shared scale buffer is too small for shared_block_m");
+      RuntimeCheck(sf.stride(1) >= S.unwrap(), "shared scale columns must not overlap");
+      shared_sf_ptr = static_cast<int32_t*>(sf.data_ptr());
+      shared_sf_stride = sf.stride(1);
+    }
+
     const uint32_t num_route_ctas = div_ceil(num_tokens, dev::kRouteTokensPerCta);
     const uint32_t pad_slots = (padded_max - num_tokens) * dev::kTopK;
     const uint32_t num_pad_ctas = div_ceil(pad_slots, block_size * dev::kPadSlotsPerThread);
@@ -221,24 +249,26 @@ struct SigmoidTopkMegaPreDispatchKernel {
         .buf_topk_idx = static_cast<int64_t*>(buf_topk_idx.data_ptr()),
         .buf_topk_weights = static_cast<float*>(buf_topk_weights.data_ptr()),
         .num_token_non_padded = live_count,
+        .shared_x_sf = shared_sf_ptr,
         .score_stride = scores.stride(0),
         .buf_x_sf_stride_bytes = buf_x_sf_stride_bytes,
+        .shared_x_sf_col_stride = shared_sf_stride,
         .num_tokens = num_tokens,
         .padded_max = padded_max,
         .hidden = hidden,
         .num_route_ctas = num_route_ctas,
+        .shared_block_m = static_cast<uint32_t>(shared_block_m),
         .routed_scaling_factor = static_cast<float>(routed_scaling_factor),
         .topk_weight_scale = static_cast<float>(topk_weight_scale),
         .renormalize = renormalize,
         .apply_scale = apply_scale,
     };
     const bool fp32_scores = score_dtype.is_type<fp32_t>();
-    const auto kernel =
-        live_count != nullptr
-            ? (fp32_scores ? dev::sigmoid_topk_mega_pre_dispatch_kernel<kUsePDL, fp32_t, true>
-                           : dev::sigmoid_topk_mega_pre_dispatch_kernel<kUsePDL, bf16_t, true>)
-            : (fp32_scores ? dev::sigmoid_topk_mega_pre_dispatch_kernel<kUsePDL, fp32_t, false>
-                           : dev::sigmoid_topk_mega_pre_dispatch_kernel<kUsePDL, bf16_t, false>);
+    const auto kernel = live_count != nullptr
+                            ? (fp32_scores ? dev::sigmoid_topk_mega_pre_dispatch_kernel<kUsePDL, fp32_t, true>
+                                           : dev::sigmoid_topk_mega_pre_dispatch_kernel<kUsePDL, bf16_t, true>)
+                            : (fp32_scores ? dev::sigmoid_topk_mega_pre_dispatch_kernel<kUsePDL, fp32_t, false>
+                                           : dev::sigmoid_topk_mega_pre_dispatch_kernel<kUsePDL, bf16_t, false>);
     LaunchKernel(num_ctas, block_size, device.unwrap()).enable_pdl(kUsePDL)(kernel, params);
   }
 };

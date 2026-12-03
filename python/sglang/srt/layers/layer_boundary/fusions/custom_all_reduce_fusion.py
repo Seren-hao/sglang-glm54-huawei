@@ -19,6 +19,13 @@ from sglang.kernels.ops.gemm.fp8_block_gemv import (
     can_use_fp8_block_gemv,
     fp8_block_gemv_push,
 )
+from sglang.kernels.ops.gemm.mxfp8_small_m_gemm_push_sm100 import (
+    is_supported_arch as is_mxfp8_small_m_supported_arch,
+)
+from sglang.kernels.ops.gemm.mxfp8_small_m_gemm_push_sm100 import (
+    mxfp8_small_m_gemm_push_sm100,
+    select_mxfp8_small_m_push_config,
+)
 from sglang.srt.layers.communication import ar_fusion
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layer_boundary import (
@@ -39,7 +46,9 @@ from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
 )
 from sglang.srt.layers.quantization.mxfp8_input import (
     Mxfp8SwizzledInput,
+    accepts_mxfp8_swizzled_input,
     attach_mxfp8_input,
+    batch_invariant_or_deterministic,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
@@ -81,19 +90,74 @@ def _take_oproj_pushed(hidden_states: torch.Tensor) -> bool:
     return True
 
 
-def oproj_push(o_proj: RowParallelLinear, x: torch.Tensor) -> torch.Tensor:
-    """``o_proj(x)`` through fp8_block_gemv_push: the output is also pushed into the
-    plane for the FFN-input boundary (see CustomAllReduceFusion.ffn_input_takes_push)."""
+def _uses_small_m_mxfp8_oproj_push(o_proj: RowParallelLinear, m: int) -> bool:
+    if not (
+        accepts_mxfp8_swizzled_input(o_proj)
+        and getattr(o_proj, "bias", None) is None
+        and not batch_invariant_or_deterministic()
+        and is_mxfp8_small_m_supported_arch()
+    ):
+        return False
+    w = getattr(o_proj, "weight", None)
+    w_sf = getattr(o_proj, "weight_scale_inv_swizzled", None)
+    if (
+        w is None
+        or w_sf is None
+        or not w.is_cuda
+        or not w_sf.is_cuda
+        or w.device != w_sf.device
+        or w.dtype != torch.float8_e4m3fn
+        or w_sf.dtype not in (torch.uint8, torch.float8_e8m0fnu)
+        or not w.is_contiguous()
+        or not w_sf.is_contiguous()
+        or w.data_ptr() % 16 != 0
+        or w_sf.data_ptr() % 16 != 0
+    ):
+        return False
+    return select_mxfp8_small_m_push_config(m, w.shape[0], w.shape[1]) is not None
+
+
+def oproj_push(
+    o_proj: RowParallelLinear, x: torch.Tensor | Mxfp8SwizzledInput
+) -> torch.Tensor:
+    """``o_proj(x)`` through a push-fused GEMV/GEMM so the output lands directly in
+    the push plane for the FFN-input boundary."""
     global _oproj_pushed
     tp = get_parallel().tp_size
-    x2 = x.reshape(-1, x.shape[-1])
-    out = fp8_block_gemv_push(
-        x2,
-        o_proj.weight,
-        o_proj.weight_scale_inv,
-        ar_fusion.get_registered_comm(tp),
-        tp,
-    )
+    comm = ar_fusion.get_registered_comm(tp)
+    if uses_small_m_block_fp8_gemv(o_proj):
+        x2 = x.reshape(-1, x.shape[-1])
+        out = fp8_block_gemv_push(
+            x2,
+            o_proj.weight,
+            o_proj.weight_scale_inv,
+            comm,
+            tp,
+        )
+    else:
+        if isinstance(x, Mxfp8SwizzledInput):
+            q_x, sf_x = x.data, x.scales
+        else:
+            from flashinfer import mxfp8_quantize
+
+            x2 = x.reshape(-1, x.shape[-1])
+            q_x, sf_x = mxfp8_quantize(x2, is_sf_swizzled_layout=True, alignment=32)
+        m = q_x.shape[0]
+        tok, stages, split_k, min_blocks = select_mxfp8_small_m_push_config(
+            m, o_proj.weight.shape[0], o_proj.weight.shape[1]
+        )
+        out = mxfp8_small_m_gemm_push_sm100(
+            q_x,
+            sf_x,
+            o_proj.weight,
+            o_proj.weight_scale_inv_swizzled,
+            comm,
+            tp,
+            tok=tok,
+            stages=stages,
+            split_k=split_k,
+            min_blocks=min_blocks,
+        )
     assert _oproj_pushed is None
     _oproj_pushed = (out.data_ptr(), tuple(out.shape))
     return out
@@ -317,16 +381,19 @@ class CustomAllReduceFusion:
 
     def ffn_input_takes_push(self, plan, forward_batch, o_proj) -> bool:
         """Whether this layer's FFN-input boundary will take the attention output
-        through the push plane at this batch, one-shot, and o_proj(x) would run as the
-        block-FP8 GEMV: then o_proj may push it (oproj_push)."""
+        through the push plane at this batch, one-shot, and o_proj(x) can push it."""
         parallel = get_parallel()
         m = int(forward_batch.input_ids.shape[0])
+        can_gemv = isinstance(o_proj, RowParallelLinear) and (
+            (
+                uses_small_m_block_fp8_gemv(o_proj)
+                and can_use_fp8_block_gemv(m, *o_proj.weight.shape)
+            )
+            or _uses_small_m_mxfp8_oproj_push(o_proj, m)
+        )
         return bool(
-            # A LoRA-wrapped o_proj is no RowParallelLinear; its adapter needs o_proj(x).
-            isinstance(o_proj, RowParallelLinear)
-            and uses_small_m_block_fp8_gemv(o_proj)
+            can_gemv
             and o_proj.weight.shape[0] == self.hidden_size
-            and can_use_fp8_block_gemv(m, *o_proj.weight.shape)
             and parallel.attn_tp_size == parallel.tp_size
             and TokenAxis.ATTN_TP not in plan.incoming_residual_rows.sharded
             and _bf16_norm_gamma(plan.norm) is not None

@@ -983,9 +983,9 @@ def _fused_route_bias(moe: DeepseekV2MoE) -> Optional[torch.Tensor]:
         bias is not None
         and bias.dtype == torch.float32
         and bias.ndim == 1
+        and not _is_hip
         and _device_sm // 10 == 10
         and not moe.is_hash
-        and moe.mega_shared_l1_weights is None
         and _mega_moe_mma_type(moe.experts) == "fp8xfp8"
         # the fused front quantizes in 32-element groups only
         and not moe.experts._mega_moe_blockwise_128
@@ -1042,6 +1042,21 @@ def _fused_route_pre_dispatch(
         and fused.available()
     ):
         return False
+    shared_x_sf = None
+    shared_block_m = 0
+    if moe.mega_shared_l1_weights is not None:
+        import deep_gemm
+
+        shared_x_sf = buf.shared_l1_acts_sf
+        shared_block_m = deep_gemm.get_block_m_for_mega_moe(
+            num_ranks=buf.group.size(),
+            num_experts=buf.num_experts,
+            num_max_tokens_per_rank=buf.num_max_tokens_per_rank,
+            num_tokens=max(int(hidden_states.shape[0]), 1),
+            num_topk=buf.num_topk,
+            mma_type=buf.mma_type,
+            global_num_tokens=_mega_moe_global_tokens_hint(buf),
+        )
     fused.sigmoid_topk_mega_pre_dispatch(
         router_logits,
         bias,
@@ -1063,6 +1078,8 @@ def _fused_route_pre_dispatch(
             else float(moe.routed_scaling_factor)
         ),
         num_token_non_padded=num_token_non_padded,
+        shared_x_sf=shared_x_sf,
+        shared_block_m=shared_block_m,
     )
     return True
 
@@ -1143,7 +1160,6 @@ def run_mega_routed_experts(
 
     if pre_dispatched:
         assert num_tokens > 0 and _device_sm != 90 and mma_type == "fp8xfp8"
-        assert shared_l1_weights is None
         topk_ids_in = topk_weights_in = None
     elif routing_in_buffer:
         assert num_tokens > 0 and _device_sm != 90 and mma_type == "fp8xfp4"

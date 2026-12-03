@@ -154,6 +154,68 @@ class TestSigmoidTopkMegaPreDispatch(CustomTestCase):
             x = torch.zeros(4, H, dtype=torch.bfloat16, device="cuda")
             self.assertEqual(covered(scores, bias, K, x, None), ok, H)
 
+    def test_shared_sf_parity(self):
+        g = torch.Generator(device="cuda").manual_seed(2)
+        H, P, sf_cols = 6144, 512, 48
+        for m, block_m in ((1, 64), (128, 64), (128, 128), (256, 240)):
+            scores = torch.randn(m, N, device="cuda", generator=g) * 3
+            bias = torch.randn(N, device="cuda", generator=g) * 0.05
+            x = torch.randn(m, H, device="cuda", generator=g).to(torch.bfloat16)
+            sf_rows = (m + block_m - 1) // block_m * ((block_m + 127) // 128 * 128)
+            shared_ref = torch.randint(
+                -(2**31),
+                2**31 - 1,
+                (sf_cols, sf_rows),
+                dtype=torch.int32,
+                device="cuda",
+                generator=g,
+            ).t()
+            shared_out = shared_ref.clone()
+            ref = _buffers(P, H, sf_cols, g)
+            out = _clone(ref)
+            w, ids = moe_fused_gate(
+                scores,
+                bias,
+                K,
+                scoring_func="sigmoid",
+                renormalize=True,
+                routed_scaling_factor=RSF,
+                apply_routed_scaling_factor_on_output=False,
+                aot_gate_numerics=True,
+            )
+            mega_moe_pre_dispatch(
+                x,
+                ids,
+                w,
+                ref[0],
+                ref[1],
+                ref[2],
+                ref[3],
+                quant_group_size=32,
+                shared_x_sf=shared_ref,
+                shared_block_m=block_m,
+                topk_weight_scale=RSF,
+            )
+            sigmoid_topk_mega_pre_dispatch(
+                scores,
+                bias,
+                x,
+                out[0],
+                out[1],
+                out[2],
+                out[3],
+                renormalize=True,
+                routed_scaling_factor=RSF,
+                apply_scale=False,
+                topk_weight_scale=RSF,
+                shared_x_sf=shared_out,
+                shared_block_m=block_m,
+            )
+            torch.cuda.synchronize()
+            for name, a, b in zip(("x", "x_sf", "topk_idx", "topk_weights"), ref, out):
+                self.assertTrue(torch.equal(_bits(a), _bits(b)), name)
+            self.assertTrue(torch.equal(_bits(shared_ref), _bits(shared_out)))
+
 
 if __name__ == "__main__":
     unittest.main()

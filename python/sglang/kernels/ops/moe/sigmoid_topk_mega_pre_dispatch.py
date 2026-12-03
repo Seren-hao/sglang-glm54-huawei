@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
@@ -67,6 +68,7 @@ def covered(
     H = x.shape[-1]
     return (
         topk == _TOPK
+        and current_arch().cuda is not None
         and scores.is_cuda
         and scores.ndim == 2
         and scores.shape[1] == _NUM_EXPERTS
@@ -106,11 +108,14 @@ def sigmoid_topk_mega_pre_dispatch(
     apply_scale: bool,
     topk_weight_scale: float,
     num_token_non_padded: Optional[torch.Tensor] = None,
+    shared_x_sf: Optional[torch.Tensor] = None,
+    shared_block_m: int = 0,
 ) -> None:
     """Writes what moe_fused_gate(scores, bias, 8, aot_gate_numerics=True,
     renormalize, routed_scaling_factor, apply_scale) -> mask_topk_ids(ids,
     num_token_non_padded) -> mega_moe_pre_dispatch(x, ids, weights, buf_*,
-    quant_group_size=32, topk_weight_scale=topk_weight_scale) writes."""
+    quant_group_size=32, shared_x_sf=shared_x_sf, shared_block_m=shared_block_m,
+    topk_weight_scale=topk_weight_scale) writes."""
     _jit_module().run(
         scores,
         bias,
@@ -120,6 +125,8 @@ def sigmoid_topk_mega_pre_dispatch(
         buf_topk_idx,
         buf_topk_weights,
         num_token_non_padded,
+        shared_x_sf,
+        int(shared_block_m),
         float(routed_scaling_factor),
         bool(renormalize),
         bool(apply_scale),

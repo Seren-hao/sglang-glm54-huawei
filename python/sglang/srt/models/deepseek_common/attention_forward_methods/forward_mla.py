@@ -57,6 +57,7 @@ from sglang.srt.layers.layer_boundary import get_attn_tp_context
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
 from sglang.srt.layers.quantization.fp8_utils import attach_g128_input
+from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
 from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
 from sglang.srt.lora.utils import kv_b_lora_correction
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
@@ -178,12 +179,12 @@ def _finish_absorb_output(module, attn_bmm_output, attention_output_gate, topk_i
             module, attn_bmm_output, attention_output_gate
         )
     push = getattr(module, "o_proj_push", None)
-    # Armed by the decoder layer (custom_all_reduce_fusion.oproj_push_scope); the push
-    # GEMV takes bf16 rows only, so any other dtype keeps o_proj and the plain reduce.
-    if (
-        push is not None
-        and isinstance(attn_bmm_output, torch.Tensor)
-        and attn_bmm_output.dtype == torch.bfloat16
+    if push is not None and (
+        (
+            isinstance(attn_bmm_output, torch.Tensor)
+            and attn_bmm_output.dtype == torch.bfloat16
+        )
+        or isinstance(attn_bmm_output, Mxfp8SwizzledInput)
     ):
         module.o_proj_push = None
         output = push(attn_bmm_output)
@@ -1518,7 +1519,6 @@ class DeepseekMLAForwardMixin:
             attention_output_gate is None
             and not _SGLANG_EXPERIMENTAL_LORA_OPTI
             and kv_b_lora is None
-            and getattr(self, "o_proj_push", None) is None
             and not getattr(self, "_kimi_split_gguf_kv_b", False)
             and not self.use_deep_gemm_bmm
             and not _is_musa

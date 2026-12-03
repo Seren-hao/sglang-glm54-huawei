@@ -194,6 +194,7 @@ __global__ __launch_bounds__(Trait::kBlockSize, Trait::kCTAsPerSM) void tiny_mma
   }
 
   PDLWaitPrimary<kUsePDL>();
+  PDLTriggerSecondary<kUsePDL>();
 
   const bf16_t* x_row[kMTiles];
 #pragma unroll
@@ -237,7 +238,6 @@ __global__ __launch_bounds__(Trait::kBlockSize, Trait::kCTAsPerSM) void tiny_mma
     if (token < params.num_tokens) out[token * Trait::N + row] = cast<Out>(value);
   };
   if constexpr (kNumWarps == 1 && kClusterSize == 1) {
-    PDLTriggerSecondary<kUsePDL>();
 #pragma unroll
     for (uint32_t i = 0; i < kMTiles; ++i) {
 #pragma unroll
@@ -269,7 +269,6 @@ __global__ __launch_bounds__(Trait::kBlockSize, Trait::kCTAsPerSM) void tiny_mma
   };
 
   if constexpr (kClusterSize == 1) {
-    PDLTriggerSecondary<kUsePDL>();
     for (uint32_t o = threadIdx.x; o < kNumOutputs; o += Trait::kBlockSize) {
       store(o, cta_sum(o));
     }
@@ -283,7 +282,6 @@ __global__ __launch_bounds__(Trait::kBlockSize, Trait::kCTAsPerSM) void tiny_mma
       ptx::st_async_b32(ptx::mapa(inbox + byte_offset, dst), cta_sum(o), ptx::mapa(bar, dst));
     }
     ptx::mbar_wait_parity(&s_bar, 0);
-    PDLTriggerSecondary<kUsePDL>();
     const uint32_t slice = std::min(kSlice, kNumOutputs - rank * kSlice);
     for (uint32_t o = threadIdx.x; o < slice; o += Trait::kBlockSize) {
       float sum = s_inbox[0][o];
@@ -451,6 +449,7 @@ __global__ __launch_bounds__(Trait::kBlockSize, Trait::kCTAsPerSM) void tiny_mma
   }
 
   PDLWaitPrimary<kUsePDL>();
+  PDLTriggerSecondary<kUsePDL>();
 
   const bf16_t* x_row[kMTiles];
 #pragma unroll
@@ -505,7 +504,6 @@ __global__ __launch_bounds__(Trait::kBlockSize, Trait::kCTAsPerSM) void tiny_mma
 
   if constexpr (kNumWarps == 1 && kClusterSize == 1) {
     __syncthreads();  // ensure s_bias is visible across the block
-    PDLTriggerSecondary<kUsePDL>();
     if constexpr (kHalfM) {
       if (t < 2) {
 #pragma unroll
@@ -557,7 +555,6 @@ __global__ __launch_bounds__(Trait::kBlockSize, Trait::kCTAsPerSM) void tiny_mma
   };
 
   if constexpr (kClusterSize == 1) {
-    PDLTriggerSecondary<kUsePDL>();
     for (uint32_t o = threadIdx.x; o < kNumOutputs; o += Trait::kBlockSize) {
       store_ka(o, cta_sum(o));
     }
@@ -571,7 +568,6 @@ __global__ __launch_bounds__(Trait::kBlockSize, Trait::kCTAsPerSM) void tiny_mma
       ptx::st_async_b32(ptx::mapa(inbox + byte_offset, dst), cta_sum(o), ptx::mapa(bar, dst));
     }
     ptx::mbar_wait_parity(&s_bar, 0);
-    PDLTriggerSecondary<kUsePDL>();
     const uint32_t slice = std::min(kSlice, kNumOutputs - rank * kSlice);
     for (uint32_t o = threadIdx.x; o < slice; o += Trait::kBlockSize) {
       float sum = s_inbox[0][o];

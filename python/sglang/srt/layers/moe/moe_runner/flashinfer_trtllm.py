@@ -1884,6 +1884,14 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
                 a_q = hidden_states
                 a_sf_t = dispatch_output.hidden_states_scale
                 a_sf_t = a_sf_t.reshape(hidden_states.shape[0], -1).contiguous()
+            elif (
+                isinstance(dispatch_output.hidden_states_pre_quant, tuple)
+                and len(dispatch_output.hidden_states_pre_quant) == 2
+                and dispatch_output.hidden_states_pre_quant[0].dtype
+                == torch.float8_e4m3fn
+            ):
+                a_q, a_sf_t = dispatch_output.hidden_states_pre_quant
+                a_sf_t = a_sf_t.view(torch.uint8).reshape(a_q.shape[0], -1).contiguous()
             else:
                 from sglang.srt.layers.quantization.fp8_utils import (
                     flashinfer_mxfp8_quantize,

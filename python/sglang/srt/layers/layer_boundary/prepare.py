@@ -13,6 +13,7 @@
 # ==============================================================================
 """Complete pending output, update the residual, and read the consumer input."""
 
+from contextlib import contextmanager
 from functools import partial
 from typing import Callable, Optional, Tuple, Union
 
@@ -572,6 +573,20 @@ def _tp_sum_with_residual_read(
     return _tp_all_reduce_with_scattered_residual(hidden_states, residual, norm, read)
 
 
+_attn_cp_gather_override: Optional[Callable] = None
+
+
+@contextmanager
+def attn_cp_gather_override(fn: Optional[Callable]):
+    global _attn_cp_gather_override
+    prev = _attn_cp_gather_override
+    _attn_cp_gather_override = fn
+    try:
+        yield
+    finally:
+        _attn_cp_gather_override = prev
+
+
 def _then_attn_cp_gather(
     hidden_states: torch.Tensor,
     residual: torch.Tensor,
@@ -589,6 +604,10 @@ def _then_attn_cp_gather(
     hidden_states, residual = gather(
         hidden_states, residual, forward_batch, norm, update=update, cache=cache, **call
     )
+    if _attn_cp_gather_override is not None:
+        gathered = _attn_cp_gather_override(hidden_states, forward_batch)
+        if gathered is not None:
+            return gathered, residual
     return attn_cp_interleave_gather(hidden_states), residual
 
 

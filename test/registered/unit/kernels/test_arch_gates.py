@@ -124,6 +124,45 @@ def test_inkling2_swa_single_wave_tiles_are_family_12_only(fake_arch, arch):
     "arch,expected",
     [
         ("sm90", False),
+        ("sm100", True),
+        ("sm103", True),
+        ("sm120", False),
+        ("sm130", False),
+        ("gfx950", False),
+        ("cpu", False),
+    ],
+)
+def test_mxfp8_small_m_gemm_sm100_requires_cuda_sm100(
+    fake_arch, monkeypatch, arch, expected
+):
+    from sglang.kernels.ops.gemm import mxfp8_small_m_gemm_sm100 as mx
+
+    if arch == "sm103":
+        monkeypatch.setattr(arch_module, "_DEVICE_ARCH", _cuda_arch(10, 3))
+    else:
+        fake_arch(arch)
+    assert mx.is_supported_arch() is expected
+
+    dev = torch.device("cuda:0")
+    x = _FakeTensor((4, 6144), dtype=torch.float8_e4m3fn, device=dev)
+    w = _FakeTensor((2624, 6144), dtype=torch.float8_e4m3fn, device=dev)
+    x_sf = _FakeTensor((48 * 512,), dtype=torch.uint8, device=dev)
+    w_sf = _FakeTensor((21 * 48 * 512,), dtype=torch.uint8, device=dev)
+    x_sf.numel = lambda: 48 * 512
+    w_sf.numel = lambda: 21 * 48 * 512
+    assert (
+        mx.can_use_mxfp8_small_m_gemm_sm100(x, x_sf, w, w_sf) is not None
+    ) is expected
+    w_other = _FakeTensor(
+        (2624, 6144), dtype=torch.float8_e4m3fn, device=torch.device("cuda:1")
+    )
+    assert mx.can_use_mxfp8_small_m_gemm_sm100(x, x_sf, w_other, w_sf) is None
+
+
+@pytest.mark.parametrize(
+    "arch,expected",
+    [
+        ("sm90", False),
         ("sm120", True),
         ("sm121", True),
         ("sm130", False),
@@ -183,6 +222,30 @@ def test_inkling2_rel_verify_mxfp8_is_sm120_sm121_only(fake_arch, arch, expected
     if not expected:
         with pytest.raises(RuntimeError, match="SM120 or SM121"):
             inkling2_rel_verify_mxfp8_sm120._require_sm12x()
+
+
+@pytest.mark.parametrize(
+    "arch,expected",
+    [
+        ("sm90", False),
+        ("sm100", True),
+        ("sm103", True),
+        ("sm120", False),
+        ("sm130", False),
+        ("gfx950", False),
+        ("cpu", False),
+    ],
+)
+def test_mxfp8_small_m_gemm_push_sm100_requires_cuda_sm100(
+    fake_arch, monkeypatch, arch, expected
+):
+    from sglang.kernels.ops.gemm import mxfp8_small_m_gemm_push_sm100 as mx_push
+
+    if arch == "sm103":
+        monkeypatch.setattr(arch_module, "_DEVICE_ARCH", _cuda_arch(10, 3))
+    else:
+        fake_arch(arch)
+    assert mx_push.is_supported_arch() is expected
 
 
 class _FakeTensor:
@@ -341,6 +404,29 @@ def test_bf16_bmm_small_m_rejects_non_cuda_or_mismatched_weight_device(monkeypat
         ("sm89", False),
         ("hip", False),
         ("cpu_tensor", False),
+        ("sm90", True),
+        ("sm100", True),
+        ("sm103", True),
+    ],
+)
+def test_bf16_bmm_small_m_mxfp8_h8_cluster_requires_cuda_sm90(
+    monkeypatch, runtime, expected
+):
+    dev = _install_cuda_runtime(monkeypatch, runtime)
+    x = _FakeTensor((1, 8, 512), dtype=torch.bfloat16, device=dev)
+    w = _FakeTensor(
+        (8, 512, 256), dtype=torch.bfloat16, device=dev, strides=(131072, 1, 512)
+    )
+    assert bf16_bmm_small_m.can_use_bf16_bmm_small_m_mxfp8(x, w) is expected
+
+
+@pytest.mark.parametrize(
+    "runtime,expected",
+    [
+        ("sm80", False),
+        ("sm89", False),
+        ("hip", False),
+        ("cpu_tensor", False),
         ("sm90", False),
         ("sm100", True),
         ("sm103", True),
@@ -351,6 +437,30 @@ def test_bf16_gemv_small_m_requires_cuda_sm100(monkeypatch, runtime, expected):
     x = _FakeTensor((1, 6144), dtype=torch.bfloat16, device=dev)
     w = _FakeTensor((19360, 6144), dtype=torch.bfloat16, device=dev)
     assert bf16_gemv_small_m.can_use_bf16_gemv_small_m(x, w) is expected
+
+
+@pytest.mark.parametrize(
+    "arch,expected",
+    [
+        ("sm90", False),
+        ("sm100", True),
+        ("sm103", True),
+        ("sm120", False),
+        ("sm130", False),
+        ("gfx950", False),
+        ("cpu", False),
+    ],
+)
+def test_mxfp8_quant_dual_requires_cuda_sm100(fake_arch, monkeypatch, arch, expected):
+    from sglang.kernels.ops.gemm import mxfp8_quant_dual as mqd
+
+    if arch == "sm103":
+        monkeypatch.setattr(arch_module, "_DEVICE_ARCH", _cuda_arch(10, 3))
+    else:
+        fake_arch(arch)
+    assert mqd.is_supported_arch() is expected
+    x = _FakeTensor((128, 6144), dtype=torch.bfloat16, device=torch.device("cuda:0"))
+    assert mqd.can_use_mxfp8_quant_dual(x) is expected
 
 
 @pytest.mark.parametrize(
@@ -375,6 +485,32 @@ def test_dsa_indexer_bf16_and_mx_logits_require_sm100(
     ):
         assert dsa_utils.use_bf16_indexer_logits() is expected
         assert dsa_utils.use_mx_indexer_logits() is expected
+
+
+@pytest.mark.parametrize(
+    "arch,expected",
+    [
+        ("sm90", True),
+        ("sm100", True),
+        ("sm103", True),
+        ("gfx950", False),
+        ("cpu", False),
+    ],
+)
+def test_sigmoid_topk_mega_pre_dispatch_requires_cuda(
+    fake_arch, monkeypatch, arch, expected
+):
+    from sglang.kernels.ops.moe import sigmoid_topk_mega_pre_dispatch as fused
+
+    if arch == "sm103":
+        monkeypatch.setattr(arch_module, "_DEVICE_ARCH", _cuda_arch(10, 3))
+    else:
+        fake_arch(arch)
+    dev = torch.device("cuda:0")
+    scores = _FakeTensor((4, 256), dtype=torch.float32, device=dev)
+    bias = _FakeTensor((256,), dtype=torch.float32, device=dev)
+    x = _FakeTensor((4, 6144), dtype=torch.bfloat16, device=dev)
+    assert fused.covered(scores, bias, 8, x, None) is expected
 
 
 @pytest.mark.parametrize(

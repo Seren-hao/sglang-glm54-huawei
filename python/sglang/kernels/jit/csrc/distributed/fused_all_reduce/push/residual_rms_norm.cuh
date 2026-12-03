@@ -67,9 +67,10 @@ void all_reduce_residual_norm_prepushed(
   const auto pro = Pro::make_params(shape, out, kHiddenSize);
   const auto epi = Epi::make_params(shape, out, residual, residual_out, norm_weight, eps, quantized, scales);
   if (shape.get_num_tokens() * kClusterSize <= 96) {
-    Launcher::template launch<ONE_WAVE | PRE_PUSHED | TRIGGER_AFTER_PUSH, Pro, Epi>(comm, shape, pro, epi);
+    Launcher::template launch<ONE_WAVE | PRE_PUSHED | TRIGGER_AFTER_PUSH | PREFETCH_METADATA, Pro, Epi>(
+        comm, shape, pro, epi);
   } else {
-    Launcher::template launch<ONE_WAVE | PRE_PUSHED, Pro, Epi>(comm, shape, pro, epi);
+    Launcher::template launch<ONE_WAVE | PRE_PUSHED | PREFETCH_METADATA, Pro, Epi>(comm, shape, pro, epi);
   }
 }
 

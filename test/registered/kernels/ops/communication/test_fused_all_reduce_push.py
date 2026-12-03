@@ -297,6 +297,93 @@ def test_fp8_block_gemv_push_prepushed(rows, fp8_quant):
             assert torch.equal(got[2][1], ref[2][1])
 
 
+@pytest.mark.parametrize("rows", [1, 4, 8, 16])
+@pytest.mark.parametrize("mxfp8_quant", [False, True])
+def test_mxfp8_small_m_gemm_push_prepushed(rows, mxfp8_quant):
+    from flashinfer import mm_mxfp8, mxfp8_quantize
+
+    from sglang.kernels.ops.gemm import mxfp8_small_m_gemm_push_sm100 as mx
+
+    if not mx.is_supported_arch():
+        pytest.skip("mxfp8_small_m_gemm_push_sm100 requires SM100 or SM103")
+    coord, comm = _init()
+    ws = coord.world_size
+    n, k = 6144, 2048
+    cfg = mx.select_mxfp8_small_m_push_config(rows, n, k)
+    assert cfg is not None
+    tok, stages, split_k, min_blocks = cfg
+    g = torch.Generator(device="cuda").manual_seed(200 + coord.rank)
+    w_bf16 = (torch.randn(n, k, device="cuda", generator=g) * 0.05).bfloat16()
+    w_q, w_sf = mxfp8_quantize(w_bf16, True, 32)
+    w_sf_u8 = w_sf.view(torch.uint8).reshape(-1)
+    gamma = _gamma(n)
+    for _ in range(3):
+        x_bf16 = torch.randn(rows, k, device="cuda", generator=g).bfloat16()
+        x_bf16[0] = 0
+        x_q, x_sf = mxfp8_quantize(x_bf16, True, 32)
+        x_sf_u8 = x_sf.view(torch.uint8).reshape(-1)
+        residual = torch.randn(rows, n, device="cuda", generator=g).bfloat16()
+        part = mm_mxfp8(
+            x_q, w_q.t(), x_sf_u8, w_sf_u8, out_dtype=torch.bfloat16, backend="cute-dsl"
+        )
+        ref = fused_all_reduce.push.all_reduce_residual_norm(
+            *(comm.obj, part, residual, gamma, EPS),
+            cluster_size=CLUSTER[n],
+            two_shot=False,
+            residual_out=torch.empty_like(residual),
+            mxfp8_quant=mxfp8_quant,
+        )
+        pushed = mx.mxfp8_small_m_gemm_push_sm100(
+            x_q,
+            x_sf_u8,
+            w_q,
+            w_sf_u8,
+            comm.obj,
+            ws,
+            tok=tok,
+            stages=stages,
+            split_k=split_k,
+            min_blocks=min_blocks,
+        )
+        got = fused_all_reduce.push.all_reduce_residual_norm_prepushed(
+            *(comm.obj, pushed, residual, gamma, EPS),
+            cluster_size=CLUSTER[n],
+            residual_out=torch.empty_like(residual),
+            mxfp8_quant=mxfp8_quant,
+        )
+        pushed_again = mx.mxfp8_small_m_gemm_push_sm100(
+            x_q,
+            x_sf_u8,
+            w_q,
+            w_sf_u8,
+            comm.obj,
+            ws,
+            tok=tok,
+            stages=stages,
+            split_k=split_k,
+            min_blocks=min_blocks,
+        )
+        got_again = fused_all_reduce.push.all_reduce_residual_norm_prepushed(
+            *(comm.obj, pushed_again, residual, gamma, EPS),
+            cluster_size=CLUSTER[n],
+            residual_out=torch.empty_like(residual),
+            mxfp8_quant=mxfp8_quant,
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(got[0], got_again[0]) and torch.equal(got[1], got_again[1])
+        assert torch.equal(got[0][0], ref[0][0]) and torch.equal(got[1][0], ref[1][0])
+        torch.testing.assert_close(got[0].float(), ref[0].float(), rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(got[1].float(), ref[1].float(), rtol=2e-2, atol=2e-2)
+        if mxfp8_quant:
+            assert torch.equal(
+                got[2][0].view(torch.uint8), got_again[2][0].view(torch.uint8)
+            )
+            assert torch.equal(got[2][1], got_again[2][1])
+            assert torch.equal(
+                got[2][0][0].view(torch.uint8), ref[2][0][0].view(torch.uint8)
+            )
+
+
 @pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
 def test_moe_finalize_shared_gate_all_reduce(weight_dtype):
     _, comm = _init()

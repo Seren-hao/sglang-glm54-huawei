@@ -537,6 +537,7 @@ __global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h8_kernel(const __
   // then wait before touching global memory.
   cta.init_barriers();
   device::PDLWaitPrimary<true>();
+  device::PDLTriggerSecondary<true>();
   const int slot0 = cta.num_tiles > 0 ? cta.load_slot(0) : -1;
   const int slot1 = cta.num_tiles > 1 ? cta.load_slot(1) : -1;
   // The query, once per CTA: lanes 0..15 of warp 0 bulk-copy head h's latent (1024 B) and RoPE
@@ -757,7 +758,6 @@ __global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h8_kernel(const __
     cta.broadcast_max_sum(head_a, make_float4(run_max[0], sum_a, run_max[1], sum_b));
   }
   cta.merge_and_store();
-  device::PDLTriggerSecondary<true>();
 }
 
 /// \brief 16 heads per group: S = Q K^T and O = P V, the heads as the MMA's M.
@@ -785,6 +785,7 @@ __global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h16_kernel(const _
 
   cta.init_barriers();
   device::PDLWaitPrimary<true>();
+  device::PDLTriggerSecondary<true>();
   cta.stage_query();
   if (cta.num_tiles > 0) cta.issue_tile(0);
 
@@ -993,7 +994,6 @@ __global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h16_kernel(const _
     }
   }
   cta.merge_and_store();
-  device::PDLTriggerSecondary<true>();
 }
 
 }  // namespace device::glm_loop_fp8_decode

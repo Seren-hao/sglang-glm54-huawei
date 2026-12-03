@@ -333,7 +333,26 @@ __global__ __launch_bounds__(Tile::kNumThreads) void rmsnorm_kernel(const RMSNor
           q[j] = fp8x2_e4m3_t{fp32x2_t{vf.x * quant_scale, vf.y * quant_scale}};
         }
         const uint32_t hvec = i * kThreadsPerRow + tid;
-        if (valid && Tile::in_bound(i, tid)) {
+        constexpr uint32_t kPack4Lanes = 4u * kG32Lanes;
+        constexpr bool kCanPack4 =
+            kThreadsPerRow >= kPack4Lanes && (kThreadsPerRow % kPack4Lanes == 0) && (kWarpThreads % kPack4Lanes == 0);
+        if constexpr (kCanPack4) {
+          const uint32_t base_lane = lane_id & ~(kPack4Lanes - 1u);
+          const uint32_t sf0 = __shfl_sync(0xffffffffu, sf, base_lane);
+          const uint32_t sf1 = __shfl_sync(0xffffffffu, sf, base_lane + kG32Lanes);
+          const uint32_t sf2 = __shfl_sync(0xffffffffu, sf, base_lane + 2u * kG32Lanes);
+          const uint32_t sf3 = __shfl_sync(0xffffffffu, sf, base_lane + 3u * kG32Lanes);
+          if (valid && Tile::in_bound(i, tid)) {
+            q.store(params.g128_out + static_cast<int64_t>(row) * params.g128_stride, hvec);
+            if (hvec % kPack4Lanes == 0) {
+              const uint64_t g = hvec / kG32Lanes;
+              const uint64_t r = row;
+              const uint64_t tile = (r >> 7) * kColBlocks + (g >> 2);
+              const uint64_t word_off = (tile << 7) + ((r & 31ull) << 2) + ((r & 127ull) >> 5);
+              reinterpret_cast<uint32_t*>(params.g128_scales)[word_off] = sf0 | (sf1 << 8) | (sf2 << 16) | (sf3 << 24);
+            }
+          }
+        } else if (valid && Tile::in_bound(i, tid)) {
           q.store(params.g128_out + static_cast<int64_t>(row) * params.g128_stride, hvec);
           if (hvec % kG32Lanes == 0) {
             const uint64_t g = hvec / kG32Lanes;
@@ -674,7 +693,26 @@ __global__ __launch_bounds__(
           const auto vf = cast<fp32x2_t>(out[j]);
           q[j] = fp8x2_e4m3_t{fp32x2_t{vf.x * quant_scale, vf.y * quant_scale}};
         }
-        if (TileQ::in_bound(i, tid)) {
+        constexpr uint32_t kPack4Lanes = 4u * kG32Lanes;
+        constexpr bool kCanPack4 =
+            kThreads >= kPack4Lanes && (kThreads % kPack4Lanes == 0) && (kWarpThreads % kPack4Lanes == 0);
+        if constexpr (kCanPack4) {
+          const uint32_t base_lane = (tid & 31u) & ~(kPack4Lanes - 1u);
+          const uint32_t sf0 = __shfl_sync(0xffffffffu, sf, base_lane);
+          const uint32_t sf1 = __shfl_sync(0xffffffffu, sf, base_lane + kG32Lanes);
+          const uint32_t sf2 = __shfl_sync(0xffffffffu, sf, base_lane + 2u * kG32Lanes);
+          const uint32_t sf3 = __shfl_sync(0xffffffffu, sf, base_lane + 3u * kG32Lanes);
+          if (TileQ::in_bound(i, tid)) {
+            q.store(params.q_fp8_out + static_cast<int64_t>(row) * params.q_fp8_stride, hvec);
+            if (hvec % kPack4Lanes == 0) {
+              const uint64_t g = hvec / kG32Lanes;
+              const uint64_t r64 = row;
+              const uint64_t tile = (r64 >> 7) * kColBlocks + (g >> 2);
+              const uint64_t word_off = (tile << 7) + ((r64 & 31ull) << 2) + ((r64 & 127ull) >> 5);
+              reinterpret_cast<uint32_t*>(params.q_scales)[word_off] = sf0 | (sf1 << 8) | (sf2 << 16) | (sf3 << 24);
+            }
+          }
+        } else if (TileQ::in_bound(i, tid)) {
           q.store(params.q_fp8_out + static_cast<int64_t>(row) * params.q_fp8_stride, hvec);
           if (hvec % kG32Lanes == 0) {
             const uint64_t g = hvec / kG32Lanes;

@@ -1994,6 +1994,105 @@ class DeepseekV2MoE(nn.Module):
             None,
         )
 
+    def cp_pre_gather_mxfp8(
+        self,
+        local_hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> Optional[torch.Tensor]:
+        if not (
+            _is_cuda
+            and local_hidden_states.dtype == torch.bfloat16
+            and local_hidden_states.is_contiguous()
+            and local_hidden_states.ndim == 2
+            and local_hidden_states.shape[0] >= 128
+            and local_hidden_states.shape[0] % 128 == 0
+            and local_hidden_states.shape[1] % 128 == 0
+            and not get_is_capture_mode()
+            and not torch.cuda.is_current_stream_capturing()
+            and not self.experts.moe_runner_config.inplace
+            and self.experts.runner_backend is not None
+            and self.experts.runner_backend.is_flashinfer_trtllm_mxfp8_decode()
+            and self.shared_experts is not None
+            and self.num_fused_shared_experts == 0
+            and not self._shared_expert_tp1
+            and not self._fuse_shared_experts_inside_sbo
+            and not self._enable_a2a_moe
+            and self.gate.e_score_correction_bias_vl is None
+            and not getattr(self, "is_hash", False)
+            and not any(
+                m is not None for m in (getattr(forward_batch, "mm_inputs", None) or ())
+            )
+            and not get_forward().defer_moe_finalize
+            and not isinstance(self.experts.quant_method, KTEPWrapperMethod)
+            and bool(getattr(self.experts.quant_method, "use_mxfp8", False))
+            and self.experts.supports_routed_deferred_finalize
+            and accepts_mxfp8_swizzled_input(self.shared_experts.gate_up_proj)
+        ):
+            return None
+        cp_size = get_parallel().attn_cp_size
+        if cp_size <= 1:
+            return None
+        total_tokens = local_hidden_states.shape[0] * cp_size
+        from sglang.kernels.ops.moe import fp8_block_decode_moe
+
+        # Total tokens within fp8_block_decode_moe.MAX_TOKENS route to the native
+        # BF16 block-decode kernel before prequantized MXFP8 operands are consumed.
+        if total_tokens <= fp8_block_decode_moe.MAX_TOKENS:
+            return None
+        max_tok = self._effective_deferred_finalize_max_tokens()
+        if max_tok > 0 and total_tokens > max_tok:
+            return None
+        from sglang.kernels.ops.gemm.mxfp8_quant_dual import (
+            can_use_mxfp8_quant_dual,
+            mxfp8_quant_dual,
+        )
+        from sglang.srt.layers.cp.interleave import attn_cp_interleave_gather
+        from sglang.srt.layers.moe.topk import (
+            StandardTopKOutput,
+            StandardTopKOutputPacked,
+        )
+
+        if not can_use_mxfp8_quant_dual(local_hidden_states):
+            return None
+        local_topk = self._gate_and_topk(local_hidden_states, None, None, False)
+        if local_topk.format != TopKOutputFormat.STANDARD:
+            return None
+        local_q, local_sf_lin, local_sf_swz = mxfp8_quant_dual(local_hidden_states)
+        full_q = attn_cp_interleave_gather(local_q.view(torch.uint8)).view(
+            torch.float8_e4m3fn
+        )
+        full_sf_lin = attn_cp_interleave_gather(local_sf_lin)
+        full_sf_swz = attn_cp_interleave_gather(
+            local_sf_swz.view(local_hidden_states.shape[0] // 128, -1)
+        ).reshape(-1)
+        full_tw = attn_cp_interleave_gather(local_topk.topk_weights)
+        full_ti = attn_cp_interleave_gather(local_topk.topk_ids)
+        if isinstance(local_topk, StandardTopKOutputPacked):
+            full_packed = attn_cp_interleave_gather(local_topk.packed_topk_ids)
+            full_topk = StandardTopKOutputPacked(
+                topk_weights=full_tw,
+                topk_ids=full_ti,
+                router_logits=None,
+                packed_topk_ids=full_packed,
+            )
+        else:
+            full_topk = StandardTopKOutput(
+                topk_weights=full_tw,
+                topk_ids=full_ti,
+                router_logits=None,
+            )
+        # Zero-stride placeholder preserves [M_full, K] bf16 shape/dtype metadata
+        # while routed MoE and shared expert consume the pre-gathered MXFP8 tensors.
+        placeholder = torch.empty(
+            (1, 1), dtype=torch.bfloat16, device=full_q.device
+        ).expand(full_q.shape[0], full_q.shape[1])
+        placeholder._mxfp8_cp_pre = (
+            (full_q, full_sf_lin),
+            Mxfp8SwizzledInput(full_q, full_sf_swz),
+            full_topk,
+        )
+        return placeholder
+
     def forward_normal(
         self,
         hidden_states: torch.Tensor,
@@ -2014,7 +2113,12 @@ class DeepseekV2MoE(nn.Module):
         # hidden in the decoder layer (before the dp gather) and added after the
         # reduce_scatterv. When set, never compute/add it here (on the global buffer).
         shared_output = None
-        if hidden_states.shape[0] > 0:
+        dual_mxfp8_shared_pre_quant = None
+        cp_pre = getattr(hidden_states, "_mxfp8_cp_pre", None)
+        if cp_pre is not None:
+            delattr(hidden_states, "_mxfp8_cp_pre")
+            pre_quant_input, dual_mxfp8_shared_pre_quant, topk_output = cp_pre
+        elif hidden_states.shape[0] > 0:
             # Quantize-once (SGLANG_OPT_MOE_QUANT_ONCE): only worthwhile when
             # the shared expert also runs here on the same tensor.
             pre_quant_input = (
@@ -2125,6 +2229,27 @@ class DeepseekV2MoE(nn.Module):
             )
         )
 
+        if (
+            deferred_finalize
+            and defer_shared
+            and pre_quant_input is None
+            and self.shared_experts is not None
+            and hidden_states.shape[0] >= 512
+            and not get_is_capture_mode()
+            and not torch.cuda.is_current_stream_capturing()
+            and bool(getattr(self.experts.quant_method, "use_mxfp8", False))
+            and accepts_mxfp8_swizzled_input(self.shared_experts.gate_up_proj)
+        ):
+            from sglang.kernels.ops.gemm.mxfp8_quant_dual import (
+                can_use_mxfp8_quant_dual,
+                mxfp8_quant_dual,
+            )
+
+            if can_use_mxfp8_quant_dual(hidden_states):
+                q_fp8, sf_linear, sf_swizzled = mxfp8_quant_dual(hidden_states)
+                pre_quant_input = (q_fp8, sf_linear)
+                dual_mxfp8_shared_pre_quant = Mxfp8SwizzledInput(q_fp8, sf_swizzled)
+
         if rounded_finalize or deferred_finalize:
             final_hidden_states = self.experts.forward_deferred_finalize(
                 hidden_states,
@@ -2160,7 +2285,11 @@ class DeepseekV2MoE(nn.Module):
             shared_output = self._forward_shared_experts(
                 hidden_states,
                 gemm_output_zero_allocator,
-                pre_quant_input=pre_quant_input,
+                pre_quant_input=(
+                    dual_mxfp8_shared_pre_quant
+                    if dual_mxfp8_shared_pre_quant is not None
+                    else pre_quant_input
+                ),
             )
 
         if rounded_finalize:

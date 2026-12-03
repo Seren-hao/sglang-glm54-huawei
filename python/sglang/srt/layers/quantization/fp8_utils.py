@@ -2554,6 +2554,36 @@ def flashinfer_mxfp8_blockscaled_linear(
 
     if (
         backend == "cute-dsl"
+        and output_dtype == torch.bfloat16
+        and not pin_tactic
+        and q_input.shape[0] <= 16
+        and k % 128 == 0
+    ):
+        from sglang.kernels.ops.gemm.mxfp8_small_m_gemm_sm100 import (
+            can_use_mxfp8_small_m_gemm_sm100,
+            mxfp8_small_m_gemm_sm100,
+        )
+
+        small_m_cfg = can_use_mxfp8_small_m_gemm_sm100(
+            q_input, x_scale_u8, weight, weight_scale
+        )
+        if small_m_cfg is not None:
+            tok, stages, split_k = small_m_cfg
+            output = mxfp8_small_m_gemm_sm100(
+                q_input,
+                x_scale_u8,
+                weight,
+                weight_scale,
+                tok=tok,
+                stages=stages,
+                split_k=split_k,
+            )
+            if bias is not None:
+                output += bias
+            return output.view(*output_shape)
+
+    if (
+        backend == "cute-dsl"
         and input_2d.shape[0] >= _SM107_CUDNN_MXFP8_MIN_M
         and (weight.shape[0], k) in _SM107_CUDNN_MXFP8_NK
         and get_platform().device_sm == 107

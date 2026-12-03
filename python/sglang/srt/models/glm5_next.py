@@ -1196,6 +1196,19 @@ class Glm5NextDecoderLayer(nn.Module):
             hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
             if (
                 not sp_active
+                and isinstance(self.mlp, Glm5NextMoE)
+                and get_parallel().attn_cp_size > 1
+            ):
+                from sglang.srt.layers.layer_boundary.prepare import (
+                    attn_cp_gather_override,
+                )
+
+                with attn_cp_gather_override(self.mlp.cp_pre_gather_mxfp8):
+                    hidden_states = self.ffn_boundary.prepare(
+                        hidden_states, forward_batch
+                    )
+            elif (
+                not sp_active
                 and self.is_layer_sparse
                 and not self.config.mhc
                 and not torch.compiler.is_compiling()
@@ -1655,10 +1668,18 @@ class Glm5NextForConditionalGeneration(nn.Module):
             ):
                 layer.input_layernorm._attach_mxfp8_g32 = True
                 mxfp8_input_norm_layers += 1
+            skip_post_norm_mxfp8 = isinstance(layer.mlp, Glm5NextMoE) and (
+                (
+                    get_moe_a2a_backend().is_megamoe()
+                    and envs.SGLANG_OPT_MEGA_MOE_FUSED_SHARED_EXPERT.get()
+                )
+                or get_parallel().attn_cp_size > 1
+            )
             if (
                 can_mxfp8_norm
                 and type(layer.post_attention_layernorm) is RMSNorm
                 and ffn_takes_mxfp8
+                and not skip_post_norm_mxfp8
             ):
                 layer.post_attention_layernorm._attach_mxfp8_g32 = True
                 mxfp8_post_norm_layers += 1

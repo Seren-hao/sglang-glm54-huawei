@@ -199,9 +199,10 @@ def bf16_bmm_small_m_with_decode_prep(
 
 
 _MXFP8_SHAPE_CONFIGS = {
-    (16, 256, 512): (8, 2),
-    (32, 256, 512): (8, 2),
-    (64, 256, 512): (8, 2),
+    (8, 256, 512): (8, 2, True),
+    (16, 256, 512): (8, 2, False),
+    (32, 256, 512): (8, 2, False),
+    (64, 256, 512): (8, 2, False),
 }
 
 
@@ -211,10 +212,11 @@ def _jit_bmm_mxfp8_module(
     k: int,
     num_warps: int,
     chunks_per_warp: int,
+    cluster2: bool = False,
 ) -> Module:
     if not _is_sm90_cuda_device(torch.device("cuda")):
         raise RuntimeError("bf16_bmm_small_m_mxfp8 requires SM90+")
-    params = (m, k, num_warps, chunks_per_warp, is_arch_support_pdl())
+    params = (m, k, num_warps, chunks_per_warp, is_arch_support_pdl(), cluster2)
     args = make_cpp_args(*params)
     return load_jit(
         "bf16_bmm_small_m_mxfp8",

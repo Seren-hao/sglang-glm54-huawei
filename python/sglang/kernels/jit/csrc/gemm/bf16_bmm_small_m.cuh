@@ -89,6 +89,7 @@ __global__ void __launch_bounds__(kNumWarps * 32) bf16_bmm_small_m_kernel(
   }
 
   device::PDLWaitPrimary<kUsePDL>();
+  device::PDLTriggerSecondary<kUsePDL>();
 
   // Load this warp's activation slice once and keep it in registers across all output tiles.
   uint4 xv[kChunksPerWarp];
@@ -153,7 +154,6 @@ __global__ void __launch_bounds__(kNumWarps * 32) bf16_bmm_small_m_kernel(
       }
     }
   }
-  device::PDLTriggerSecondary<kUsePDL>();
 }
 
 }  // namespace bf16_bmm_small_m
@@ -240,6 +240,7 @@ __global__ void __launch_bounds__(kNumWarps * 32) bf16_bmm_small_m_with_decode_p
     const uint32_t warp = (blockIdx.x - bmm_ctas) * kNumWarps + threadIdx.x / 32;
     const uint32_t lane = threadIdx.x % 32;
     device::PDLWaitPrimary<kUsePDL>();
+    device::PDLTriggerSecondary<kUsePDL>();
     if (warp < prep.batch) {
       const int64_t loc = static_cast<int64_t>(static_cast<const TLoc*>(prep.loc)[warp]);
       if (loc != prep.skip_loc) {
@@ -264,7 +265,6 @@ __global__ void __launch_bounds__(kNumWarps * 32) bf16_bmm_small_m_with_decode_p
           rotate_pair<TPos>(prep, prep.q_rope + token * prep.qr_stride_0 + head * prep.qr_stride_1, token, lane);
       reinterpret_cast<bf16x2_t*>(prep.q_out + token * prep.qo_stride_0 + head * prep.qo_stride_1)[lane] = r;
     }
-    device::PDLTriggerSecondary<kUsePDL>();
     return;
   }
 
@@ -299,6 +299,7 @@ __global__ void __launch_bounds__(kNumWarps * 32) bf16_bmm_small_m_with_decode_p
   }
 
   device::PDLWaitPrimary<kUsePDL>();
+  device::PDLTriggerSecondary<kUsePDL>();
 
   uint4 xv[kChunksPerWarp];
 #pragma unroll
@@ -362,7 +363,6 @@ __global__ void __launch_bounds__(kNumWarps * 32) bf16_bmm_small_m_with_decode_p
       }
     }
   }
-  device::PDLTriggerSecondary<kUsePDL>();
 }
 
 }  // namespace bf16_bmm_small_m
@@ -699,9 +699,150 @@ __global__ void __launch_bounds__(kNumWarps * 32) bf16_bmm_small_m_mxfp8_kernel(
   device::PDLTriggerSecondary<kUsePDL>();
 }
 
+template <uint32_t kM, uint32_t K, uint32_t kNumWarps, uint32_t kChunksPerWarp, bool kUsePDL>
+__global__ void __launch_bounds__(kNumWarps * 32) bf16_bmm_small_m_mxfp8_cluster2_kernel(
+    fp8_e4m3_t* __restrict__ q_out,
+    uint8_t* __restrict__ scales_out,
+    const bf16_t* __restrict__ x,
+    const int64_t x_s0,
+    const int64_t x_s1,
+    const bf16_t* __restrict__ w_t,
+    const int64_t w_head_stride,
+    const uint32_t num_n_groups,
+    const uint32_t n_groups,
+    const uint32_t n_col_blocks) {
+  constexpr uint32_t kKPerWarp = kChunksPerWarp * kChunkK;
+  static_assert(K == kNumWarps * kKPerWarp, "K must equal kNumWarps * kChunksPerWarp * 32");
+  static_assert(kM >= 1 && kM <= kMmaN, "1..8 activation rows");
+  static_assert(kNumWarps >= kM, "requires at least kM warps for row-parallel quantize");
+
+  __shared__ float s_red[kNumWarps][kTileN][kMmaN];
+  __shared__ float s_out[kM][kTileN];
+  __shared__ float s_amax[kM];
+
+  const uint32_t warp = threadIdx.x / 32;
+  const uint32_t lane = threadIdx.x % 32;
+  const uint32_t group = lane / 4;
+  const uint32_t quad = lane % 4;
+  const uint32_t cta_rank = blockIdx.x;
+  const uint32_t g = blockIdx.y;
+  const uint32_t head = g / num_n_groups;
+  const uint32_t n_group = g % num_n_groups;
+  const uint32_t n0 = (n_group * 2u + cta_rank) * kTileN;
+  const uint32_t k0 = warp * kKPerWarp;
+  const bf16_t* w_head = w_t + static_cast<size_t>(head) * w_head_stride;
+
+  uint4 w_lo[kChunksPerWarp];
+  uint4 w_hi[kChunksPerWarp];
+  {
+    const bf16_t* p_lo = w_head + static_cast<size_t>(n0 + group) * K + k0 + quad * 8;
+    const bf16_t* p_hi = p_lo + static_cast<size_t>(8) * K;
+#pragma unroll
+    for (uint32_t c = 0; c < kChunksPerWarp; ++c) {
+      w_lo[c] = load_weight_16b(p_lo + c * kChunkK);
+      w_hi[c] = load_weight_16b(p_hi + c * kChunkK);
+    }
+  }
+
+  device::PDLWaitPrimary<kUsePDL>();
+  device::PDLTriggerSecondary<kUsePDL>();
+
+  uint4 xv[kChunksPerWarp];
+#pragma unroll
+  for (uint32_t c = 0; c < kChunksPerWarp; ++c) {
+    if (group < kM) {
+      xv[c] = *reinterpret_cast<const uint4*>(
+          x + static_cast<int64_t>(group) * x_s0 + static_cast<int64_t>(head) * x_s1 + k0 + c * kChunkK + quad * 8);
+    } else {
+      xv[c] = make_uint4(0, 0, 0, 0);
+    }
+  }
+
+  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+  for (uint32_t c = 0; c < kChunksPerWarp; ++c) {
+    mma_bf16(acc, w_lo[c].x, w_hi[c].x, w_lo[c].y, w_hi[c].y, xv[c].x, xv[c].y);
+    mma_bf16(acc, w_lo[c].z, w_hi[c].z, w_lo[c].w, w_hi[c].w, xv[c].z, xv[c].w);
+  }
+
+  s_red[warp][group][2 * quad] = acc[0];
+  s_red[warp][group][2 * quad + 1] = acc[1];
+  s_red[warp][group + 8][2 * quad] = acc[2];
+  s_red[warp][group + 8][2 * quad + 1] = acc[3];
+  __syncthreads();
+
+  constexpr uint32_t kThreads = kNumWarps * 32;
+  constexpr uint32_t kEntries = kTileN * kMmaN;
+  constexpr uint32_t kEntriesPerThread = (kEntries + kThreads - 1) / kThreads;
+  const uint32_t t = threadIdx.x;
+
+#pragma unroll
+  for (uint32_t i = 0; i < kEntriesPerThread; ++i) {
+    const uint32_t e = t + i * kThreads;
+    const uint32_t m_idx = e % kMmaN;
+    if (e < kEntries && m_idx < kM) {
+      float sum = 0.0f;
+#pragma unroll
+      for (uint32_t w_i = 0; w_i < kNumWarps; ++w_i) {
+        sum += s_red[w_i][e / kMmaN][m_idx];
+      }
+      s_out[m_idx][e / kMmaN] = __bfloat162float(__float2bfloat16_rn(sum));
+    }
+  }
+  __syncthreads();
+
+  float val = 0.0f;
+  if (warp < kM && lane < kTileN) {
+    val = s_out[warp][lane];
+    float a = fabsf(val);
+    a = fmaxf(a, __shfl_xor_sync(0x0000ffffu, a, 8));
+    a = fmaxf(a, __shfl_xor_sync(0x0000ffffu, a, 4));
+    a = fmaxf(a, __shfl_xor_sync(0x0000ffffu, a, 2));
+    a = fmaxf(a, __shfl_xor_sync(0x0000ffffu, a, 1));
+    if (lane == 0) {
+      s_amax[warp] = a;
+    }
+  }
+  __syncthreads();
+  asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+  asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
+
+  const uint64_t total_cols = static_cast<uint64_t>(n_groups) * 32ull;
+  if (warp < kM && lane < kTileN) {
+    uint32_t peer_addr;
+    asm volatile("mapa.shared::cluster.u32 %0, %1, %2;"
+                 : "=r"(peer_addr)
+                 : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(&s_amax[warp]))), "r"(cta_rank ^ 1u));
+    float peer_amax;
+    asm volatile("ld.shared::cluster.f32 %0, [%1];" : "=f"(peer_amax) : "r"(peer_addr) : "memory");
+    const float amax = fmaxf(s_amax[warp], peer_amax);
+    float inv_scale = 0.0f;
+    const uint8_t sf = ue8m0_scale_from_amax(amax, inv_scale);
+    q_out[static_cast<uint64_t>(warp) * total_cols + static_cast<uint64_t>(g) * 32ull + cta_rank * kTileN + lane] =
+        device::cast<fp8_e4m3_t>(val * inv_scale);
+    if (cta_rank == 0 && lane == 0) {
+      scales_out[swizzle_128x4_offset(warp, g, n_col_blocks)] = sf;
+    }
+  }
+  if (cta_rank == 0) {
+    for (uint32_t r = kM + t; r < 128u; r += kThreads) {
+      scales_out[swizzle_128x4_offset(r, g, n_col_blocks)] = 0u;
+    }
+    if (g + 1 == n_groups) {
+      for (uint32_t r = t; r < 128u; r += kThreads) {
+        for (uint32_t pg = n_groups; pg < n_col_blocks * 4u; ++pg) {
+          scales_out[swizzle_128x4_offset(r, pg, n_col_blocks)] = 0u;
+        }
+      }
+    }
+  }
+  asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+  asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
+}
+
 }  // namespace bf16_bmm_small_m
 
-template <uint32_t kM, uint32_t K, uint32_t kNumWarps, uint32_t kChunksPerWarp, bool kUsePDL>
+template <uint32_t kM, uint32_t K, uint32_t kNumWarps, uint32_t kChunksPerWarp, bool kUsePDL, bool kCluster2 = false>
 struct Bf16BmmSmallMMxfp8 {
   static void
   run(const tvm::ffi::TensorView x,
@@ -743,19 +884,35 @@ struct Bf16BmmSmallMMxfp8 {
     const uint32_t n_col_blocks = (n_groups + 3u) / 4u;
     CHECK_HOST(static_cast<uint64_t>(ScaleBytes.unwrap()) == 128ull * n_col_blocks * 4ull)
         << "scales_out size mismatch";
-    host::LaunchKernel(n_groups, kNumWarps * 32, x.device())
-        .enable_pdl(kUsePDL)(
-            bf16_bmm_small_m::bf16_bmm_small_m_mxfp8_kernel<kM, K, kNumWarps, kChunksPerWarp, kUsePDL>,
-            static_cast<fp8_e4m3_t*>(q_out.data_ptr()),
-            static_cast<uint8_t*>(scales_out.data_ptr()),
-            static_cast<const bf16_t*>(x.data_ptr()),
-            x.stride(0),
-            x.stride(1),
-            static_cast<const bf16_t*>(w_t.data_ptr()),
-            w_t.stride(0),
-            num_n_groups,
-            n_groups,
-            n_col_blocks);
+    if constexpr (kCluster2) {
+      host::LaunchKernel(dim3{2u, n_groups}, kNumWarps * 32, x.device())
+          .config({.use_pdl = kUsePDL, .cluster_dim = dim3{2u}})(
+              bf16_bmm_small_m::bf16_bmm_small_m_mxfp8_cluster2_kernel<kM, K, kNumWarps, kChunksPerWarp, kUsePDL>,
+              static_cast<fp8_e4m3_t*>(q_out.data_ptr()),
+              static_cast<uint8_t*>(scales_out.data_ptr()),
+              static_cast<const bf16_t*>(x.data_ptr()),
+              x.stride(0),
+              x.stride(1),
+              static_cast<const bf16_t*>(w_t.data_ptr()),
+              w_t.stride(0),
+              num_n_groups,
+              n_groups,
+              n_col_blocks);
+    } else {
+      host::LaunchKernel(n_groups, kNumWarps * 32, x.device())
+          .enable_pdl(kUsePDL)(
+              bf16_bmm_small_m::bf16_bmm_small_m_mxfp8_kernel<kM, K, kNumWarps, kChunksPerWarp, kUsePDL>,
+              static_cast<fp8_e4m3_t*>(q_out.data_ptr()),
+              static_cast<uint8_t*>(scales_out.data_ptr()),
+              static_cast<const bf16_t*>(x.data_ptr()),
+              x.stride(0),
+              x.stride(1),
+              static_cast<const bf16_t*>(w_t.data_ptr()),
+              w_t.stride(0),
+              num_n_groups,
+              n_groups,
+              n_col_blocks);
+    }
   }
 };
 
