@@ -24,10 +24,7 @@ using deepseek_v4::fp8::pack_fp8;
 inline constexpr uint32_t kNumExperts = 256;
 inline constexpr uint32_t kTopK = 8;
 inline constexpr uint32_t kGroupSize = 32;
-inline constexpr uint32_t kVecElems = 8;
-inline constexpr uint32_t kThreadsPerGroup = kGroupSize / kVecElems;
 inline constexpr uint32_t kPadSlotsPerThread = 4;
-inline constexpr uint32_t kRouteTokensPerCta = 4;
 inline constexpr uint32_t kMaxBlockThreads = 1024;
 
 struct Params {
@@ -35,18 +32,19 @@ struct Params {
   const float* __restrict__ bias;   // [256]
   const bf16_t* __restrict__ x;     // [M, hidden]
   fp8_e4m3_t* __restrict__ buf_x;   // [P, hidden]
-  uint8_t* __restrict__ buf_x_sf;   // row-major UE8M0 bytes, row stride buf_x_sf_stride_bytes
+  uint32_t* __restrict__ buf_x_sf;  // row-major packed UE8M0 words, row stride buf_x_sf_stride_words
   int64_t* __restrict__ buf_topk_idx;
   float* __restrict__ buf_topk_weights;
   const int32_t* __restrict__ num_token_non_padded;
   int32_t* __restrict__ shared_x_sf;
   int64_t score_stride;
-  uint64_t buf_x_sf_stride_bytes;
+  uint64_t buf_x_sf_stride_words;
   uint64_t shared_x_sf_col_stride;
   uint32_t num_tokens;
   uint32_t padded_max;
   uint32_t hidden;
   uint32_t num_route_ctas;
+  uint32_t route_tokens_per_cta;
   uint32_t shared_block_m;
   float routed_scaling_factor;
   float topk_weight_scale;
@@ -74,67 +72,86 @@ SGL_DEVICE void route_token(const Params& p, const uint32_t token, const uint32_
   }
 }
 
+template <uint32_t kVecElems>
 SGL_DEVICE void quantize_row(const Params& p, const uint32_t token, const uint32_t chunk) {
-  using InputVec = AlignedVector<bf16x2_t, kVecElems / 2>;
-  using OutputVec = AlignedVector<fp8x2_e4m3_t, kVecElems / 2>;
+  constexpr uint32_t kThreadsPerGroup = kGroupSize / kVecElems;
+  constexpr uint32_t kPack4Lanes = 4u * kThreadsPerGroup;
+  constexpr uint32_t kInPacks = kVecElems / 8;
+  constexpr uint32_t kOutPacks = kVecElems <= 16 ? 1u : kVecElems / 16u;
+  constexpr uint32_t kOutVecElems = kVecElems / kOutPacks;
+  using InputVec = AlignedVector<bf16x2_t, 4>;
+  using OutputVec = AlignedVector<fp8x2_e4m3_t, kOutVecElems / 2>;
 
   const auto token_in = p.x + static_cast<uint64_t>(token) * p.hidden;
   const auto token_out = p.buf_x + static_cast<uint64_t>(token) * p.hidden;
 
-  InputVec in_vec;
-  in_vec.load(token_in, chunk);
-
   float local_max = 0.0f;
   float vals[kVecElems];
 #pragma unroll
-  for (uint32_t i = 0; i < kVecElems / 2; ++i) {
-    const auto [v0, v1] = cast<fp32x2_t>(in_vec[i]);
-    vals[2 * i + 0] = v0;
-    vals[2 * i + 1] = v1;
-    local_max = fmaxf(local_max, fmaxf(fabsf(v0), fabsf(v1)));
+  for (uint32_t b = 0; b < kInPacks; ++b) {
+    InputVec in_vec;
+    in_vec.load(token_in, chunk * kInPacks + b);
+#pragma unroll
+    for (uint32_t i = 0; i < 4; ++i) {
+      const auto [v0, v1] = cast<fp32x2_t>(in_vec[i]);
+      vals[b * 8 + 2 * i + 0] = v0;
+      vals[b * 8 + 2 * i + 1] = v1;
+      local_max = fmaxf(local_max, fmaxf(fabsf(v0), fabsf(v1)));
+    }
   }
-  local_max = warp::reduce_max<kThreadsPerGroup>(local_max);
+  if constexpr (kThreadsPerGroup > 1) {
+    local_max = warp::reduce_max<kThreadsPerGroup>(local_max);
+  }
 
   const float absmax = fmaxf(local_max, 1e-10f);
   const float raw_scale = absmax / math::FP8_E4M3_MAX;
   const uint32_t ue8m0_exp = cast_to_ue8m0(raw_scale);
   const float inv_scale = deepseek_v4::fp8::inv_scale_ue8m0(ue8m0_exp);
 
-  OutputVec out_vec;
 #pragma unroll
-  for (uint32_t i = 0; i < kVecElems / 2; ++i) {
-    out_vec[i] = pack_fp8(vals[2 * i + 0] * inv_scale, vals[2 * i + 1] * inv_scale);
+  for (uint32_t b = 0; b < kOutPacks; ++b) {
+    OutputVec out_vec;
+#pragma unroll
+    for (uint32_t i = 0; i < kOutVecElems / 2; ++i) {
+      out_vec[i] =
+          pack_fp8(vals[b * kOutVecElems + 2 * i + 0] * inv_scale, vals[b * kOutVecElems + 2 * i + 1] * inv_scale);
+    }
+    out_vec.store(token_out, chunk * kOutPacks + b);
   }
-  out_vec.store(token_out, chunk);
 
-  if (chunk % kThreadsPerGroup == 0) {
-    const uint32_t group_id = chunk / kThreadsPerGroup;
-    p.buf_x_sf[static_cast<uint64_t>(token) * p.buf_x_sf_stride_bytes + group_id] = static_cast<uint8_t>(ue8m0_exp);
+  const uint32_t base_lane = (chunk & 31u) & ~(kPack4Lanes - 1u);
+  const uint32_t sf0 = __shfl_sync(0xffffffffu, ue8m0_exp, base_lane);
+  const uint32_t sf1 = __shfl_sync(0xffffffffu, ue8m0_exp, base_lane + kThreadsPerGroup);
+  const uint32_t sf2 = __shfl_sync(0xffffffffu, ue8m0_exp, base_lane + 2u * kThreadsPerGroup);
+  const uint32_t sf3 = __shfl_sync(0xffffffffu, ue8m0_exp, base_lane + 3u * kThreadsPerGroup);
+  if (chunk % kPack4Lanes == 0) {
+    const uint32_t g4 = chunk / kPack4Lanes;
+    const uint32_t packed_sf = sf0 | (sf1 << 8) | (sf2 << 16) | (sf3 << 24);
+    p.buf_x_sf[static_cast<uint64_t>(token) * p.buf_x_sf_stride_words + g4] = packed_sf;
     if (p.shared_x_sf != nullptr) {
       const uint32_t m = token % p.shared_block_m;
       const uint32_t shared_row = token / p.shared_block_m * ((p.shared_block_m + 127u) / 128u * 128u) +
                                   m / 128u * 128u + m % 32u * 4u + m % 128u / 32u;
-      const uint64_t off = shared_row + static_cast<uint64_t>(group_id / 4u) * p.shared_x_sf_col_stride;
-      reinterpret_cast<uint8_t*>(p.shared_x_sf)[off * sizeof(int32_t) + group_id % 4u] =
-          static_cast<uint8_t>(ue8m0_exp);
+      const uint64_t off = shared_row + static_cast<uint64_t>(g4) * p.shared_x_sf_col_stride;
+      p.shared_x_sf[off] = static_cast<int32_t>(packed_sf);
     }
   }
 }
 
-template <bool kUsePDL, typename TScore, bool kMaskPadding>
-__global__ __launch_bounds__(kMaxBlockThreads) void  //
+template <bool kUsePDL, typename TScore, bool kMaskPadding, uint32_t kVecElems, uint32_t kLaunchThreads>
+__global__ __launch_bounds__(kLaunchThreads) void  //
     sigmoid_topk_mega_pre_dispatch_kernel(const __grid_constant__ Params params) {
   const uint32_t bid = blockIdx.x;
   const uint32_t tid = threadIdx.x;
   PDLWaitPrimary<kUsePDL>();
   if (bid < params.num_route_ctas) {
     const uint32_t warp_id = tid / kWarpThreads;
-    const uint32_t token = bid * kRouteTokensPerCta + warp_id;
-    if (warp_id < kRouteTokensPerCta && token < params.num_tokens) {
+    const uint32_t token = bid * params.route_tokens_per_cta + warp_id;
+    if (warp_id < params.route_tokens_per_cta && token < params.num_tokens) {
       route_token<TScore, kMaskPadding>(params, token, tid % kWarpThreads);
     }
   } else if (bid < params.num_route_ctas + params.num_tokens) {
-    quantize_row(params, bid - params.num_route_ctas, tid);
+    quantize_row<kVecElems>(params, bid - params.num_route_ctas, tid);
   } else {
     const uint32_t pad_bid = bid - params.num_route_ctas - params.num_tokens;
     const uint32_t pad_base = params.num_tokens * kTopK;
@@ -196,18 +213,23 @@ struct SigmoidTopkMegaPreDispatchKernel {
     const auto padded_max = static_cast<uint32_t>(P.unwrap());
     const auto hidden = static_cast<uint32_t>(H.unwrap());
     const auto num_groups = hidden / dev::kGroupSize;
-    const auto block_size = hidden / dev::kVecElems;
     RuntimeCheck(num_tokens <= padded_max, "num_tokens must not exceed padded_max");
-    RuntimeCheck(hidden % (dev::kVecElems * device::kWarpThreads) == 0, "hidden must be a multiple of 256");
-    RuntimeCheck(block_size <= dev::kMaxBlockThreads, "hidden must be at most 8192");
-    RuntimeCheck(
-        block_size >= dev::kRouteTokensPerCta * device::kWarpThreads,
-        "hidden must be at least 1024 (a warp per routed token)");
+    RuntimeCheck(hidden % (8u * device::kWarpThreads) == 0, "hidden must be a multiple of 256");
+    RuntimeCheck(hidden <= dev::kMaxBlockThreads * 8u, "hidden must be at most 8192");
+    RuntimeCheck(hidden >= 4u * 8u * device::kWarpThreads, "hidden must be at least 1024 (a warp per routed token)");
     RuntimeCheck(num_groups == static_cast<uint32_t>(G4.unwrap()) * 4u, "buf_x_sf width must be hidden / 128");
-    const auto buf_x_sf_stride_bytes = static_cast<uint64_t>(buf_x_sf.stride(0)) * sizeof(int32_t);
-    RuntimeCheck(buf_x_sf_stride_bytes % 16u == 0, "buf_x_sf row stride must be 16B-aligned");
+    const auto buf_x_sf_stride_words = static_cast<uint64_t>(buf_x_sf.stride(0));
+    RuntimeCheck((buf_x_sf_stride_words * sizeof(int32_t)) % 16u == 0, "buf_x_sf row stride must be 16B-aligned");
     RuntimeCheck(
         reinterpret_cast<uintptr_t>(buf_x_sf.data_ptr()) % 16u == 0, "buf_x_sf base address must be 16B-aligned");
+
+    const bool aligned16 = (reinterpret_cast<uintptr_t>(x.data_ptr()) % 16u == 0) &&
+                           (reinterpret_cast<uintptr_t>(buf_x.data_ptr()) % 16u == 0);
+    const bool use_vec32 = (num_tokens >= 256u) && aligned16 && (hidden % (32u * device::kWarpThreads) == 0);
+    const bool use_vec16 =
+        !use_vec32 && (num_tokens >= 256u) && aligned16 && (hidden % (16u * device::kWarpThreads) == 0);
+    const uint32_t block_size = use_vec32 ? hidden / 32u : (use_vec16 ? hidden / 16u : hidden / 8u);
+    const uint32_t route_tokens_per_cta = num_tokens >= 256u ? (block_size / device::kWarpThreads) : 4u;
 
     const int32_t* live_count = nullptr;
     if (num_token_non_padded.has_value()) {
@@ -234,7 +256,7 @@ struct SigmoidTopkMegaPreDispatchKernel {
       shared_sf_stride = sf.stride(1);
     }
 
-    const uint32_t num_route_ctas = div_ceil(num_tokens, dev::kRouteTokensPerCta);
+    const uint32_t num_route_ctas = div_ceil(num_tokens, route_tokens_per_cta);
     const uint32_t pad_slots = (padded_max - num_tokens) * dev::kTopK;
     const uint32_t num_pad_ctas = div_ceil(pad_slots, block_size * dev::kPadSlotsPerThread);
     const uint32_t num_ctas = num_route_ctas + num_tokens + num_pad_ctas;
@@ -245,18 +267,19 @@ struct SigmoidTopkMegaPreDispatchKernel {
         .bias = static_cast<const float*>(bias.data_ptr()),
         .x = static_cast<const bf16_t*>(x.data_ptr()),
         .buf_x = static_cast<fp8_e4m3_t*>(buf_x.data_ptr()),
-        .buf_x_sf = static_cast<uint8_t*>(buf_x_sf.data_ptr()),
+        .buf_x_sf = static_cast<uint32_t*>(buf_x_sf.data_ptr()),
         .buf_topk_idx = static_cast<int64_t*>(buf_topk_idx.data_ptr()),
         .buf_topk_weights = static_cast<float*>(buf_topk_weights.data_ptr()),
         .num_token_non_padded = live_count,
         .shared_x_sf = shared_sf_ptr,
         .score_stride = scores.stride(0),
-        .buf_x_sf_stride_bytes = buf_x_sf_stride_bytes,
+        .buf_x_sf_stride_words = buf_x_sf_stride_words,
         .shared_x_sf_col_stride = shared_sf_stride,
         .num_tokens = num_tokens,
         .padded_max = padded_max,
         .hidden = hidden,
         .num_route_ctas = num_route_ctas,
+        .route_tokens_per_cta = route_tokens_per_cta,
         .shared_block_m = static_cast<uint32_t>(shared_block_m),
         .routed_scaling_factor = static_cast<float>(routed_scaling_factor),
         .topk_weight_scale = static_cast<float>(topk_weight_scale),
@@ -264,12 +287,23 @@ struct SigmoidTopkMegaPreDispatchKernel {
         .apply_scale = apply_scale,
     };
     const bool fp32_scores = score_dtype.is_type<fp32_t>();
-    const auto kernel = live_count != nullptr
-                            ? (fp32_scores ? dev::sigmoid_topk_mega_pre_dispatch_kernel<kUsePDL, fp32_t, true>
-                                           : dev::sigmoid_topk_mega_pre_dispatch_kernel<kUsePDL, bf16_t, true>)
-                            : (fp32_scores ? dev::sigmoid_topk_mega_pre_dispatch_kernel<kUsePDL, fp32_t, false>
-                                           : dev::sigmoid_topk_mega_pre_dispatch_kernel<kUsePDL, bf16_t, false>);
-    LaunchKernel(num_ctas, block_size, device.unwrap()).enable_pdl(kUsePDL)(kernel, params);
+    auto launch = [&]<uint32_t kVec, uint32_t kMaxT>() {
+      RuntimeCheck(block_size <= kMaxT, "block_size exceeds launch bounds");
+      const auto kernel =
+          live_count != nullptr
+              ? (fp32_scores ? dev::sigmoid_topk_mega_pre_dispatch_kernel<kUsePDL, fp32_t, true, kVec, kMaxT>
+                             : dev::sigmoid_topk_mega_pre_dispatch_kernel<kUsePDL, bf16_t, true, kVec, kMaxT>)
+              : (fp32_scores ? dev::sigmoid_topk_mega_pre_dispatch_kernel<kUsePDL, fp32_t, false, kVec, kMaxT>
+                             : dev::sigmoid_topk_mega_pre_dispatch_kernel<kUsePDL, bf16_t, false, kVec, kMaxT>);
+      LaunchKernel(num_ctas, block_size, device.unwrap()).enable_pdl(kUsePDL)(kernel, params);
+    };
+    if (use_vec32) {
+      launch.template operator()<32u, 256u>();
+    } else if (use_vec16) {
+      launch.template operator()<16u, 512u>();
+    } else {
+      launch.template operator()<8u, dev::kMaxBlockThreads>();
+    }
   }
 };
 

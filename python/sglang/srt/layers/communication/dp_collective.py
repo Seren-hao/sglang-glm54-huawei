@@ -15,7 +15,7 @@ from sglang.srt.distributed.device_communicators.symm_workspace import (
 
 def _prepare(group, source, output, local, *, gather):
     if (
-        group.world_size != 8
+        group.world_size not in (4, 8)
         or local.ndim != 2
         or local.shape[1] != 6144
         or local.dtype != torch.bfloat16
@@ -24,7 +24,7 @@ def _prepare(group, source, output, local, *, gather):
         or source.device != output.device
         or not source.is_contiguous()
         or not output.is_contiguous()
-        or not 0 < local.shape[0] <= 64
+        or not 0 < local.shape[0] <= 128
         or source.untyped_storage().data_ptr() == output.untyped_storage().data_ptr()
     ):
         return None
@@ -142,7 +142,8 @@ def prepare_mxfp8_finalize_target(group, source, sizes):
     )
 
     if (
-        source.shape != (384, 6144)
+        group.world_size != 8
+        or source.shape != (384, 6144)
         or get_local_dp_buffer_len() != 48
         or (sizes is not None and (len(sizes) != 8 or any(n != 48 for n in sizes)))
     ):

@@ -43,6 +43,7 @@ enum LaunchFlags : uint32_t {
 template <uint32_t kWorldSize, uint32_t kHiddenSize, uint32_t kClusterSize, bool kUsePDL, bool kTwoShot>
 struct PushLauncher {
   static constexpr bool kPdl = kUsePDL;
+  static constexpr bool kTwoShotMode = kTwoShot;
 
   template <uint32_t kFlags, Prologue PrologueT, Epilogue EpilogueT>
   static void launch(
@@ -132,16 +133,23 @@ void launch_finalize(
     const typename Epi::Params& epi,
     bool prefetch_metadata = false) {
   using Mode = SharedExpertMode;
+  auto invoke = [&]<uint32_t kF, typename Pro>(const typename Pro::Params& pro) {
+    if constexpr (!Launcher::kTwoShotMode) {
+      Launcher::template launch_multicast_if_available<kF, Pro, Epi>(comm, shape, pro, epi);
+    } else {
+      Launcher::template launch<kF, Pro, Epi>(comm, shape, pro, epi);
+    }
+  };
   auto dispatch = [&]<uint32_t kF, bool kWaitMeta>() {
     if (shared_output.has_value()) {
       using Pro = FinalizeSum<kHiddenSize, kTopK, WeightT, Mode::ADD, kWaitMeta>;
       const auto pro =
           Pro::make_params(shape, gemm2_out, expanded_idx_to_permuted_idx, expert_weights, shared_output, {});
-      Launcher::template launch<kF, Pro, Epi>(comm, shape, pro, epi);
+      invoke.template operator()<kF, Pro>(pro);
     } else {
       using Pro = FinalizeSum<kHiddenSize, kTopK, WeightT, Mode::NONE, kWaitMeta>;
       const auto pro = Pro::make_params(shape, gemm2_out, expanded_idx_to_permuted_idx, expert_weights, {}, {});
-      Launcher::template launch<kF, Pro, Epi>(comm, shape, pro, epi);
+      invoke.template operator()<kF, Pro>(pro);
     }
   };
   if (prefetch_metadata) {

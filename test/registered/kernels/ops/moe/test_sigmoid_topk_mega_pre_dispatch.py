@@ -1,8 +1,9 @@
 """Fused sigmoid top-k + MegaMoE pre-dispatch: every MegaMoE buffer byte matches the
 unfused chain (AOT-numerics Triton router -> mask_topk_ids -> mega_moe_pre_dispatch)."""
 
-import unittest
+import sys
 
+import pytest
 import torch
 
 from sglang.kernels.ops.moe.dsv4 import mask_topk_ids, mega_moe_pre_dispatch
@@ -216,6 +217,27 @@ class TestSigmoidTopkMegaPreDispatch(CustomTestCase):
                 self.assertTrue(torch.equal(_bits(a), _bits(b)), name)
             self.assertTrue(torch.equal(_bits(shared_ref), _bits(shared_out)))
 
+    def test_vector_width_paths(self):
+        g = torch.Generator(device="cuda").manual_seed(3)
+        for H, m, P, sf_stride in (
+            (6144, 256, 320, 48),  # use_vec32
+            (1536, 256, 320, 12),  # use_vec16
+            (1280, 256, 320, 12),  # use_vec8 (M>=256)
+            (6144, 16, 64, 48),  # use_vec8 (M<256)
+        ):
+            with self.subTest(H=H, m=m):
+                self._case(
+                    g,
+                    m,
+                    H,
+                    P,
+                    sf_stride,
+                    torch.bfloat16,
+                    False,
+                    m - 1,
+                    (True, False, RSF),
+                )
+
 
 if __name__ == "__main__":
-    unittest.main()
+    sys.exit(pytest.main([__file__]))

@@ -22,8 +22,8 @@ if TYPE_CHECKING:
 
 _COMMS = CommRegistry("ar_fusion")
 
-# 2-shot from this many rows; measured on GB300 at hidden 6144.
-_TWO_SHOT_MIN_TOKENS = {4: 44, 8: 17}
+# 2-shot from this many rows; measured on B300/GB300 at hidden 6144.
+_TWO_SHOT_MIN_TOKENS = {4: 44, 8: 25}
 _TWO_SHOT_MIN_TOKENS_DEFAULT = 44
 _two_shot_min_tokens_registered: dict[int, int] = {}
 

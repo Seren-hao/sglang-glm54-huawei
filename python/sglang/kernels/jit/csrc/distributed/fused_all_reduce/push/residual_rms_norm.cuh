@@ -36,9 +36,11 @@ void all_reduce_residual_norm(
   const auto epi = Epi::make_params(shape, out, residual, residual_out, norm_weight, eps, quantized, scales);
   if constexpr (!kTwoShot) {
     if (shape.get_num_tokens() * kClusterSize <= 96) {
-      Launcher::template launch<ONE_WAVE | TRIGGER_AFTER_PUSH, Pro, Epi>(comm, shape, pro, epi);
+      Launcher::template launch_multicast_if_available<ONE_WAVE | TRIGGER_AFTER_PUSH, Pro, Epi>(comm, shape, pro, epi);
       return;
     }
+    Launcher::template launch_multicast_if_available<ONE_WAVE, Pro, Epi>(comm, shape, pro, epi);
+    return;
   }
   Launcher::template launch<ONE_WAVE, Pro, Epi>(comm, shape, pro, epi);
 }
