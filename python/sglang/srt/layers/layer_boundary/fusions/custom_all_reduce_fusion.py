@@ -43,6 +43,7 @@ from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.layers.quantization.fp8 import uses_small_m_block_fp8_gemv
 from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
     can_fuse_all_reduce,
+    is_fused_all_reduce_multinode,
 )
 from sglang.srt.layers.quantization.mxfp8_input import (
     Mxfp8SwizzledInput,
@@ -233,21 +234,30 @@ class CustomAllReduceFusion:
         hidden_size: int,
         defers_finalize: bool,
         max_rows: Optional[int] = None,
+        multinode_max_rows: Optional[int] = None,
         max_finalize_rows: Optional[int] = None,
         attn_input_fp8_min_rows: Optional[int] = None,
     ) -> None:
         """``max_rows`` / ``max_finalize_rows``: row caps for the plain and the
         finalize kernels, past which the default fusion takes the boundary.
-        ``attn_input_fp8_min_rows``: above this many rows the attention-input
-        kernels also write the 1x128 FP8 quant (see take_attn_input_fp8)."""
+        ``multinode_max_rows``: overrides ``max_rows`` when the TP push plane
+        spans multiple nodes. ``attn_input_fp8_min_rows``: above this many rows
+        the attention-input kernels also write the 1x128 FP8 quant (see
+        take_attn_input_fp8)."""
         self.hidden_size = int(hidden_size)
         self.defers_finalize = defers_finalize
         self.max_rows = max_rows
+        self.multinode_max_rows = multinode_max_rows
         self.max_finalize_rows = max_finalize_rows
         self.attn_input_fp8_min_rows = attn_input_fp8_min_rows
         self.attn_input_mxfp8: bool = False
         self.ffn_input_mxfp8: bool = False
         self.final_norm_eps: Optional[float] = None
+
+    def _plain_max_rows(self) -> Optional[int]:
+        if self.multinode_max_rows is not None and is_fused_all_reduce_multinode():
+            return self.multinode_max_rows
+        return self.max_rows
 
     def _attn_fp8(self, m: int) -> bool:
         return (
@@ -349,7 +359,7 @@ class CustomAllReduceFusion:
             or residual.dtype != torch.bfloat16
             or owed.partial.dtype != torch.bfloat16
             or owed.group.ranks != get_parallel().tp_group.ranks
-            or not self._eligible(plan, forward_batch, m, self.max_rows)
+            or not self._eligible(plan, forward_batch, m, self._plain_max_rows())
         ):
             return None
         if post_residual_addition is not None:
@@ -397,7 +407,7 @@ class CustomAllReduceFusion:
             and parallel.attn_tp_size == parallel.tp_size
             and TokenAxis.ATTN_TP not in plan.incoming_residual_rows.sharded
             and _bf16_norm_gamma(plan.norm) is not None
-            and self._eligible(plan, forward_batch, m, self.max_rows)
+            and self._eligible(plan, forward_batch, m, self._plain_max_rows())
             and ar_fusion.prepushed_one_shot(parallel.tp_size, m)
             and ar_fusion.get_registered_comm(parallel.tp_size) is not None
         )
@@ -411,7 +421,7 @@ class CustomAllReduceFusion:
             or residual.dtype != torch.bfloat16
             or hidden_states.dtype != torch.bfloat16
             or not self._eligible(
-                plan, forward_batch, int(hidden_states.shape[0]), self.max_rows
+                plan, forward_batch, int(hidden_states.shape[0]), self._plain_max_rows()
             )
         ):
             if pushed:

@@ -36,6 +36,7 @@ from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
 from sglang.srt.models.glm5_next import (
     _PUSH_AR_MAX_FINALIZE_ROWS,
     _PUSH_AR_MAX_ROWS,
+    _PUSH_AR_MULTINODE_MAX_ROWS,
     Glm5NextForConditionalGeneration,
     _uses_push_ar_fusion,
 )
@@ -85,6 +86,7 @@ class GlmLoopForConditionalGenerationNextN(Glm5NextForConditionalGenerationNextN
             fusion = CustomAllReduceFusion(
                 hidden_size=self.config.hidden_size,
                 max_rows=_PUSH_AR_MAX_ROWS,
+                multinode_max_rows=_PUSH_AR_MULTINODE_MAX_ROWS,
                 max_finalize_rows=_PUSH_AR_MAX_FINALIZE_ROWS,
                 defers_finalize=defers_finalize,
             )

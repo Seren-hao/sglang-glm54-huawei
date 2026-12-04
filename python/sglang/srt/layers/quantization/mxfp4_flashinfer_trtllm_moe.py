@@ -636,7 +636,6 @@ def register_fused_all_reduce_comm(
         WorkspaceRequest,
         request_group_workspace,
     )
-    from sglang.srt.distributed.parallel_state import in_the_same_node_as
 
     _fused_all_reduce_lease = request_group_workspace(
         get_parallel().tp_group,
@@ -653,16 +652,22 @@ def register_fused_all_reduce_comm(
         )
         return
     lease = _fused_all_reduce_lease
-    two_shot_min_tokens = None
-    if multinode_two_shot_min_tokens is not None and not all(
-        in_the_same_node_as(lease.group, source_rank=0)
-    ):
-        two_shot_min_tokens = multinode_two_shot_min_tokens
+    two_shot_min_tokens = (
+        multinode_two_shot_min_tokens
+        if multinode_two_shot_min_tokens is not None and lease.multinode
+        else None
+    )
     ar_fusion.register_comm(
         partial(lease.get_communicator, push_blocks=max_push_blocks),
         world_size=lease.world_size,
         two_shot_min_tokens=two_shot_min_tokens,
     )
+
+
+def is_fused_all_reduce_multinode() -> bool:
+    """Whether the registered TP push plane spans multiple nodes."""
+    lease = _fused_all_reduce_lease
+    return bool(lease is not None and lease.multinode)
 
 
 def can_fuse_all_reduce(num_tokens: int, hidden_dim: int) -> bool:

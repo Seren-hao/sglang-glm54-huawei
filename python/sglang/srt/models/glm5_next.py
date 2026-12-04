@@ -185,9 +185,11 @@ _MHC_FUSED_BOUNDARY_MAX_TOKENS = 16
 _KDA_FUSED_DECODE_MAX_BLOCKS_SM90 = 2048
 
 
-# Push-plane boundary caps on VR TP8 over 2 nodes, past which FlashInfer's
-# fusion is faster, and the row count above which qkv_a / q_b leave the bf16 GEMV.
+# Push-plane boundary caps: single-node NVSwitch falls back to FlashInfer's
+# all-reduce + norm fusion past 28 rows; multi-node MNNVL stays on 2-shot
+# push-AR to 64 rows. _FP8_INPUT_MIN_ROWS is where qkv_a / q_b leave bf16 GEMV.
 _PUSH_AR_MAX_ROWS = 28
+_PUSH_AR_MULTINODE_MAX_ROWS = 64
 _PUSH_AR_MAX_FINALIZE_ROWS = 64
 _FP8_INPUT_MIN_ROWS = 8
 # SMs the decode shared expert runs on beside MegaMoE (VR DEP8).
@@ -960,6 +962,7 @@ class Glm5NextDecoderLayer(nn.Module):
             fusion_options["fusions"] = CustomAllReduceFusion(
                 hidden_size=config.hidden_size,
                 max_rows=_PUSH_AR_MAX_ROWS,
+                multinode_max_rows=_PUSH_AR_MULTINODE_MAX_ROWS,
                 max_finalize_rows=_PUSH_AR_MAX_FINALIZE_ROWS,
                 defers_finalize=self.is_layer_sparse
                 and (

@@ -648,6 +648,10 @@ if get_platform().is_blackwell and is_flashinfer_available():
     from flashinfer import mxfp8_quantize as _raw_flashinfer_mxfp8_quantize
     from flashinfer.gemm import gemm_fp8_nt_groupwise as _raw_gemm_fp8_nt_groupwise
 
+    from sglang.kernels.ops.quantization.mxfp8_quantize_swizzled import (
+        can_use_mxfp8_quantize_swizzled,
+        mxfp8_quantize_swizzled,
+    )
     from sglang.srt.layers.quantization.mxfp8_dispatch_cache import (
         maybe_cache_mxfp8_dispatch,
     )
@@ -720,6 +724,10 @@ if get_platform().is_blackwell and is_flashinfer_available():
         alignment: int = 32,
         backend: str = "cute-dsl",
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if backend == "cute-dsl" and can_use_mxfp8_quantize_swizzled(
+            input, is_sf_swizzled_layout, alignment
+        ):
+            return mxfp8_quantize_swizzled(input)
         return _raw_flashinfer_mxfp8_quantize(
             input,
             is_sf_swizzled_layout=is_sf_swizzled_layout,

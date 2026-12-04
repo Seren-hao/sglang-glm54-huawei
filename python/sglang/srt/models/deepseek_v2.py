@@ -2054,6 +2054,11 @@ class DeepseekV2MoE(nn.Module):
         max_tok = self._effective_deferred_finalize_max_tokens()
         if max_tok > 0 and total_tokens > max_tok:
             return None
+        from sglang.kernels.ops.gemm.mxfp8_cp_meta import (
+            can_use_mxfp8_cp_meta,
+            pack_cp_mxfp8_meta,
+            unpack_cp_mxfp8_meta_swizzle,
+        )
         from sglang.kernels.ops.gemm.mxfp8_quant_dual import (
             can_use_mxfp8_quant_dual,
             mxfp8_quant_dual,
@@ -2073,14 +2078,43 @@ class DeepseekV2MoE(nn.Module):
         full_q = attn_cp_interleave_gather(local_q.view(torch.uint8)).view(
             torch.float8_e4m3fn
         )
-        full_sf_lin = attn_cp_interleave_gather(local_sf_lin)
-        full_sf_swz = attn_cp_interleave_gather(
-            local_sf_swz.view(local_hidden_states.shape[0] // 128, -1)
-        ).reshape(-1)
-        full_tw = attn_cp_interleave_gather(local_topk.topk_weights)
-        full_ti = attn_cp_interleave_gather(local_topk.topk_ids)
-        if isinstance(local_topk, StandardTopKOutputPacked):
-            full_packed = attn_cp_interleave_gather(local_topk.packed_topk_ids)
+        local_pk = (
+            local_topk.packed_topk_ids
+            if isinstance(local_topk, StandardTopKOutputPacked)
+            else None
+        )
+        if can_use_mxfp8_cp_meta(
+            local_sf_lin,
+            local_topk.topk_weights,
+            local_topk.topk_ids,
+            local_pk,
+            total_rows=total_tokens,
+        ):
+            packed_meta = pack_cp_mxfp8_meta(
+                local_sf_lin, local_topk.topk_weights, local_topk.topk_ids, local_pk
+            )
+            full_packed_meta = attn_cp_interleave_gather(packed_meta)
+            full_sf_lin, full_sf_swz, full_tw, full_ti, full_packed = (
+                unpack_cp_mxfp8_meta_swizzle(
+                    full_packed_meta,
+                    local_sf_lin.shape[1],
+                    local_topk.topk_ids.shape[1],
+                    local_topk.topk_weights.dtype,
+                    local_topk.topk_ids.dtype,
+                    local_pk.dtype if local_pk is not None else None,
+                )
+            )
+        else:
+            full_sf_lin = attn_cp_interleave_gather(local_sf_lin)
+            full_sf_swz = attn_cp_interleave_gather(
+                local_sf_swz.view(local_hidden_states.shape[0] // 128, -1)
+            ).reshape(-1)
+            full_tw = attn_cp_interleave_gather(local_topk.topk_weights)
+            full_ti = attn_cp_interleave_gather(local_topk.topk_ids)
+            full_packed = (
+                attn_cp_interleave_gather(local_pk) if local_pk is not None else None
+            )
+        if full_packed is not None:
             full_topk = StandardTopKOutputPacked(
                 topk_weights=full_tw,
                 topk_ids=full_ti,

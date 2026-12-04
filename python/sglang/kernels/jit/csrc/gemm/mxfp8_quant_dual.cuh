@@ -8,6 +8,8 @@
 #include <sgl_kernel/vec.cuh>
 #include <sgl_kernel/warp.cuh>
 
+#include <sgl_kernel/quantization/mxfp8.cuh>
+
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
 
@@ -17,16 +19,7 @@ namespace sglang {
 
 namespace device::mxfp8_quant_dual {
 
-SGL_DEVICE uint8_t ue8m0_scale_from_amax(float amax, float& inv_scale) {
-  const float normalized = amax * (1.0f / 448.0f);
-  const uint32_t bits = __float_as_uint(normalized);
-  const uint32_t exponent = (bits >> 23) & 0xFFu;
-  const uint32_t mantissa = bits & 0x7FFFFFu;
-  const bool bump = (mantissa != 0u) && !((exponent == 0u) && (mantissa <= 0x400000u));
-  const uint32_t sf = (normalized <= 0.0f) ? 0u : min(exponent + static_cast<uint32_t>(bump), 254u);
-  inv_scale = (sf == 0u) ? 0.0f : __uint_as_float((254u - sf) << 23);
-  return static_cast<uint8_t>(sf);
-}
+using device::mxfp8::ue8m0_scale_from_amax;
 
 // Each CTA owns one 128x128 tile (128 rows x 4 MXFP8 groups), coalescing the
 // 512-byte 128x4 swizzled scale tile in SMEM while emitting linear scales.

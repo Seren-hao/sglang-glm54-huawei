@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from typing import Optional
 
 import torch
 
 
-def _cuda_major(device: torch.device | int | None = None) -> Optional[int]:
+def cuda_device_capability(
+    device: torch.device | int | None = None,
+) -> Optional[tuple[int, int]]:
     if (
         torch.version.cuda is None
         or getattr(torch.version, "hip", None) is not None
@@ -20,20 +23,28 @@ def _cuda_major(device: torch.device | int | None = None) -> Optional[int]:
         device_index: Optional[int] = device.index
     else:
         device_index = device
-    cap = (
+    return (
         torch.cuda.get_device_capability()
         if device_index is None
         else torch.cuda.get_device_capability(device_index)
     )
-    return cap[0]
 
 
 def is_cuda_sm_at_least(
     min_major: int, device: torch.device | int | None = None
 ) -> bool:
-    major = _cuda_major(device)
-    return major is not None and major >= min_major
+    cap = cuda_device_capability(device)
+    return cap is not None and cap[0] >= min_major
 
 
 def is_cuda_sm(major: int, device: torch.device | int | None = None) -> bool:
-    return _cuda_major(device) == major
+    cap = cuda_device_capability(device)
+    return cap is not None and cap[0] == major
+
+
+def is_cuda_sm_in(
+    capabilities: Collection[tuple[int, int]],
+    device: torch.device | int | None = None,
+) -> bool:
+    cap = cuda_device_capability(device)
+    return cap is not None and cap in capabilities

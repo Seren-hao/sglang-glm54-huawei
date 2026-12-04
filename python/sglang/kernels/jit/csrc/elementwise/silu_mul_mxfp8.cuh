@@ -7,6 +7,8 @@
 #include <sgl_kernel/vec.cuh>
 #include <sgl_kernel/warp.cuh>
 
+#include <sgl_kernel/quantization/mxfp8.cuh>
+
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
 
@@ -16,21 +18,8 @@ namespace sglang {
 
 namespace device::silu_mul_mxfp8 {
 
-SGL_DEVICE uint8_t ue8m0_scale_from_amax(float amax, float& inv_scale) {
-  const float normalized = amax * (1.0f / 448.0f);
-  const uint32_t bits = __float_as_uint(normalized);
-  const uint32_t exponent = (bits >> 23) & 0xFFu;
-  const uint32_t mantissa = bits & 0x7FFFFFu;
-  const bool bump = (mantissa != 0u) && !((exponent == 0u) && (mantissa <= 0x400000u));
-  const uint32_t sf = (normalized <= 0.0f) ? 0u : min(exponent + static_cast<uint32_t>(bump), 254u);
-  inv_scale = (sf == 0u) ? 0.0f : __uint_as_float((254u - sf) << 23);
-  return static_cast<uint8_t>(sf);
-}
-
-SGL_DEVICE uint64_t swizzle_128x4_offset(uint64_t row, uint64_t group, uint64_t n_col_blocks) {
-  const uint64_t tile = (row >> 7) * n_col_blocks + (group >> 2);
-  return (tile << 9) + ((row & 31ull) << 4) + (((row & 127ull) >> 5) << 2) + (group & 3ull);
-}
+using device::mxfp8::swizzle_128x4_offset;
+using device::mxfp8::ue8m0_scale_from_amax;
 
 }  // namespace device::silu_mul_mxfp8
 

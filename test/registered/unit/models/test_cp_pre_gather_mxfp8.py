@@ -194,5 +194,143 @@ def test_cp_pre_gather_mxfp8_admits_above_decode_max_tokens(
     assert full_topk.topk_ids.shape == (expected_total, _TOP_K)
 
 
+class _MetaFakeTensor:
+    """Zero-allocation fake CUDA tensor for testing huge CP gathered row limits."""
+
+    def __init__(self, shape: tuple[int, ...], dtype: torch.dtype):
+        self.shape = shape
+        self.ndim = len(shape)
+        self.dtype = dtype
+        self.device = torch.device("cuda:0")
+        self.is_cuda = True
+
+    def is_contiguous(self) -> bool:
+        return True
+
+    def data_ptr(self) -> int:
+        return 1024
+
+    def view(self, *args):
+        if len(args) == 1 and isinstance(args[0], torch.dtype):
+            return _MetaFakeTensor(self.shape, args[0])
+        shape = args[0] if len(args) == 1 and isinstance(args[0], tuple) else args
+        if -1 in shape:
+            known = 1
+            for d in shape:
+                if d != -1:
+                    known *= d
+            total = 1
+            for d in self.shape:
+                total *= d
+            shape = tuple(total // known if d == -1 else d for d in shape)
+        return _MetaFakeTensor(shape, self.dtype)
+
+    def reshape(self, *args):
+        return self.view(*args)
+
+
+@pytest.mark.parametrize(
+    "m_local,cp_size,expect_packed",
+    [
+        (128, 8, True),
+        (1_048_448, 8, True),  # 8 * 8191 * 128 = 65528 * 128 <= 65535 * 128
+        (1_048_576, 8, False),  # 8 * 8192 * 128 = 65536 * 128 > 65535 * 128
+    ],
+    ids=[
+        "normal_cp8_uses_packed_meta",
+        "max_legal_cp8_uses_packed_meta",
+        "local_valid_global_over_cp8_falls_back",
+    ],
+)
+def test_cp_pre_gather_mxfp8_checks_total_rows_for_packed_meta(
+    monkeypatch, m_local, cp_size, expect_packed
+):
+    import sglang.kernels.ops.gemm.mxfp8_cp_meta as mxfp8_cp_meta_mod
+
+    calls = {"gather": 0, "pack": 0, "unpack": 0}
+
+    def fake_quant(x):
+        m, k = x.shape
+        return (
+            _MetaFakeTensor((m, k), torch.float8_e4m3fn),
+            _MetaFakeTensor((m, k // 32), torch.uint8),
+            _MetaFakeTensor((m * (k // 32),), torch.uint8),
+        )
+
+    def fake_gather(x):
+        calls["gather"] += 1
+        return _MetaFakeTensor((x.shape[0] * cp_size, *x.shape[1:]), x.dtype)
+
+    def fake_pack(sf_lin, tw, ti, pk=None):
+        calls["pack"] += 1
+        row_bytes = (
+            sf_lin.shape[1]
+            + tw.shape[1] * tw.dtype.itemsize
+            + ti.shape[1] * ti.dtype.itemsize
+            + (pk.shape[1] * pk.dtype.itemsize if pk is not None else 0)
+        )
+        return _MetaFakeTensor((sf_lin.shape[0], row_bytes), torch.uint8)
+
+    def fake_unpack(packed, sf_cols, topk, tw_dtype, ti_dtype, pk_dtype=None):
+        calls["unpack"] += 1
+        m = packed.shape[0]
+        assert m <= 65535 * 128
+        return (
+            _MetaFakeTensor((m, sf_cols), torch.uint8),
+            _MetaFakeTensor((m * sf_cols,), torch.uint8),
+            _MetaFakeTensor((m, topk), tw_dtype),
+            _MetaFakeTensor((m, topk), ti_dtype),
+            _MetaFakeTensor((m, topk), pk_dtype) if pk_dtype is not None else None,
+        )
+
+    monkeypatch.setattr(deepseek_v2, "_is_cuda", True)
+    monkeypatch.setattr(deepseek_v2, "get_is_capture_mode", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(
+        deepseek_v2, "get_parallel", lambda: SimpleNamespace(attn_cp_size=cp_size)
+    )
+    monkeypatch.setattr(
+        deepseek_v2, "get_forward", lambda: SimpleNamespace(defer_moe_finalize=False)
+    )
+    monkeypatch.setattr(deepseek_v2, "accepts_mxfp8_swizzled_input", lambda _: True)
+    monkeypatch.setattr(
+        mxfp8_quant_dual_mod, "can_use_mxfp8_quant_dual", lambda _: True
+    )
+    monkeypatch.setattr(mxfp8_quant_dual_mod, "mxfp8_quant_dual", fake_quant)
+    monkeypatch.setattr(cp_interleave_mod, "attn_cp_interleave_gather", fake_gather)
+    monkeypatch.setattr(mxfp8_cp_meta_mod, "is_supported_arch", lambda: True)
+    monkeypatch.setattr(mxfp8_cp_meta_mod, "pack_cp_mxfp8_meta", fake_pack)
+    monkeypatch.setattr(mxfp8_cp_meta_mod, "unpack_cp_mxfp8_meta_swizzle", fake_unpack)
+    real_empty = torch.empty
+    monkeypatch.setattr(
+        torch,
+        "empty",
+        lambda shape, **kwargs: real_empty(shape, dtype=kwargs.get("dtype")),
+    )
+
+    moe = _make_moe(max_tok=0)
+    moe._gate_and_topk = lambda x, *a: StandardTopKOutput(
+        topk_weights=_MetaFakeTensor((x.shape[0], _TOP_K), torch.float32),
+        topk_ids=_MetaFakeTensor((x.shape[0], _TOP_K), torch.int32),
+        router_logits=None,
+    )
+    x = _MetaFakeTensor((m_local, _HIDDEN), torch.bfloat16)
+
+    out = deepseek_v2.DeepseekV2MoE.cp_pre_gather_mxfp8(
+        moe, x, SimpleNamespace(mm_inputs=None)
+    )
+
+    assert out is not None
+    assert out.shape == (m_local * cp_size, _HIDDEN)
+    if expect_packed:
+        assert calls["pack"] == 1
+        assert calls["unpack"] == 1
+        assert calls["gather"] == 2
+    else:
+        assert calls["pack"] == 0
+        assert calls["unpack"] == 0
+        assert calls["gather"] == 5
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

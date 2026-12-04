@@ -238,6 +238,312 @@ def test_mxfp8_small_m_gemm_push_sm100_requires_cuda_sm100(fake_arch, arch, expe
     assert mx_push.is_supported_arch() is expected
 
 
+@pytest.mark.parametrize(
+    "arch,expected",
+    [
+        ("sm90", False),
+        ("sm100", True),
+        ("sm103", True),
+        ("sm120", False),
+        ("sm130", False),
+        ("gfx950", False),
+        ("cpu", False),
+    ],
+)
+def test_mxfp8_cp_meta_requires_cuda_sm100(fake_arch, arch, expected):
+    from sglang.kernels.ops.gemm import mxfp8_cp_meta
+
+    fake_arch(arch)
+    assert mxfp8_cp_meta.is_supported_arch() is expected
+    dev = torch.device("cuda:0")
+    sf = _FakeTensor((128, 192), dtype=torch.uint8, device=dev)
+    tw = _FakeTensor((128, 8), dtype=torch.float32, device=dev)
+    ti = _FakeTensor((128, 8), dtype=torch.int32, device=dev)
+    pk = _FakeTensor((128, 8), dtype=torch.int32, device=dev)
+    assert mxfp8_cp_meta.can_use_mxfp8_cp_meta(sf, tw, ti, pk) is expected
+    assert (
+        mxfp8_cp_meta.can_use_mxfp8_cp_meta(
+            _FakeTensor((120, 192), dtype=torch.uint8, device=dev), tw, ti
+        )
+        is False
+    )
+    assert (
+        mxfp8_cp_meta.can_use_mxfp8_cp_meta(
+            _FakeTensor((128, 0), dtype=torch.uint8, device=dev), tw, ti
+        )
+        is False
+    )
+    assert (
+        mxfp8_cp_meta.can_use_mxfp8_cp_meta(
+            sf, _FakeTensor((128, 4), dtype=torch.float32, device=dev), ti
+        )
+        is False
+    )
+    assert (
+        mxfp8_cp_meta.can_use_mxfp8_cp_meta(
+            sf, tw, ti, _FakeTensor((128, 4), dtype=torch.int32, device=dev)
+        )
+        is False
+    )
+    assert (
+        mxfp8_cp_meta.can_use_mxfp8_cp_meta(
+            _FakeTensor((128, 192), dtype=torch.uint8, device=torch.device("cpu")),
+            tw,
+            ti,
+        )
+        is False
+    )
+
+
+def test_mxfp8_cp_meta_domain_bounds_and_direct_guards(fake_arch, monkeypatch):
+    from sglang.kernels.ops.gemm import mxfp8_cp_meta
+
+    fake_arch("sm103")
+    dev = torch.device("cuda:0")
+    max_rows = 65535 * 128
+
+    # Scalar / non-2D tensors must return False without raising IndexError.
+    sf_ok = _FakeTensor((128, 192), dtype=torch.uint8, device=dev)
+    tw_ok = _FakeTensor((128, 8), dtype=torch.float32, device=dev)
+    ti_ok = _FakeTensor((128, 8), dtype=torch.int32, device=dev)
+    for bad_shape in ((), (128,), (1, 128, 192)):
+        assert (
+            mxfp8_cp_meta.can_use_mxfp8_cp_meta(
+                _FakeTensor(bad_shape, dtype=torch.uint8, device=dev), tw_ok, ti_ok
+            )
+            is False
+        )
+        assert (
+            mxfp8_cp_meta.can_use_mxfp8_cp_meta(
+                sf_ok, _FakeTensor(bad_shape, dtype=torch.float32, device=dev), ti_ok
+            )
+            is False
+        )
+
+    # Ordinary top-k / dtype matrix remains admitted.
+    for topk, tw_dtype, ti_dtype, pk_dtype in (
+        (2, torch.bfloat16, torch.int32, None),
+        (4, torch.float32, torch.int32, torch.int32),
+        (8, torch.float32, torch.int64, torch.int32),
+        (16, torch.bfloat16, torch.int64, torch.int64),
+    ):
+        tw_m = _FakeTensor((128, topk), dtype=tw_dtype, device=dev)
+        ti_m = _FakeTensor((128, topk), dtype=ti_dtype, device=dev)
+        pk_m = (
+            _FakeTensor((128, topk), dtype=pk_dtype, device=dev)
+            if pk_dtype is not None
+            else None
+        )
+        assert mxfp8_cp_meta.can_use_mxfp8_cp_meta(sf_ok, tw_m, ti_m, pk_m) is True
+
+    # Gathered row bounds: largest legal multiple vs next multiple, and CP8 local-valid/global-invalid.
+    sf_max = _FakeTensor((max_rows, 192), dtype=torch.uint8, device=dev)
+    tw_max = _FakeTensor((max_rows, 8), dtype=torch.float32, device=dev)
+    ti_max = _FakeTensor((max_rows, 8), dtype=torch.int32, device=dev)
+    assert mxfp8_cp_meta.can_use_mxfp8_cp_meta(sf_max, tw_max, ti_max) is True
+
+    sf_over = _FakeTensor((max_rows + 128, 192), dtype=torch.uint8, device=dev)
+    tw_over = _FakeTensor((max_rows + 128, 8), dtype=torch.float32, device=dev)
+    ti_over = _FakeTensor((max_rows + 128, 8), dtype=torch.int32, device=dev)
+    assert mxfp8_cp_meta.can_use_mxfp8_cp_meta(sf_over, tw_over, ti_over) is False
+
+    cp8_over_local = 1_048_576  # 8192 * 128 -> 8 * local = 65536 * 128 > max_rows
+    sf_cp8_over = _FakeTensor((cp8_over_local, 192), dtype=torch.uint8, device=dev)
+    tw_cp8_over = _FakeTensor((cp8_over_local, 8), dtype=torch.float32, device=dev)
+    ti_cp8_over = _FakeTensor((cp8_over_local, 8), dtype=torch.int32, device=dev)
+    assert (
+        mxfp8_cp_meta.can_use_mxfp8_cp_meta(sf_cp8_over, tw_cp8_over, ti_cp8_over)
+        is True
+    )
+    assert (
+        mxfp8_cp_meta.can_use_mxfp8_cp_meta(
+            sf_cp8_over, tw_cp8_over, ti_cp8_over, total_rows=cp8_over_local * 8
+        )
+        is False
+    )
+
+    cp8_ok_local = 1_048_448  # 8191 * 128 -> 8 * local = 65528 * 128 <= max_rows
+    assert (
+        mxfp8_cp_meta.can_use_mxfp8_cp_meta(
+            _FakeTensor((cp8_ok_local, 192), dtype=torch.uint8, device=dev),
+            _FakeTensor((cp8_ok_local, 8), dtype=torch.float32, device=dev),
+            _FakeTensor((cp8_ok_local, 8), dtype=torch.int32, device=dev),
+            total_rows=cp8_ok_local * 8,
+        )
+        is True
+    )
+    assert (
+        mxfp8_cp_meta.can_use_mxfp8_cp_meta(sf_ok, tw_ok, ti_ok, total_rows=64) is False
+    )
+    assert (
+        mxfp8_cp_meta.can_use_mxfp8_cp_meta(sf_ok, tw_ok, ti_ok, total_rows=192)
+        is False
+    )
+    assert (
+        mxfp8_cp_meta.can_use_mxfp8_cp_meta(sf_ok, tw_ok, ti_ok, total_rows=True)
+        is False
+    )
+
+    # Auxiliary loop uint32 bound: 128 * aux_words <= 2**32 - 256 (max aux_words = 33_554_430).
+    aux_half_ok = 16_777_215
+    assert (
+        mxfp8_cp_meta.can_use_mxfp8_cp_meta(
+            sf_ok,
+            _FakeTensor((128, aux_half_ok), dtype=torch.float32, device=dev),
+            _FakeTensor((128, aux_half_ok), dtype=torch.int32, device=dev),
+        )
+        is True
+    )
+    aux_half_over = 16_777_216  # 128 * (2**24 + 2**24) == 2**32 -> wraps uint32 to 0
+    assert (
+        mxfp8_cp_meta.can_use_mxfp8_cp_meta(
+            sf_ok,
+            _FakeTensor((128, aux_half_over), dtype=torch.float32, device=dev),
+            _FakeTensor((128, aux_half_over), dtype=torch.int32, device=dev),
+        )
+        is False
+    )
+    aux_third_ok = 11_184_810  # 3 * 11_184_810 = 33_554_430
+    assert (
+        mxfp8_cp_meta.can_use_mxfp8_cp_meta(
+            sf_ok,
+            _FakeTensor((128, aux_third_ok), dtype=torch.float32, device=dev),
+            _FakeTensor((128, aux_third_ok), dtype=torch.int32, device=dev),
+            _FakeTensor((128, aux_third_ok), dtype=torch.int32, device=dev),
+        )
+        is True
+    )
+    assert (
+        mxfp8_cp_meta.can_use_mxfp8_cp_meta(
+            sf_ok,
+            _FakeTensor((128, aux_third_ok + 1), dtype=torch.float32, device=dev),
+            _FakeTensor((128, aux_third_ok + 1), dtype=torch.int32, device=dev),
+            _FakeTensor((128, aux_third_ok + 1), dtype=torch.int32, device=dev),
+        )
+        is False
+    )
+
+    # Unpack gridDim.x bound (sf_words + 1 <= 2**31 - 1).
+    max_sf_words = (1 << 31) - 2
+    assert (
+        mxfp8_cp_meta.can_use_mxfp8_cp_meta(
+            _FakeTensor((128, max_sf_words * 4), dtype=torch.uint8, device=dev),
+            tw_ok,
+            ti_ok,
+        )
+        is True
+    )
+    assert (
+        mxfp8_cp_meta.can_use_mxfp8_cp_meta(
+            _FakeTensor((128, (max_sf_words + 1) * 4), dtype=torch.uint8, device=dev),
+            tw_ok,
+            ti_ok,
+        )
+        is False
+    )
+
+    # Pack gridDim.x bound: ceil(M_local * row_words / 256) <= 2**31 - 1.
+    assert (
+        mxfp8_cp_meta.can_use_mxfp8_cp_meta(
+            _FakeTensor((max_rows, 65500 * 4), dtype=torch.uint8, device=dev),
+            tw_max,
+            ti_max,
+        )
+        is True
+    )
+    assert (
+        mxfp8_cp_meta.can_use_mxfp8_cp_meta(
+            _FakeTensor((max_rows, 65536 * 4), dtype=torch.uint8, device=dev),
+            tw_max,
+            ti_max,
+        )
+        is False
+    )
+
+    # Direct wrappers must reject out-of-domain shapes before allocation or JIT load.
+    def _forbid(*args, **kwargs):
+        raise AssertionError("must not allocate or load JIT for invalid domain")
+
+    monkeypatch.setattr(torch, "empty", _forbid)
+    monkeypatch.setattr(mxfp8_cp_meta, "_jit_module", _forbid)
+
+    with pytest.raises(ValueError, match="kernel domain"):
+        mxfp8_cp_meta.pack_cp_mxfp8_meta(sf_over, tw_over, ti_over)
+    with pytest.raises(ValueError, match="kernel domain"):
+        mxfp8_cp_meta.pack_cp_mxfp8_meta(
+            sf_ok,
+            _FakeTensor((128, aux_half_over), dtype=torch.float32, device=dev),
+            _FakeTensor((128, aux_half_over), dtype=torch.int32, device=dev),
+        )
+    with pytest.raises(ValueError, match="2D uint8"):
+        mxfp8_cp_meta.pack_cp_mxfp8_meta(
+            _FakeTensor((), dtype=torch.uint8, device=dev), tw_ok, ti_ok
+        )
+
+    packed_over = _FakeTensor(
+        (max_rows + 128, 192 + 8 * 4 + 8 * 4), dtype=torch.uint8, device=dev
+    )
+    with pytest.raises(ValueError, match="kernel domain"):
+        mxfp8_cp_meta.unpack_cp_mxfp8_meta_swizzle(
+            packed_over, 192, 8, torch.float32, torch.int32
+        )
+    packed_aux_over = _FakeTensor(
+        (128, 192 + aux_half_over * 4 + aux_half_over * 4),
+        dtype=torch.uint8,
+        device=dev,
+    )
+    with pytest.raises(ValueError, match="kernel domain"):
+        mxfp8_cp_meta.unpack_cp_mxfp8_meta_swizzle(
+            packed_aux_over, 192, aux_half_over, torch.float32, torch.int32
+        )
+    packed_bad_width = _FakeTensor((128, 192), dtype=torch.uint8, device=dev)
+    with pytest.raises(ValueError, match="does not match expected"):
+        mxfp8_cp_meta.unpack_cp_mxfp8_meta_swizzle(
+            packed_bad_width, 192, 8, torch.float32, torch.int32
+        )
+
+
+@pytest.mark.parametrize("last_stride", [0, 1, 2, 16])
+def test_mxfp8_cp_meta_singleton_stride_byte_view_and_pack(monkeypatch, last_stride):
+    from sglang.kernels.ops.gemm import mxfp8_cp_meta
+
+    sf = (torch.arange(128 * 4) % 256).to(torch.uint8).reshape(128, 4)
+    tw_base = torch.arange(128, dtype=torch.float32)
+    ti_base = torch.arange(1000, 1128, dtype=torch.int32)
+    pk_base = torch.arange(2000, 2128, dtype=torch.int32)
+    tw = tw_base.as_strided((128, 1), (1, last_stride))
+    ti = ti_base.as_strided((128, 1), (1, last_stride))
+    pk = pk_base.as_strided((128, 1), (1, last_stride))
+
+    for t, ref_base in ((tw, tw_base), (ti, ti_base), (pk, pk_base)):
+        assert t.is_contiguous()
+        u8 = mxfp8_cp_meta._as_u8_2d(t)
+        assert u8.shape == (128, 4)
+        assert u8.dtype == torch.uint8
+        assert u8.is_contiguous()
+        assert u8.data_ptr() == t.data_ptr()
+        assert torch.equal(u8, ref_base.view(torch.uint8).reshape(128, 4))
+
+    captured = {}
+
+    class _StubMod:
+        def pack(self, sf_u8, tw_u8, ti_u8, pk_u8, out):
+            captured["sf"] = sf_u8
+            captured["tw"] = tw_u8
+            captured["ti"] = ti_u8
+            captured["pk"] = pk_u8
+            captured["out_shape"] = tuple(out.shape)
+
+    monkeypatch.setattr(mxfp8_cp_meta, "_jit_module", lambda: _StubMod())
+    out = mxfp8_cp_meta.pack_cp_mxfp8_meta(sf, tw, ti, pk)
+    assert out.shape == (128, 16)
+    assert captured["out_shape"] == (128, 16)
+    assert torch.equal(captured["sf"], sf)
+    assert torch.equal(captured["tw"], tw_base.view(torch.uint8).reshape(128, 4))
+    assert torch.equal(captured["ti"], ti_base.view(torch.uint8).reshape(128, 4))
+    assert torch.equal(captured["pk"], pk_base.view(torch.uint8).reshape(128, 4))
+
+
 class _FakeTensor:
     def __init__(
         self,
@@ -287,6 +593,8 @@ _CUDA_RUNTIMES = {
     "sm90_unindexed": ("12.8", None, True, (9, 0), torch.device("cuda")),
     "sm100": ("12.8", None, True, (10, 0), torch.device("cuda:0")),
     "sm103": ("13.0", None, True, (10, 3), torch.device("cuda:0")),
+    "sm120": ("12.8", None, True, (12, 0), torch.device("cuda:0")),
+    "sm130": ("13.0", None, True, (13, 0), torch.device("cuda:0")),
 }
 
 
@@ -637,6 +945,241 @@ def test_glm_loop_hopper_sm90_requires_cuda_not_rocm_cap90(platform_kwargs, expe
 
     with override_platform(is_npu=False, is_xpu=False, **platform_kwargs):
         assert glm_loop_overrides._is_hopper_sm90() is expected
+
+
+def _install_jit_compile_target(
+    monkeypatch,
+    cached_cap: tuple[int, int] | None,
+    *,
+    cache_resolver: bool = False,
+) -> None:
+    from sglang.kernels.jit.utils import arch as jit_arch
+    from sglang.kernels.jit.utils.common import cache_once
+
+    if cached_cap is None:
+        monkeypatch.setattr(arch_module, "_DEVICE_ARCH", DeviceArch())
+    else:
+        monkeypatch.setattr(arch_module, "_DEVICE_ARCH", _cuda_arch(*cached_cap))
+    monkeypatch.setattr(jit_arch, "is_hip_runtime", lambda: False)
+    monkeypatch.setattr(jit_arch, "is_musa_runtime", lambda: False)
+    monkeypatch.setattr(jit_arch, "is_sail_runtime", lambda: False)
+    monkeypatch.setattr(jit_arch, "jit_cuda_version", lambda: (13, 0))
+    resolver = (
+        cache_once(jit_arch.get_compile_arch.__wrapped__)
+        if cache_resolver
+        else jit_arch.get_compile_arch.__wrapped__
+    )
+    monkeypatch.setattr(jit_arch, "get_compile_arch", resolver)
+
+
+@pytest.mark.parametrize(
+    "runtime,expected",
+    [
+        ("sm80", False),
+        ("sm89", False),
+        ("sm90", False),
+        ("sm100", True),
+        ("sm103", True),
+        ("sm120", False),
+        ("sm130", False),
+        ("hip", False),
+        ("cpu_tensor", False),
+    ],
+)
+def test_mxfp8_quantize_swizzled_requires_cuda_sm100(monkeypatch, runtime, expected):
+    from sglang.kernels.ops.quantization import mxfp8_quantize_swizzled as mqs
+
+    dev = _install_cuda_runtime(monkeypatch, runtime)
+    cap = _CUDA_RUNTIMES[runtime][3]
+    _install_jit_compile_target(monkeypatch, cap if runtime != "hip" else None)
+    assert mqs.is_supported_arch(dev) is expected
+    x = _FakeTensor((128, 6144), dtype=torch.bfloat16, device=dev)
+    assert mqs.can_use_mxfp8_quantize_swizzled(x, True, 32) is expected
+    if not expected:
+        with pytest.raises(RuntimeError, match="SM100 or SM103"):
+            mqs._jit_module(dev)
+
+
+def test_mxfp8_quantize_swizzled_selector_rejects_invalid_inputs(monkeypatch):
+    from sglang.kernels.ops.quantization import mxfp8_quantize_swizzled as mqs
+
+    dev = _install_cuda_runtime(monkeypatch, "sm103")
+    _install_jit_compile_target(monkeypatch, (10, 3))
+    valid = _FakeTensor((128, 6144), dtype=torch.bfloat16, device=dev)
+    assert mqs.can_use_mxfp8_quantize_swizzled(valid, True, 32) is True
+    assert mqs.can_use_mxfp8_quantize_swizzled(valid, True, 128) is True
+    assert mqs.can_use_mxfp8_quantize_swizzled(valid, False, 32) is False
+    assert mqs.can_use_mxfp8_quantize_swizzled(valid, True, 256) is False
+    assert (
+        mqs.can_use_mxfp8_quantize_swizzled(
+            _FakeTensor((128, 6144), dtype=torch.float16, device=dev), True, 32
+        )
+        is False
+    )
+    assert (
+        mqs.can_use_mxfp8_quantize_swizzled(
+            _FakeTensor((128, 192), dtype=torch.bfloat16, device=dev), True, 32
+        )
+        is False
+    )
+    assert (
+        mqs.can_use_mxfp8_quantize_swizzled(
+            _FakeTensor((0, 6144), dtype=torch.bfloat16, device=dev), True, 32
+        )
+        is False
+    )
+    assert (
+        mqs.can_use_mxfp8_quantize_swizzled(
+            _FakeTensor(
+                (128, 6144), dtype=torch.bfloat16, device=dev, contiguous=False
+            ),
+            True,
+            32,
+        )
+        is False
+    )
+    assert (
+        mqs.can_use_mxfp8_quantize_swizzled(
+            _FakeTensor((128, 6144), dtype=torch.bfloat16, device=dev, data_ptr=1032),
+            True,
+            32,
+        )
+        is False
+    )
+    assert (
+        mqs.can_use_mxfp8_quantize_swizzled(
+            _FakeTensor((128, 6144), dtype=torch.bfloat16, device=torch.device("cpu")),
+            True,
+            32,
+        )
+        is False
+    )
+
+    # Launch grid_x / grid_y upper bounds prevent uint32 narrowing and CUDA grid_y overflow.
+    for shape, accepted in (
+        ((1, mqs._MAX_K_V8), True),
+        ((1, mqs._MAX_K_V8 + 128), False),
+        ((1, 134_217_728), False),
+        ((1, (1 << 32) + 128), False),
+        ((511, mqs._MAX_K_V8 + 128), False),
+        ((512, mqs._MAX_K_V8 + 128), True),
+        ((512, mqs._MAX_K_V32), True),
+        ((512, mqs._MAX_K_V32 + 128), False),
+        ((mqs._CUDA_MAX_GRID_X, 128), True),
+        ((mqs._CUDA_MAX_GRID_X + 1, 128), False),
+    ):
+        t = _FakeTensor(shape, dtype=torch.bfloat16, device=dev)
+        assert mqs.can_use_mxfp8_quantize_swizzled(t, True, 32) is accepted, shape
+        if not accepted:
+            with pytest.raises(ValueError):
+                mqs.mxfp8_quantize_swizzled(t)
+
+
+@pytest.mark.parametrize(
+    "cached_cap,current_cap,tensor_cap,supported_dev,accepted",
+    [
+        ((10, 0), (10, 0), (9, 0), False, False),
+        ((10, 0), (10, 0), (12, 0), False, False),
+        ((9, 0), (9, 0), (10, 3), True, False),
+        ((10, 0), (10, 0), (10, 3), True, False),
+        ((10, 0), (10, 3), (10, 3), True, False),
+        ((10, 3), (10, 3), (10, 3), True, True),
+    ],
+    ids=[
+        "current_sm100_tensor_sm90",
+        "current_sm100_tensor_sm120",
+        "current_sm90_tensor_sm103",
+        "current_sm100_tensor_sm103",
+        "cached_sm100_active_and_tensor_sm103",
+        "homogeneous_sm103",
+    ],
+)
+def test_mxfp8_quantize_swizzled_queries_input_device_not_cached_arch(
+    monkeypatch, cached_cap, current_cap, tensor_cap, supported_dev, accepted
+):
+    """Selector and JIT guard must validate input device, active device, and
+    the real resolved JIT compile target."""
+    from sglang.kernels.ops.quantization import mxfp8_quantize_swizzled as mqs
+
+    _install_jit_compile_target(monkeypatch, cached_cap)
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_capability",
+        lambda device=None: tensor_cap if device == 1 else current_cap,
+    )
+    dev = torch.device("cuda:1")
+    x = _FakeTensor((128, 6144), dtype=torch.bfloat16, device=dev)
+
+    assert mqs.is_supported_arch(dev) is supported_dev
+    assert mqs.can_use_mxfp8_quantize_swizzled(x, True, 32) is accepted
+    if not accepted:
+        with pytest.raises(RuntimeError):
+            mqs._jit_module(dev)
+        with pytest.raises(RuntimeError):
+            mqs.mxfp8_quantize_swizzled(x)
+
+
+def test_mxfp8_quantize_swizzled_jit_guard_reflects_device_switch(monkeypatch):
+    """Switching current device from SM100 to unsupported GPUs or to SM103 under
+    cached SM100a must reject before touching the warm module cache; family policy
+    (sm_100f) accepts SM103."""
+    from sglang.kernels.jit.utils import arch as jit_arch
+    from sglang.kernels.ops.quantization import mxfp8_quantize_swizzled as mqs
+    from sglang.srt.environ import envs
+
+    state = {"cap": (10, 0)}
+    cached: dict[tuple[str, bool], SimpleNamespace] = {}
+
+    def fake_load_cached(target_name, use_pdl):
+        key = (target_name, use_pdl)
+        if key not in cached:
+            cached[key] = SimpleNamespace(target_name=target_name, use_pdl=use_pdl)
+        return cached[key]
+
+    _install_jit_compile_target(monkeypatch, (10, 0), cache_resolver=True)
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", lambda device=None: state["cap"]
+    )
+    monkeypatch.setattr(mqs, "_load_jit_module", fake_load_cached)
+    monkeypatch.setattr(mqs, "is_arch_support_pdl", lambda: True)
+
+    with envs.SGLANG_JIT_CUDA_ARCH_POLICY.override("specific"):
+        mod = mqs._jit_module()
+        assert mod.target_name == "10.0a"
+        assert (
+            jit_arch.resolve_compile_arch(None, mqs._KERNEL_NAME).target_name == "10.0a"
+        )
+
+        for unsupported in ((9, 0), (8, 0), (12, 0)):
+            state["cap"] = unsupported
+            with pytest.raises(RuntimeError, match="SM100 or SM103"):
+                mqs._jit_module()
+
+        # Supported SM103 still disagrees with cached specific target 10.0a.
+        state["cap"] = (10, 3)
+        dev = torch.device("cuda:1")
+        x = _FakeTensor((128, 6144), dtype=torch.bfloat16, device=dev)
+        assert mqs.is_supported_arch(dev) is True
+        assert mqs.can_use_mxfp8_quantize_swizzled(x, True, 32) is False
+        with pytest.raises(RuntimeError, match="10.0a.*SM103"):
+            mqs._jit_module(dev)
+        with pytest.raises(RuntimeError, match="10.0a.*SM103"):
+            mqs._jit_module()
+
+    # Family target 10.0f is binary-compatible with both SM100 and SM103.
+    with envs.SGLANG_JIT_CUDA_ARCH_POLICY.override("family"):
+        assert (
+            jit_arch.resolve_compile_arch(None, mqs._KERNEL_NAME).target_name == "10.0f"
+        )
+        assert mqs.can_use_mxfp8_quantize_swizzled(x, True, 32) is True
+        family_mod = mqs._jit_module(dev)
+        assert family_mod.target_name == "10.0f"
 
 
 if __name__ == "__main__":
