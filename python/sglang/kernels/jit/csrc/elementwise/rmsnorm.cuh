@@ -365,19 +365,13 @@ __global__ __launch_bounds__(Tile::kNumThreads) void rmsnorm_kernel(const RMSNor
       }
     }
     if constexpr (kMxfp8G32) {
-      if (blockIdx.x == 0u) {
-        constexpr uint32_t kColBlocks = Tile::kDim / 128;
-        const uint32_t padded_rows = ((params.num_tokens + 127u) / 128u) * 128u;
-        const uint32_t total_words = (padded_rows - params.num_tokens) * kColBlocks;
-        auto* scales_u32 = reinterpret_cast<uint32_t*>(params.g128_scales);
-        for (uint32_t w = threadIdx.x; w < total_words; w += Tile::kNumThreads) {
-          const uint64_t r = params.num_tokens + (w / kColBlocks);
-          const uint64_t cb = w % kColBlocks;
-          const uint64_t tile = (r >> 7) * kColBlocks + cb;
-          const uint64_t word_off = (tile << 7) + ((r & 31ull) << 2) + ((r & 127ull) >> 5);
-          scales_u32[word_off] = 0u;
-        }
-      }
+      constexpr uint32_t kColBlocks = Tile::kDim / 128;
+      device::fp8::zero_padded_mxfp8_scales(
+          params.g128_scales,
+          params.num_tokens,
+          kColBlocks,
+          static_cast<uint64_t>(blockIdx.x) * Tile::kNumThreads + threadIdx.x,
+          static_cast<uint64_t>(gridDim.x) * Tile::kNumThreads);
     }
   }
 
@@ -726,18 +720,6 @@ __global__ __launch_bounds__(
     } else if constexpr (kWarps > 1) {
       __syncthreads();
     }
-    if (blockIdx.x == 0u) {
-      const uint32_t padded_rows = ((num_tokens + 127u) / 128u) * 128u;
-      const uint32_t total_words = (padded_rows - num_tokens) * kColBlocks;
-      auto* scales_u32 = reinterpret_cast<uint32_t*>(params.q_scales);
-      for (uint32_t w = tid; w < total_words; w += kNumThreads) {
-        const uint64_t r64 = num_tokens + (w / kColBlocks);
-        const uint64_t cb = w % kColBlocks;
-        const uint64_t tile = (r64 >> 7) * kColBlocks + cb;
-        const uint64_t word_off = (tile << 7) + ((r64 & 31ull) << 2) + ((r64 & 127ull) >> 5);
-        scales_u32[word_off] = 0u;
-      }
-    }
   } else {
     using vec_t = AlignedVector<T2, TileK::kPacks>;
     constexpr uint32_t kPacks = TileK::kPacks;
@@ -822,6 +804,13 @@ __global__ __launch_bounds__(
       __syncthreads();
     }
   }
+  constexpr uint32_t kColBlocksQ = TileQ::kDim / 128;
+  device::fp8::zero_padded_mxfp8_scales(
+      params.q_scales,
+      num_tokens,
+      kColBlocksQ,
+      (static_cast<uint64_t>(blockIdx.y) * gridDim.x + blockIdx.x) * kNumThreads + tid,
+      static_cast<uint64_t>(gridDim.y) * gridDim.x * kNumThreads);
   if (num_tokens > 16) PDLTriggerSecondary<kUsePDL>();
 }
 

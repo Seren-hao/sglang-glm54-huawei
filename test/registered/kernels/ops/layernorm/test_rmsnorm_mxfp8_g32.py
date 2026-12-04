@@ -1,5 +1,7 @@
+import sys
 import unittest
 
+import pytest
 import torch
 
 from sglang.kernels.ops.layernorm.norm import (
@@ -119,6 +121,60 @@ class TestRMSNormMxfp8G32(CustomTestCase):
                 )
                 self.assertTrue(torch.equal(q_sf, s_ref_u8))
 
+    @unittest.skipUnless(_has_sm100_flashinfer(), "Requires SM100+ GPU with FlashInfer")
+    def test_pre_poisoned_padded_scales_zeroed(self):
+        from sglang.kernels.ops.layernorm.norm import (
+            RMSNormMode,
+            _jit_dual_rmsnorm_mxfp8_g32_module,
+            precompile_rmsnorm,
+        )
+
+        # Lazy: fp8_utils defines flashinfer_mxfp8_quantize only on Blackwell with FlashInfer.
+        from sglang.srt.layers.quantization.fp8_utils import flashinfer_mxfp8_quantize
+
+        torch.manual_seed(178)
+        w = torch.randn(6144, device="cuda", dtype=torch.bfloat16) * 0.5 + 1.0
+        qw = torch.randn(2048, device="cuda", dtype=torch.bfloat16) * 0.5 + 1.0
+        kw = torch.randn(512, device="cuda", dtype=torch.bfloat16) * 0.5 + 1.0
+        dispatch = precompile_rmsnorm(
+            6144, torch.bfloat16, RMSNormMode.PLAIN, False, mxfp8_g32=True
+        )
+        dual_mod = _jit_dual_rmsnorm_mxfp8_g32_module(2048, 512, torch.bfloat16)
+        for rows in (1, 7, 129):
+            with self.subTest(rows=rows):
+                padded_rows = ((rows + 127) // 128) * 128
+                x = torch.randn((rows, 6144), device="cuda", dtype=torch.bfloat16)
+                out = torch.empty_like(x)
+                q_out = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+                scales = torch.full(
+                    (padded_rows * (6144 // 32),),
+                    0xA5,
+                    dtype=torch.uint8,
+                    device="cuda",
+                )
+                dispatch(rows).rmsnorm_ext(
+                    x, w, out, None, None, 1e-6, None, q_out, scales
+                )
+                _, s_ref = flashinfer_mxfp8_quantize(out, True)
+                self.assertTrue(
+                    torch.equal(scales, s_ref.view(torch.uint8).reshape(-1))
+                )
+
+                qx = torch.randn((rows, 2048), device="cuda", dtype=torch.bfloat16)
+                kx = torch.randn((rows, 512), device="cuda", dtype=torch.bfloat16)
+                qo = torch.empty_like(qx)
+                ko = torch.empty_like(kx)
+                q_fp8 = torch.empty_like(qx, dtype=torch.float8_e4m3fn)
+                q_sf = torch.full(
+                    (padded_rows * (2048 // 32),),
+                    0xA5,
+                    dtype=torch.uint8,
+                    device="cuda",
+                )
+                dual_mod.run(qx, qw, qo, q_fp8, q_sf, 1e-6, kx, kw, ko, 1e-6)
+                _, qs_ref = flashinfer_mxfp8_quantize(qo, True)
+                self.assertTrue(torch.equal(q_sf, qs_ref.view(torch.uint8).reshape(-1)))
+
 
 if __name__ == "__main__":
-    unittest.main()
+    sys.exit(pytest.main([__file__]))

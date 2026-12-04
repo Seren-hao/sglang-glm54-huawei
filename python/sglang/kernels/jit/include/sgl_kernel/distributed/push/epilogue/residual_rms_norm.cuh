@@ -159,25 +159,24 @@ struct ResidualRMSNorm {
       q[j] = fp8x2_e4m3_t{fp32x2_t{vf.x * quant_scale, vf.y * quant_scale}};
     }
     q.store(m_params.quantized + static_cast<int64_t>(m_row) * kHiddenSize, m_col);
-    if ((m_col & 3u) == 0u) {
+    const uint32_t base_lane = (m_col & 31u) & ~15u;
+    const uint32_t sf0 = __shfl_sync(0xffffffffu, sf, base_lane);
+    const uint32_t sf1 = __shfl_sync(0xffffffffu, sf, base_lane + 4u);
+    const uint32_t sf2 = __shfl_sync(0xffffffffu, sf, base_lane + 8u);
+    const uint32_t sf3 = __shfl_sync(0xffffffffu, sf, base_lane + 12u);
+    if ((m_col & 15u) == 0u) {
       const uint64_t g = m_col >> 2;
       const uint64_t r = m_row;
       const uint64_t tile = (r >> 7) * kColBlocks + (g >> 2);
-      const uint64_t off = (tile << 9) + ((r & 31ull) << 4) + (((r & 127ull) >> 5) << 2) + (g & 3ull);
-      m_params.scales[off] = static_cast<uint8_t>(sf);
+      const uint64_t word_off = (tile << 7) + ((r & 31ull) << 2) + ((r & 127ull) >> 5);
+      reinterpret_cast<uint32_t*>(m_params.scales)[word_off] = sf0 | (sf1 << 8) | (sf2 << 16) | (sf3 << 24);
     }
-    if (m_row == 0u) {
-      const uint32_t padded_rows = ((m_params.num_tokens + 127u) / 128u) * 128u;
-      const uint32_t total_words = (padded_rows - m_params.num_tokens) * kColBlocks;
-      auto* scales_u32 = reinterpret_cast<uint32_t*>(m_params.scales);
-      for (uint32_t w = m_col; w < total_words; w += kRowVecs) {
-        const uint64_t r = m_params.num_tokens + (w / kColBlocks);
-        const uint64_t cb = w % kColBlocks;
-        const uint64_t tile = (r >> 7) * kColBlocks + cb;
-        const uint64_t word_off = (tile << 7) + ((r & 31ull) << 2) + ((r & 127ull) >> 5);
-        scales_u32[word_off] = 0u;
-      }
-    }
+    sglang::device::fp8::zero_padded_mxfp8_scales(
+        m_params.scales,
+        m_params.num_tokens,
+        kColBlocks,
+        static_cast<uint64_t>(m_vid),
+        static_cast<uint64_t>(m_params.num_tokens) * kRowVecs);
   }
 
   const Params& m_params;
