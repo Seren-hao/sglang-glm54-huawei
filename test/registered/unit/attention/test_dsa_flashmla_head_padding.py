@@ -20,11 +20,16 @@ class TestFlashMLASparseHeadPadding(CustomTestCase):
         topk=128,
         allow_small_heads=True,
         kv_dtype=torch.bfloat16,
+        preassembled=False,
     ):
         from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
 
         q = torch.randn(3, heads, dim, dtype=torch.bfloat16)
-        sink = torch.randn(heads)
+        q_input = q
+        if preassembled:
+            q_input = torch.zeros(3, 64, dim, dtype=q.dtype)
+            q_input[:, :heads] = q
+        sink = None if preassembled else torch.randn(heads)
         indices = torch.zeros(3, topk, dtype=torch.int32)
         lengths = torch.full((3,), topk, dtype=torch.int32)
         calls = []
@@ -35,8 +40,12 @@ class TestFlashMLASparseHeadPadding(CustomTestCase):
             self.assertEqual(padded.shape, (3, 64, dim))
             torch.testing.assert_close(padded[:, :heads], q)
             self.assertEqual(torch.count_nonzero(padded[:, heads:]).item(), 0)
-            torch.testing.assert_close(sinks[:heads], sink)
-            self.assertEqual(torch.count_nonzero(sinks[heads:]).item(), 0)
+            if preassembled:
+                self.assertIs(padded, q_input)
+                self.assertIsNone(sinks)
+            else:
+                torch.testing.assert_close(sinks[:heads], sink)
+                self.assertEqual(torch.count_nonzero(sinks[heads:]).item(), 0)
             self.assertIs(lens, lengths)
             torch.testing.assert_close(ids, indices.unsqueeze(1))
             return torch.ones(3, active, 512), None, None
@@ -60,7 +69,7 @@ class TestFlashMLASparseHeadPadding(CustomTestCase):
         )
         out = DeepseekSparseAttnBackend._forward_flashmla_sparse(
             backend,
-            q,
+            q_input,
             torch.empty(1, dtype=kv_dtype),
             512,
             indices,
@@ -68,9 +77,13 @@ class TestFlashMLASparseHeadPadding(CustomTestCase):
             lengths,
             sink,
             allow_small_heads=allow_small_heads,
+            active_heads=heads if preassembled else None,
         )
         self.assertEqual(out.shape, (3, heads, 512))
         return calls
+
+    def test_preassembled_eight_head_query_reuses_q64(self):
+        self.assertEqual(self.run_case(8, preassembled=True), ["small"])
 
     def test_all_small_head_counts_dispatch_automatically(self):
         for heads in range(1, 33):

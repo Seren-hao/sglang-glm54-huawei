@@ -3636,6 +3636,14 @@ class DeepseekSparseAttnBackend(
                 topk_length=metadata.dsa_cache_seqlens_int32,
                 attn_sink=attn_sink,
                 allow_small_heads=True,
+                active_heads=(
+                    8
+                    if query_assembled
+                    and q_all.shape[1] == 64
+                    and layer.tp_q_head_num == 8
+                    and self.device_capability == (10, 7)
+                    else None
+                ),
             )
             return out[:, : layer.tp_q_head_num] if query_assembled else out
         elif dsa_impl == "flashinfer_sparse_mla":
@@ -4102,17 +4110,21 @@ class DeepseekSparseAttnBackend(
         attn_sink: Optional[torch.Tensor] = None,
         return_lse: bool = False,
         allow_small_heads: bool = False,
+        active_heads: Optional[int] = None,
     ):
         # FlashMLA sparse kernels are instantiated at 64 heads (Hopper and
         # Blackwell) and 128 heads (Blackwell); with TP the local head count may
         # be smaller (e.g., 64 // 4 = 16) and is padded up.
         num_tokens, num_heads, head_dim = q_all.shape
+        # LoopLM can construct Q64 in place for eight active TP-local heads.
+        if active_heads is None:
+            active_heads = num_heads
         # The compact kernel returns no LSE, which a dual-bank merge needs.
         use_small_heads = (
             allow_small_heads
             and not return_lse
             and self.sparse_prefill_small_heads
-            and 0 < num_heads <= 32
+            and 0 < active_heads <= 32
             and head_dim in (512, 576)
             and kv_cache.dtype == torch.bfloat16
             and q_all.dtype == torch.bfloat16
@@ -4179,7 +4191,7 @@ class DeepseekSparseAttnBackend(
                 kv_cache,
                 indices_input,
                 sm_scale,
-                8 if num_heads <= 8 else 32,
+                8 if active_heads <= 8 else 32,
                 sink_input,
                 topk_length,
             )
