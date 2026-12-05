@@ -147,6 +147,37 @@ def test_scatter_gather_graph():
     assert gather_dsa_fp4(cache, read[:0]).shape == (0, 1, 576)
 
 
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+def test_large_gather_replays_strided_indices(index_dtype):
+    if torch.cuda.get_device_capability() != (10, 0):
+        pytest.skip("the large CUDA gather targets SM100")
+    from sglang.kernels.ops.kvcache.dsa_fp4 import _cuda_gather_module
+
+    assert _cuda_gather_module() is not None
+    kv = torch.empty((65, 1, 512), dtype=torch.uint8, device="cuda")
+    loc = torch.arange(65, device="cuda")
+    x = torch.randn(65, 576, dtype=torch.bfloat16, device="cuda")
+    for i, span in enumerate((2, 4, 8, 16)):
+        blocks = x[i::4, :512].reshape(-1, 32, 16)
+        blocks.mul_(torch.exp2(-(loc[:32] % span).float())[:, None])
+    store_dsa_fp4(kv, loc, x[:, :512], x[:, 512:])
+    kv[0].copy_(kv[1])
+    reference = gather_dsa_fp4(kv, loc)
+    storage = torch.randint(-1, 65, (8193, 2), device="cuda", dtype=index_dtype)
+    ids = storage[:, 1]
+    graph = torch.cuda.CUDAGraph()
+    gather_dsa_fp4(kv, ids)
+    with torch.cuda.graph(graph):
+        result = gather_dsa_fp4(kv, ids)
+    for _ in range(2):
+        ids.random_(-1, 65)
+        graph.replay()
+        assert torch.equal(
+            result.view(torch.int16),
+            reference[ids.long().clamp_min(0)].view(torch.int16),
+        )
+
+
 def test_pool_value_view_contains_the_full_latent():
     from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
     from sglang.srt.runtime_context import get_parallel

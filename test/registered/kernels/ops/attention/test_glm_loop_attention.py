@@ -1600,10 +1600,10 @@ class TestGlmLoopCompactKVDispatch(CustomTestCase):
         for rows, override, single_split, fused in (
             (1, None, True, False),
             (1, True, True, True),
-            (2, None, True, True),
+            (2, None, True, False),
             (6, None, True, False),
             (6, True, True, True),
-            (42, None, True, True),
+            (42, None, True, False),
             (42, True, True, True),
             (42, False, True, False),
             (42, None, False, False),
@@ -1794,6 +1794,60 @@ class TestGlmLoopCompactKVDispatch(CustomTestCase):
     "the physical FP4 split decode targets SM100",
 )
 class TestGlmLoopPhysicalFp4SplitDecode(CustomTestCase):
+    def test_fp4_expansion_matches_direct_flashmla_on_graph_replay(self):
+        if not dsa_loop._flashmla_has_sparse_decode(torch.uint8):
+            self.skipTest("requires FlashMLA with the GLM FP4 V-prefix layout")
+        from sglang.kernels.ops.kvcache.dsa_fp4 import store_dsa_fp4
+
+        torch.manual_seed(17)
+        # Twelve rows exercises the shape-specific split-K schedule on B200.
+        q = torch.randn(12, 64, 576, device="cuda", dtype=torch.bfloat16)
+        source = torch.randn(257, 576, device="cuda", dtype=torch.bfloat16)
+        loc = torch.arange(257, device="cuda")
+        kv = torch.empty(257, 1, 512, dtype=torch.uint8, device="cuda")
+        store_dsa_fp4(kv, loc, source[:, :512], source[:, 512:])
+        kv[0].copy_(kv[1])
+        slots = torch.randint(-1, 257, (12, 2050), device="cuda", dtype=torch.int32)[
+            :, :2048
+        ]
+        window = slots[:, :128]
+        backend = SimpleNamespace(loop_fused_fp4_decode=None)
+        layer = SimpleNamespace(tp_q_head_num=64, v_head_dim=512)
+        for dual in (False, True):
+
+            def decode():
+                return dsa_loop._flashmla_split_decode(
+                    backend,
+                    layer=layer,
+                    forward_batch=SimpleNamespace(),
+                    q=q,
+                    kv=kv,
+                    slots=slots,
+                    extra_kv=kv if dual else None,
+                    extra_slots=window if dual else None,
+                    valid_rows=None,
+                    sm_scale=576**-0.5,
+                )
+
+            backend.loop_fused_fp4_decode = None
+            decode()
+            decode()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                expanded = decode()
+            backend.loop_fused_fp4_decode = True
+            for _ in range(2):
+                slots.random_(-1, 257)
+                slots[:, 0] = -1
+                slots[:, 1] = 0
+                slots[:, 2] = kv.shape[0]
+                slots[:, 3] = -2
+                q.neg_()
+                graph.replay()
+                assert torch.equal(
+                    expanded.view(torch.int16), decode().view(torch.int16)
+                )
+
     def test_flashmla_reserved_slot_zero_matches_triton(self):
         if not dsa_loop._flashmla_has_sparse_decode(torch.uint8):
             self.skipTest("requires FlashMLA with the GLM FP4 V-prefix layout")

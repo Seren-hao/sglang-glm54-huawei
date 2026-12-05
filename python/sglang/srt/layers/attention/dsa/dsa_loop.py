@@ -58,8 +58,6 @@ SPARSE_TOPK_GRANULARITY = 128
 #     split count has halved; kt_trt_split_decode.py).
 SPLIT_DECODE_MAX_ROWS = 64
 TRTLLM_SPLIT_DECODE_MAX_ROWS = 16
-# B200, 64 heads and Top-K 2048: decode batches and EAGLE verify rows.
-_FP4_DECODE_ROWS = frozenset((*range(1, 9), 12, 16, 18, 24, 30, 36, 42, 48))
 # FlashMLA's tcgen05 sparse decode on a bf16 or unscaled fp8 cache runs exactly this many
 # heads; under DP attention a rank holds them all. It splits the KV itself, so it takes any
 # row count from FLASHMLA_DECODE_MIN_ROWS on. Measured on VR at 64 heads, Top-K 2048 +
@@ -766,7 +764,7 @@ def forward_split_decode(
         if use_flashmla_fp4:
             from sglang.srt.utils.log_utils import print_info_once
 
-            print_info_once("GLM LoopLM FlashMLA sparse decode reads block-16 FP4 KV.")
+            print_info_once("GLM LoopLM FlashMLA sparse decode uses block-16 FP4 KV.")
         if q_rope is not None:
             q = _whole_query(
                 q[:, : layer.tp_q_head_num], q_rope[:, : layer.tp_q_head_num]
@@ -800,17 +798,8 @@ def forward_split_decode(
         and layer.tp_q_head_num == 64
         and idx_a.shape[1] == 2048
         and (idx_b is None or idx_b.shape[1] == 128)
-        and (
-            backend.loop_fused_fp4_decode
-            if backend.loop_fused_fp4_decode is not None
-            else (
-                num_rows in _FP4_DECODE_ROWS
-                # Gathering once is faster than unpacking inside each Triton
-                # head block for single-bank decode and one-request EAGLE verify.
-                and (idx_b is not None or num_rows not in (1, 6))
-                and (num_rows != 42 or idx_b is not None or single_split_output)
-            )
-        )
+        # The 512-byte refinements are expensive to unpack per head block.
+        and backend.loop_fused_fp4_decode is True
     )
     if fused_fp4:
         from sglang.srt.utils.log_utils import print_info_once
@@ -904,17 +893,32 @@ def _flashmla_split_decode(
 
     num_rows = q.shape[0]
     q = q[:, : layer.tp_q_head_num].unsqueeze(1)
+    key = (num_rows, slots.shape[-1], extra_kv is not None, kv.dtype)
+    schedule = _flashmla_schedule(backend, forward_batch, key)
+    if (
+        kv.dtype == torch.uint8
+        and backend.loop_fused_fp4_decode is None
+        and schedule.tile_scheduler_metadata is not None
+    ):
+        from sglang.kernels.ops.kvcache.dsa_fp4 import gather_unique_dsa_fp4
+
+        # Speculative queries often select the same physical keys. Keep their
+        # original split boundaries (especially the 12-row SM100 schedule) so
+        # expanding KV before attention also preserves the reduction order.
+        expanded = _flashmla_schedule(backend, forward_batch, (*key, "expanded"))
+        if expanded.tile_scheduler_metadata is None:
+            expanded.tile_scheduler_metadata = schedule.tile_scheduler_metadata
+            expanded.num_splits = schedule.num_splits
+        schedule = expanded
+        kv, slots = gather_unique_dsa_fp4(kv, slots)
+        if extra_kv is not None:
+            extra_kv, extra_slots = gather_unique_dsa_fp4(extra_kv, extra_slots)
     extra = {}
     if extra_kv is not None:
         extra = dict(
             extra_k_cache=extra_kv.view(-1, 1, 1, extra_kv.shape[-1]),
             extra_indices_in_kvcache=extra_slots.unsqueeze(1),
         )
-    schedule = _flashmla_schedule(
-        backend,
-        forward_batch,
-        (num_rows, slots.shape[-1], bool(extra), kv.dtype),
-    )
     out, _ = flash_mla_with_kvcache(
         q=q,
         k_cache=kv.view(-1, 1, 1, kv.shape[-1]),

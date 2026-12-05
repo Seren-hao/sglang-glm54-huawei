@@ -5,10 +5,13 @@ and refinement bits. Byte 383 encodes the exponent width (1, 2, 3 or 8 bits)
 and, for delta coding, the minimum exponent minus 95. All fields are little-endian.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.jit.utils import cache_once, load_jit
 from sglang.kernels.ops.quantization.fp4_indexer_quant import _ceil_ue8m0_exp
 
 DSA_FP4_ROW_BYTES = 512
@@ -177,22 +180,73 @@ def load_dsa_fp4_tiles(rows, tiles, valid):
 
 @triton.jit
 def _gather_kernel(
-    Cache, Slots, Out, cache_stride: tl.constexpr, slots_stride: tl.constexpr
+    Cache, Slots, Out, n, cache_stride: tl.constexpr, slots_stride: tl.constexpr
 ):
-    token = tl.program_id(0).to(tl.int64)
-    slot = tl.load(Slots + token * slots_stride).to(tl.int64)
-    dest = Out + token * 576
-    if slot <= 0:
-        tl.store(dest + tl.arange(0, 512), 0)
-        tl.store(dest + 512 + tl.arange(0, 64), 0)
-        return
-    row = Cache + slot * cache_stride
-    tile = tl.arange(0, 8)
-    values = load_dsa_fp4_tiles(tl.broadcast_to(row, (8,)), tile, tile >= 0)
-    tl.store(dest + tl.arange(0, 512), values.reshape((512,)))
-    r = tl.arange(0, 64)
-    rope = tl.load((row + DSA_FP4_ROPE_OFFSET).to(tl.pointer_type(tl.bfloat16)) + r)
-    tl.store(dest + 512 + r, rope)
+    # Each warp group decodes one 64-channel tile across eight physical rows.
+    token = tl.program_id(0) * 8 + tl.arange(0, 8)
+    tile = tl.program_id(1)
+    slot = tl.load(Slots + token.to(tl.int64) * slots_stride, token < n, other=0)
+    row = Cache + slot.to(tl.int64) * cache_stride
+    dest = Out + token.to(tl.int64) * 576
+    col = tl.arange(0, 64)
+    values = load_dsa_fp4_tiles(row, tl.full((8,), tile, tl.int32), slot > 0)
+    tl.store(dest[:, None] + tile * 64 + col[None, :], values, (token < n)[:, None])
+    if tile == 0:
+        rope = (row + DSA_FP4_ROPE_OFFSET).to(tl.pointer_type(tl.bfloat16))
+        value = tl.load(rope[:, None] + col[None, :], (slot > 0)[:, None], other=0)
+        tl.store(dest[:, None] + 512 + col[None, :], value, (token < n)[:, None])
+
+
+@triton.jit
+def _elect_fp4_rows(
+    Slots, Owner, n, capacity, width: tl.constexpr, stride: tl.constexpr
+):
+    pos = tl.program_id(0) * 256 + tl.arange(0, 256)
+    slot = tl.load(Slots + (pos // width) * stride + pos % width, pos < n, other=-1)
+    # Every owner read by the next launch is written here, including on graph replay.
+    tl.atomic_xchg(Owner + slot, pos + 1, (slot > 0) & (slot < capacity), sem="relaxed")
+
+
+@cache_once
+def _cuda_gather_module():
+    try:
+        return load_jit(
+            "glm_loop_fp4_gather",
+            cuda_files=["attention/glm_loop_fp4_gather.cuh"],
+            cuda_wrappers=[
+                ("run", "gather_glm_fp4_rows"),
+                ("gather_slots", "gather_glm_fp4_slots"),
+            ],
+        )
+    except (RuntimeError, OSError) as exc:
+        logging.getLogger(__name__).warning(
+            "Using Triton FP4 gather after CUDA JIT failure: %s", exc
+        )
+        return None
+
+
+def gather_unique_dsa_fp4(cache: torch.Tensor, slots: torch.Tensor):
+    """Expand each selected physical slot once, preserving Top-K order and multiplicity."""
+    assert slots.ndim == 2 and slots.dtype == torch.int32 and slots.stride(1) == 1
+    n = slots.numel()
+    aligned = cache.is_contiguous() and cache.data_ptr() % 16 == 0
+    module = _cuda_gather_module() if aligned else None
+    if module is None:
+        # Match the packed FlashMLA TMA read: only -1 is masked, and an
+        # out-of-bounds coordinate contributes a zero key/value.
+        valid = (slots > 0) & (slots < cache.shape[0])
+        rows = gather_dsa_fp4(cache, torch.where(valid, slots, 0).reshape(-1))
+        local = torch.arange(n, dtype=torch.int32, device=slots.device).view_as(slots)
+        return rows, torch.where(slots == -1, -1, local)
+    owners = torch.empty(cache.shape[0], dtype=torch.int32, device=cache.device)
+    indices = torch.empty(slots.shape, dtype=torch.int32, device=cache.device)
+    rows = torch.empty((n + 1, 1, 576), dtype=torch.bfloat16, device=cache.device)
+    grid = (triton.cdiv(n, 256),)
+    _elect_fp4_rows[grid](
+        slots, owners, n, cache.shape[0], slots.shape[1], slots.stride(0)
+    )
+    module.run(cache, slots, owners, indices, rows)
+    return rows, indices
 
 
 def _check_cache(cache: torch.Tensor, slots: torch.Tensor) -> None:
@@ -233,6 +287,21 @@ def gather_dsa_fp4(cache: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
     _check_cache(cache, slots)
     n = slots.numel()
     out = torch.empty((n, 1, 576), dtype=torch.bfloat16, device=cache.device)
+    if (
+        8192 <= n < 2**31 - 1
+        and cache.shape[0] < 2**31
+        and cache.is_cuda
+        and not torch.compiler.is_compiling()
+        and cache.is_contiguous()
+        and cache.data_ptr() % 16 == 0
+        and torch.cuda.get_device_capability(cache.device) == (10, 0)
+    ):
+        module = _cuda_gather_module()
+        if module is not None:
+            module.gather_slots(cache, slots, out)
+            return out
     if n:
-        _gather_kernel[(n,)](cache, slots, out, cache.stride(0), slots.stride(0))
+        _gather_kernel[(triton.cdiv(n, 8), 8)](
+            cache, slots, out, n, cache.stride(0), slots.stride(0)
+        )
     return out
