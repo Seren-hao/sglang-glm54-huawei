@@ -188,7 +188,7 @@ def trtllm_query_in_place(backend, layer: RadixAttention) -> bool:
 _FLASHMLA_DECODE_MARKERS = {
     torch.bfloat16: "HAS_BF16_SPARSE_DECODE",
     torch.float8_e4m3fn: "HAS_FP8_576_SPARSE_DECODE",
-    torch.uint8: "HAS_GLM_FP4_576_SPARSE_DECODE",
+    torch.uint8: "HAS_GLM_FP4_512_V_PREFIX_SPARSE_DECODE",
 }
 
 
@@ -805,6 +805,9 @@ def forward_split_decode(
             if backend.loop_fused_fp4_decode is not None
             else (
                 num_rows in _FP4_DECODE_ROWS
+                # Gathering once is faster than unpacking inside each Triton
+                # head block for single-bank decode and one-request EAGLE verify.
+                and (idx_b is not None or num_rows not in (1, 6))
                 and (num_rows != 42 or idx_b is not None or single_split_output)
             )
         )

@@ -1,27 +1,28 @@
-From 150c0cc254a1b0672851f562a64d8633496d1e2c Mon Sep 17 00:00:00 2001
+From 50b8462ef9cd995dcdf150163cd030bace60b93a Mon Sep 17 00:00:00 2001
 From: Wangyuane <352776470+Wangyuaneee123@users.noreply.github.com>
-Date: Thu, 3 Dec 2026 07:17:17 +0000
+Date: Fri, 4 Dec 2026 18:31:30 +0000
 Subject: [PATCH] SM100 sparse decode: read GLM block-16 FP4 KV at 64 heads
 
-TMA-gather each selected 416-byte cache row into shared memory. Convert the block-scaled E2M1 latent directly into the existing BF16 matrix tiles and copy the RoPE suffix unchanged. The input format applies to both banks.
+TMA-gather 512-byte rows from either bank. Decode E2M1 codes, compact block-16 scales and tile64 refinement bits from the 384-byte latent prefix directly into the BF16 matrix tiles. Copy the 64 BF16 RoPE values unchanged. Read reserved FP4 slot zero as the zero vector in both banks.
 
 Use the same split, softmax and combine code as the 576-dimensional BF16 kernel. Tune the scheduler cost for twelve fixed-length rows on the 148-SM GPU and keep the standard cost for variable lengths.
 ---
  csrc/api/sparse_decode.cpp                    |  40 +++++--
  csrc/cuda_kernels/kv_cache_format.h           |   1 +
- .../sm100/decode/sparse/head64_bf16/config.h  |  16 +--
+ .../sm100/decode/sparse/head64_bf16/config.h  |  16 ++-
  .../head64_bf16/instantiations/glm_fp4_h64.cu |   8 ++
  .../instantiations/glm_fp4_h64_no_split.cu    |   8 ++
- .../decode/sparse/head64_bf16/kernel.cuh      | 102 +++++++++++-------
+ .../decode/sparse/head64_bf16/kernel.cuh      |  84 ++++++++------
  .../sm100/decode/sparse/head64_bf16/kernel.h  |   3 +
- csrc/cuda_kernels/sm100/helpers.h             |  31 ++++++
+ .../decode/sparse/head64_bf16/refined_fp4.cuh | 107 ++++++++++++++++++
  csrc/params.h                                 |   3 +-
  flash_mla/__init__.py                         |   1 +
- flash_mla/flash_mla_interface.py              |   3 +-
+ flash_mla/flash_mla_interface.py              |   4 +-
  setup.py                                      |   2 +
- 12 files changed, 165 insertions(+), 53 deletions(-)
+ 12 files changed, 228 insertions(+), 49 deletions(-)
  create mode 100644 csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/instantiations/glm_fp4_h64.cu
  create mode 100644 csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/instantiations/glm_fp4_h64_no_split.cu
+ create mode 100644 csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/refined_fp4.cuh
 
 diff --git a/csrc/api/sparse_decode.cpp b/csrc/api/sparse_decode.cpp
 index b1281be..3012631 100644
@@ -104,19 +105,19 @@ index b1281be..3012631 100644
  #ifdef FLASH_MLA_IS_BUILD_ON_ASCEND
      impl = new SparseDecodeImpl();
 diff --git a/csrc/cuda_kernels/kv_cache_format.h b/csrc/cuda_kernels/kv_cache_format.h
-index da7a305..ef802ef 100644
+index da7a305..ecd2cf9 100644
 --- a/csrc/cuda_kernels/kv_cache_format.h
 +++ b/csrc/cuda_kernels/kv_cache_format.h
 @@ -40,6 +40,7 @@ constexpr int kv_cache_bytes_per_token(ModelType mt) {
          case ModelType::V41: return KVCacheFormat<ModelType::V41>::BYTES_PER_TOKEN;
          case ModelType::V41_FP4: return KVCacheFormat<ModelType::V41_FP4>::BYTES_PER_TOKEN;
          case ModelType::FP8_576: return 576;
-+        case ModelType::GLM_FP4_576: return 416;
++        case ModelType::GLM_FP4_576: return 512;
      }
      return 0;
  }
 diff --git a/csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/config.h b/csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/config.h
-index 9581646..1160987 100644
+index 9581646..28dbe8d 100644
 --- a/csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/config.h
 +++ b/csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/config.h
 @@ -25,13 +25,16 @@ enum NamedBarriers : uint32_t {
@@ -126,7 +127,7 @@ index 9581646..1160987 100644
 -// KV_FP8_: the row is 576 B of unscaled fp8 e4m3, dequantized to bf16 tiles by warpgroup 2; otherwise bf16, gathered into them.
 -template<bool ENABLE_SPLITKV_, bool KV_FP8_>
 +// Packed variants TMA-gather raw rows. Warpgroup 2 expands 576 B of unscaled FP8,
-+// or 416 B of GLM block-16 FP4 with BF16 RoPE, into the BF16 tiles.
++// or 512 B of refined GLM block-16 FP4 with BF16 RoPE, into the BF16 tiles.
 +template<bool ENABLE_SPLITKV_, bool KV_FP8_, bool KV_FP4_ = false>
  struct KernelTemplate {
 
@@ -148,7 +149,7 @@ index 9581646..1160987 100644
  static constexpr int RAW_ROWS = B_TOPK/2;
  static constexpr int NUM_RAW_SLOTS = 3;
 -static constexpr int RAW_SLOT_BYTES = RAW_ROWS*D_Q;
-+static constexpr int ROW_WIDTH = KV_FP4 ? 416 : D_Q;
++static constexpr int ROW_WIDTH = KV_FP4 ? 512 : D_Q;
 +static constexpr int RAW_SLOT_BYTES = RAW_ROWS*ROW_WIDTH;
 
  // 128 exp (wg0) + utcmma (warp 4) + index producer (warp 7), and
@@ -191,7 +192,7 @@ index 0000000..1c0d04c
 +
 +}
 diff --git a/csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/kernel.cuh b/csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/kernel.cuh
-index dc774a0..e244545 100644
+index dc774a0..71619c8 100644
 --- a/csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/kernel.cuh
 +++ b/csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/kernel.cuh
 @@ -6,8 +6,8 @@ warpgroup and extra-KV bank; the KV rows are TMA-gathered as bf16 straight
@@ -205,7 +206,11 @@ index dc774a0..e244545 100644
 
  NUM_THREADS=384 (3 warpgroups; the last one idle for bf16)
  */
-@@ -31,10 +31,10 @@ NUM_THREADS=384 (3 warpgroups; the last one idle for bf16)
+@@ -28,13 +28,14 @@ NUM_THREADS=384 (3 warpgroups; the last one idle for bf16)
+ #include "cuda_kernels/sm100/common_subroutine.h"
+
+ #include "config.h"
++#include "refined_fp4.cuh"
 
  namespace sm100::decode::sparse::head64_bf16 {
 
@@ -218,7 +223,7 @@ index dc774a0..e244545 100644
  ::devfunc(const SparseAttnDecodeParams &params, const TmaParam &tma_params) {
  #if defined(KERUTILS_ENABLE_SM100A)
      const int s_q_idx = blockIdx.x;
-@@ -51,7 +51,7 @@ KernelTemplate<ENABLE_SPLITKV_, KV_FP8_>
+@@ -51,7 +52,7 @@ KernelTemplate<ENABLE_SPLITKV_, KV_FP8_>
          cute::prefetch_tma_descriptor(tma_params.tma_Q_SW128.get_tma_descriptor());
          cute::prefetch_tma_descriptor(tma_params.tma_O.get_tma_descriptor());
          cute::prefetch_tma_descriptor(&tma_params.tensor_map_q_rope);
@@ -227,7 +232,7 @@ index dc774a0..e244545 100644
              cute::prefetch_tma_descriptor(&tma_params.tensor_map_kv_raw);
          } else {
              cute::prefetch_tma_descriptor(&tma_params.tensor_map_kv_nope);
-@@ -65,8 +65,8 @@ KernelTemplate<ENABLE_SPLITKV_, KV_FP8_>
+@@ -65,8 +66,8 @@ KernelTemplate<ENABLE_SPLITKV_, KV_FP8_>
              plan.bar_q_tma.init(1);
              plan.bar_q_utccp.init(1);
              for (int i = 0; i < NUM_BUFS; ++i) {
@@ -238,7 +243,7 @@ index dc774a0..e244545 100644
                  plan.bar_qk_done[i].init(1);
                  plan.bar_so_ready[i].init(128);
                  plan.bar_sv_done[i].init(1);
-@@ -78,7 +78,7 @@ KernelTemplate<ENABLE_SPLITKV_, KV_FP8_>
+@@ -78,7 +79,7 @@ KernelTemplate<ENABLE_SPLITKV_, KV_FP8_>
              for (int i = 0; i < NUM_INDEX_BUFS; ++i) {
                  plan.bar_valid_coord_ready[i].init(32);
                  // 128 exp (wg0) + the KV producer lanes (NoPE and RoPE, or raw)
@@ -247,7 +252,7 @@ index dc774a0..e244545 100644
              }
              cutlass::arch::fence_barrier_init();
          }
-@@ -531,8 +531,8 @@ KernelTemplate<ENABLE_SPLITKV_, KV_FP8_>
+@@ -531,8 +532,8 @@ KernelTemplate<ENABLE_SPLITKV_, KV_FP8_>
                  }
              });
 
@@ -258,7 +263,7 @@ index dc774a0..e244545 100644
              RawRing raw_ring;
              run_main_loop([&](const MainLoopArgs &args) {
                  plan.bar_q_utccp.wait(args.bar_phase_batch_rel);
-@@ -551,7 +551,7 @@ KernelTemplate<ENABLE_SPLITKV_, KV_FP8_>
+@@ -551,7 +552,7 @@ KernelTemplate<ENABLE_SPLITKV_, KV_FP8_>
                              ku::tma_gather4(
                                  tensor_map,
                                  plan.bar_raw_ready[raw_ring.slot],
@@ -267,7 +272,7 @@ index dc774a0..e244545 100644
                                  0,
                                  indices,
                                  (int64_t)TMA::CacheHintSm90::EVICT_FIRST
-@@ -564,7 +564,7 @@ KernelTemplate<ENABLE_SPLITKV_, KV_FP8_>
+@@ -564,7 +565,7 @@ KernelTemplate<ENABLE_SPLITKV_, KV_FP8_>
                      rs.update();
                  }
              });
@@ -276,7 +281,7 @@ index dc774a0..e244545 100644
              // Warp 5 gathers the NoPE part (K and V), warp 6 the RoPE part (K only)
              const bool is_nope = warp_idx == 5;
              run_main_loop([&](const MainLoopArgs &args) {
-@@ -626,8 +626,8 @@ KernelTemplate<ENABLE_SPLITKV_, KV_FP8_>
+@@ -626,8 +627,8 @@ KernelTemplate<ENABLE_SPLITKV_, KV_FP8_>
          } else if (warp_idx == 7) {
              // Indices transformation warp: TMA row coordinates and valid masks
              static_assert(B_TOPK == 64);
@@ -287,7 +292,19 @@ index dc774a0..e244545 100644
              run_main_loop([&](const MainLoopArgs &args) {
                  int* indices = (int*)params.indices + params.stride_indices_b*args.batch_idx + params.stride_indices_s_q*s_q_idx;
                  int* extra_indices = (int*)params.extra_indices + params.stride_extra_indices_b*args.batch_idx + params.stride_extra_indices_s_q*s_q_idx;
-@@ -700,14 +700,14 @@ KernelTemplate<ENABLE_SPLITKV_, KV_FP8_>
+@@ -664,7 +665,10 @@ KernelTemplate<ENABLE_SPLITKV_, KV_FP8_>
+                         int cur_idx = i == 0 ? my_indices.x : my_indices.y;
+                         bool is_token_valid = cur_idx != -1 && (abs_pos+i < (IS_EXTRA_BLOCK?args.extra_topk_length:args.topk_length));
+                         valid_mask |= is_token_valid << i;
+-                        tma_coords[i] = is_token_valid ? block_idx_arr[i]*cur_tma_coords_step_per_block + idx_in_block_arr[i] : -1;
++                        // GLM FP4 slot zero is a valid all-zero key/value. Use TMA's
++                        // out-of-bounds zero fill while keeping it in the softmax mask.
++                        const bool read_kv = is_token_valid && (!KV_FP4 || cur_idx != 0);
++                        tma_coords[i] = read_kv ? block_idx_arr[i]*cur_tma_coords_step_per_block + idx_in_block_arr[i] : -1;
+                     }
+                     valid_mask <<= lane_idx%4*2;
+                     valid_mask |= __shfl_xor_sync(0xFFFFFFFF, valid_mask, 0x1);
+@@ -700,14 +704,14 @@ KernelTemplate<ENABLE_SPLITKV_, KV_FP8_>
          } else {
              run_main_loop([&](const MainLoopArgs &args) {});
          }
@@ -304,60 +321,25 @@ index dc774a0..e244545 100644
          RawRing raw_ring;
          run_main_loop([&](const MainLoopArgs &args) {
              plan.bar_q_utccp.wait(args.bar_phase_batch_rel);
-@@ -721,12 +721,25 @@ KernelTemplate<ENABLE_SPLITKV_, KV_FP8_>
+@@ -720,6 +724,17 @@ KernelTemplate<ENABLE_SPLITKV_, KV_FP8_>
+                     const int row = half*RAW_ROWS + lane_idx;
                      const uint32_t raw = raw_base + raw_ring.slot*RAW_SLOT_BYTES;
                      plan.bar_raw_ready[raw_ring.slot].wait(raw_ring.phase);
++                    if constexpr (KV_FP4) {
++                        if (half == 0) plan.bar_sv_done[rs.buf_idx].wait(rs.bar_phase^1);
++                        const uint8_t* rows = plan.u.kv.raw[raw_ring.slot];
++                        for (int r = w; r < RAW_ROWS; r += 4) {
++                            decode_refined_fp4_row<B_TOPK>(rows + r*ROW_WIDTH, half*RAW_ROWS+r, lane_idx,
++                                plan.u.kv.tiles[rs.buf_idx].nope, plan.u.kv.tiles[rs.buf_idx].rope);
++                        }
++                        plan.bar_raw_free[raw_ring.slot].arrive();
++                        raw_ring.update();
++                        continue;
++                    }
                      __int128_t chunks[9];
-+                    // A block-16 FP4 group holds 16 codes in 8 B, with one UE8M0 exponent.
-+                    uint64_t codes[8], exponents;
                      CUTE_UNROLL
                      for (int j = 0; j < 8; ++j) {
-                         const int c = w*8 + ((pair_perm ^ (j&3)) + 4*(j>>2));
--                        asm volatile("ld.shared.b128 %0, [%1];\n" : "=q"(chunks[j]) : "r"(raw + c*16));
-+                        if constexpr (KV_FP4) {
-+                            asm volatile("ld.shared.b64 %0, [%1];" : "=l"(codes[j]) : "r"(raw + c*8));
-+                        } else {
-+                            asm volatile("ld.shared.b128 %0, [%1];" : "=q"(chunks[j]) : "r"(raw + c*16));
-+                        }
-+                    }
-+                    __int128_t rope[2];
-+                    if constexpr (KV_FP4) {
-+                        asm volatile("ld.shared.b64 %0, [%1];" : "=l"(exponents) : "r"(raw + 256 + w*8));
-+                        asm volatile("ld.shared.b128 %0, [%1];" : "=q"(rope[0]) : "r"(raw + 288 + w*32));
-+                        asm volatile("ld.shared.b128 %0, [%1];" : "=q"(rope[1]) : "r"(raw + 304 + w*32));
-+                    } else {
-+                        asm volatile("ld.shared.b128 %0, [%1];" : "=q"(chunks[8]) : "r"(raw + D_NOPE + w*16));
-                     }
--                    asm volatile("ld.shared.b128 %0, [%1];\n" : "=q"(chunks[8]) : "r"(raw + D_NOPE + w*16));
-                     plan.bar_raw_free[raw_ring.slot].arrive();
-                     raw_ring.update();
-                     if (half == 0) {
-@@ -735,9 +748,21 @@ KernelTemplate<ENABLE_SPLITKV_, KV_FP8_>
-                     CUTE_UNROLL
-                     for (int j = 0; j < 9; ++j) {
-                         ku::nvbf16x2 out[8];
--                        CUTE_UNROLL
--                        for (int i = 0; i < 8; ++i)
--                            out[i] = fp8x2_to_bf16x2(((ku::nve4m3x2*)&chunks[j])[i]);
-+                        if constexpr (KV_FP4) {
-+                            if (j < 8) {
-+                                const int group = (pair_perm ^ (j&3)) + 4*(j>>2);
-+                                const uint32_t exponent = (exponents >> (group*8)) & 255;
-+                                scaled_fp4x8_to_bf16x2x4(static_cast<uint32_t>(codes[j]), exponent, out);
-+                                scaled_fp4x8_to_bf16x2x4(static_cast<uint32_t>(codes[j] >> 32), exponent, out+4);
-+                            } else {
-+                                *reinterpret_cast<__int128_t*>(out) = rope[0];
-+                                *reinterpret_cast<__int128_t*>(out + 4) = rope[1];
-+                            }
-+                        } else {
-+                            CUTE_UNROLL
-+                            for (int i = 0; i < 8; ++i)
-+                                out[i] = fp8x2_to_bf16x2(((ku::nve4m3x2*)&chunks[j])[i]);
-+                        }
-                         uint32_t dst0, dst1;
-                         if (j < 8) {
-                             const int c = w*8 + ((pair_perm ^ (j&3)) + 4*(j>>2));
-@@ -795,17 +820,17 @@ static CUtensorMap make_kv_bf16_tensor_map(const char *name, bf16 *kv, int num_b
+@@ -795,17 +810,17 @@ static CUtensorMap make_kv_bf16_tensor_map(const char *name, bf16 *kv, int num_b
      );
  }
 
@@ -384,7 +366,7 @@ index dc774a0..e244545 100644
          kv,
          CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_UINT32,
          CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_NONE,
-@@ -813,8 +838,8 @@ static CUtensorMap make_kv_fp8_raw_tensor_map(const char *name, void *kv, int nu
+@@ -813,8 +828,8 @@ static CUtensorMap make_kv_fp8_raw_tensor_map(const char *name, void *kv, int nu
      );
  }
 
@@ -395,7 +377,7 @@ index dc774a0..e244545 100644
      KU_ASSERT(params.topk % B_TOPK == 0, "topk (%d) mod B_TOPK (%d) must be 0", params.topk, B_TOPK);
      KU_ASSERT(params.extra_topk % B_TOPK == 0, "extra_topk (%d) mod B_TOPK (%d) must be 0", params.extra_topk, B_TOPK);
      KU_ASSERT(params.h_q >= 1 && params.h_q <= MMA_M);
-@@ -860,10 +885,10 @@ void KernelTemplate<ENABLE_SPLITKV_, KV_FP8_>::run(const SparseAttnDecodeParams
+@@ -860,10 +875,10 @@ void KernelTemplate<ENABLE_SPLITKV_, KV_FP8_>::run(const SparseAttnDecodeParams
 
      CUtensorMap tensor_map_kv_nope{}, tensor_map_kv_rope{}, tensor_map_extra_kv_nope{}, tensor_map_extra_kv_rope{};
      CUtensorMap tensor_map_kv_raw{}, tensor_map_extra_kv_raw{};
@@ -409,7 +391,7 @@ index dc774a0..e244545 100644
      } else {
          bf16 *kv = (bf16*)params.kv;
          tensor_map_kv_nope = make_kv_bf16_tensor_map<64, 128>("k_cache", kv, params.num_blocks, params.stride_kv_block, params.stride_kv_row, 0, D_NOPE);
-@@ -886,7 +911,7 @@ void KernelTemplate<ENABLE_SPLITKV_, KV_FP8_>::run(const SparseAttnDecodeParams
+@@ -886,7 +901,7 @@ void KernelTemplate<ENABLE_SPLITKV_, KV_FP8_>::run(const SparseAttnDecodeParams
          tensor_map_extra_kv_nope, tensor_map_extra_kv_rope,
          tensor_map_kv_raw, tensor_map_extra_kv_raw
      };
@@ -418,7 +400,7 @@ index dc774a0..e244545 100644
 
      constexpr size_t smem_size = sizeof(SharedMemoryPlan);
      static_assert(smem_size <= 227*1024);
-@@ -906,4 +931,9 @@ void run_flash_splitkv_mla_fp8_576_sparse_kernel(const SparseAttnDecodeParams &p
+@@ -906,4 +921,9 @@ void run_flash_splitkv_mla_fp8_576_sparse_kernel(const SparseAttnDecodeParams &p
      KernelTemplate<ENABLE_SPLITKV, true>::run(params);
  }
 
@@ -440,50 +422,121 @@ index f0c4c25..23888fa 100644
 +void run_flash_splitkv_mla_glm_fp4_sparse_kernel(const SparseAttnDecodeParams &params);
 +
  }
-diff --git a/csrc/cuda_kernels/sm100/helpers.h b/csrc/cuda_kernels/sm100/helpers.h
-index 563b7bf..08dfd20 100644
---- a/csrc/cuda_kernels/sm100/helpers.h
-+++ b/csrc/cuda_kernels/sm100/helpers.h
-@@ -173,6 +173,37 @@ void fp4x8_to_bf16x2x4(uint32_t packed, ku::nvbf16x2 *out) {
- #endif
- }
-
-+CUTE_DEVICE
-+void scaled_fp4x8_to_bf16x2x4(uint32_t packed, uint32_t exponent, ku::nvbf16x2 *out) {
-+#if SM100_HAS_NATIVE_BF16X2_CVT
-+    uint32_t o0, o1, o2, o3;
-+    const uint16_t scale = exponent * 0x0101;
-+    asm(
-+        "{\n"
-+        ".reg .b8 b0,b1,b2,b3;\n"
-+        "mov.b32 {b0,b1,b2,b3}, %4;\n"
-+        "cvt.rn.scaled::n2::ue8m0.bf16x2.e2m1x2 %0, b0, %5;\n"
-+        "cvt.rn.scaled::n2::ue8m0.bf16x2.e2m1x2 %1, b1, %5;\n"
-+        "cvt.rn.scaled::n2::ue8m0.bf16x2.e2m1x2 %2, b2, %5;\n"
-+        "cvt.rn.scaled::n2::ue8m0.bf16x2.e2m1x2 %3, b3, %5;\n"
-+        "}\n"
-+        : "=r"(o0), "=r"(o1), "=r"(o2), "=r"(o3)
-+        : "r"(packed), "h"(scale)
-+    );
-+    out[0] = *reinterpret_cast<ku::nvbf16x2*>(&o0);
-+    out[1] = *reinterpret_cast<ku::nvbf16x2*>(&o1);
-+    out[2] = *reinterpret_cast<ku::nvbf16x2*>(&o2);
-+    out[3] = *reinterpret_cast<ku::nvbf16x2*>(&o3);
-+#else
-+    fp4x8_to_bf16x2x4(packed, out);
-+    const uint32_t scale_pair = (exponent << 7) | (exponent << 23);
-+    CUTE_UNROLL
-+    for (int i = 0; i < 4; ++i)
-+        out[i] = __hmul2(out[i], *reinterpret_cast<const ku::nvbf16x2*>(&scale_pair));
-+#endif
+diff --git a/csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/refined_fp4.cuh b/csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/refined_fp4.cuh
+new file mode 100644
+index 0000000..500224a
+--- /dev/null
++++ b/csrc/cuda_kernels/sm100/decode/sparse/head64_bf16/refined_fp4.cuh
+@@ -0,0 +1,107 @@
++#pragma once
++
++#include "cuda_kernels/defines.h"
++#include <cuda_bf16.h>
++
++namespace sm100::decode::sparse::head64_bf16 {
++
++// Exponent deltas occupy the first 4, 8, or 12 bytes at offset 256.
++// The escape mode stores all 32 original exponents. Refinement bits follow
++// the exponents up to byte 382. Byte 383 is the tag, followed by BF16 RoPE.
++struct RefinedFP4Row {
++    const uint8_t* data;
++    int bits, base;
++
++    CUTE_DEVICE explicit RefinedFP4Row(const uint8_t* row) : data(row) {
++        const int tag = row[383];
++        bits = (tag >> 6) == 3 ? 8 : 1 + (tag >> 6);
++        base = bits == 8 ? 0 : 95 + (tag & 63);
++    }
++    CUTE_DEVICE int exponent(int group) const {
++        const int bit = group * bits, byte = 256 + bit / 8;
++        const int word = data[byte] | (int(data[byte + 1]) << 8);
++        return base + ((word >> (bit % 8)) & ((1 << bits) - 1));
++    }
++    CUTE_DEVICE int field(int pos, int width) const {
++        const int byte = 256 + 4*bits + pos / 8;
++        // A short final field can end at byte 382. Keep wider loads inside V.
++        const int word = data[byte] | (int(data[min(byte+1, 383)]) << 8)
++                                    | (int(data[min(byte+2, 383)]) << 16);
++        return (word >> (pos % 8)) & ((1 << width) - 1);
++    }
++};
++
++CUTE_DEVICE int refined_rank(int mag, int exponent) {
++    // Twice log2 of the bin width, rounded down. The packed nibbles encode
++    // [-4,-2,-2,-2,-1,0,1,0] + 4 in E2M1 magnitude order.
++    return 2*exponent + int((0x45432220u >> (4*mag)) & 15) - 4;
 +}
 +
++CUTE_DEVICE int bit_count_above(int rank, int cutoff) {
++    // Candidate priorities for this value are rank, rank-2, ..., rank-22.
++    return min(12, max(0, (rank - cutoff + 1) >> 1));
++}
 +
- // 4x fp8_e4m3 -> 2x bf16x2 without scaling, used for the e4m3 scales of the fp4 KV cache
- CUTE_DEVICE
- void fp8x4_to_bf16x2x2(uint32_t packed, ku::nvbf16x2 *out) {
++CUTE_DEVICE float refined_value(int code, float scale, int width, int refinement) {
++    const int mag = code & 7;
++    // E2M1 decision intervals in quarter units; keep the tables in registers.
++    const int lower = (0x140e0a0705030100ull >> (8*mag)) & 255;
++    const int span = (0x46432221u >> (4*mag)) & 15;
++    const float fraction = (refinement + .5f) * __int_as_float((127-width) << 23);
++    const float value = scale * (.25f * (lower + span * fraction));
++    return code & 8 ? -value : value;
++}
++
++// One warp owns a row. Its 32 lanes decode adjacent channel pairs; each
++// tile64 keeps the four original block16 scales. A deterministic threshold
++// selects the largest priorities. Ties consume bits in channel order.
++template<int ROWS>
++CUTE_DEVICE void decode_refined_fp4_row(const uint8_t* raw, int row, int lane, bf16* nope, bf16* rope) {
++    const RefinedFP4Row packed(raw);
++    constexpr unsigned full = 0xffffffff;
++    const int tile_bits = 127 - 4 * packed.bits;
++    const int rope_tile = lane / 16;
++    const int rope_offset = rope_tile * ROWS*32 + row*32 + (((lane%16)/4 ^ ((row>>1)&3))*8) + 2*(lane%4);
++    *reinterpret_cast<uint32_t*>(rope + rope_offset) = reinterpret_cast<const uint32_t*>(raw + 384)[lane];
++
++    #pragma unroll 1
++    for (int tile = 0; tile < 8; ++tile) {
++        const int codes = raw[32*tile + lane];
++        const int exponent = packed.exponent(4*tile + lane/8);
++        const int even = refined_rank(codes & 7, exponent);
++        const int odd = refined_rank((codes >> 4) & 7, exponent);
++        int lo = __reduce_min_sync(full, min(even, odd)) - 24;
++        int hi = __reduce_max_sync(full, max(even, odd));
++        while (hi - lo > 1) {
++            const int mid = (lo + hi) >> 1;
++            const int above = __reduce_add_sync(full, bit_count_above(even, mid) + bit_count_above(odd, mid));
++            if (above >= tile_bits) lo = mid;
++            else hi = mid;
++        }
++        int a = bit_count_above(even, hi), b = bit_count_above(odd, hi);
++        const int remaining = tile_bits - __reduce_add_sync(full, a+b);
++        const bool tie_a = a < 12 && even-2*a == hi, tie_b = b < 12 && odd-2*b == hi;
++        const unsigned earlier = (1u << lane) - 1;
++        const int prior_ties = __popc(__ballot_sync(full, tie_a) & earlier) + __popc(__ballot_sync(full, tie_b) & earlier);
++        a += tie_a && prior_ties < remaining;
++        b += tie_b && prior_ties + int(tie_a) < remaining;
++
++        int prefix = a+b;
++        #pragma unroll
++        for (int step = 1; step < 32; step *= 2) {
++            const int other = __shfl_up_sync(full, prefix, step);
++            if (lane >= step) prefix += other;
++        }
++        const int pos = tile*tile_bits + prefix - a - b;
++        // Floor-scale blocks can carry zero magnitude in every lane.
++        const unsigned occupied = __ballot_sync(full, (codes & 0x77) != 0);
++        const float scale = (occupied & (0xffu << (lane & 24))) ? __int_as_float(exponent << 23) : 0.f;
++        const auto pair = __floats2bfloat162_rn(
++            refined_value(codes & 15, scale, a, packed.field(pos, a)),
++            refined_value(codes >> 4, scale, b, packed.field(pos+a, b)));
++        const int offset = tile*ROWS*64 + row*64 + ((lane/4 ^ (row&7))*8) + 2*(lane%4);
++        *reinterpret_cast<__nv_bfloat162*>(nope + offset) = pair;
++    }
++}
++
++}
 diff --git a/csrc/params.h b/csrc/params.h
-index a887229..57f6954 100644
+index a887229..139a7a6 100644
 --- a/csrc/params.h
 +++ b/csrc/params.h
 @@ -39,7 +39,8 @@ using stream_t = aclrtStream;
@@ -492,33 +545,34 @@ index a887229..57f6954 100644
      V41_FP4,    // DeepSeek V4.1 (d_qk=512, fp4 e2m1, tile_size=16, e4m3 scales)
 -    FP8_576     // Unscaled fp8 e4m3, d_qk=576 ([NoPE 512 | RoPE 64], GLM-5); decode at h_q=64 only
 +    FP8_576,    // Unscaled fp8 e4m3, d_qk=576 ([NoPE 512 | RoPE 64], GLM-5); decode at h_q=64 only
-+    GLM_FP4_576 // GLM block-16 E2M1 NoPE, UE8M0 scales, and BF16 RoPE; decode at h_q=64 only
++    GLM_FP4_576 // GLM 512-byte block-16 E2M1 NoPE with refinement bits and BF16 RoPE; h_q=64
  };
 
  enum class SparseAttnFwdMode {
 diff --git a/flash_mla/__init__.py b/flash_mla/__init__.py
-index dae13f9..8e8dd5a 100644
+index dae13f9..df72186 100644
 --- a/flash_mla/__init__.py
 +++ b/flash_mla/__init__.py
 @@ -21,6 +21,7 @@ from . import fused_norm_rope_attn_rope_cast
  HAS_BF16_SPARSE_DECODE = True
  # ... and an unscaled fp8 e4m3 one (576 B per token, the same layout)
  HAS_FP8_576_SPARSE_DECODE = True
-+HAS_GLM_FP4_576_SPARSE_DECODE = True
++HAS_GLM_FP4_512_V_PREFIX_SPARSE_DECODE = True
 
  __all__ = [
      "get_mla_metadata",
 diff --git a/flash_mla/flash_mla_interface.py b/flash_mla/flash_mla_interface.py
-index 0504ed8..83abbbe 100644
+index 0504ed8..1ffd067 100644
 --- a/flash_mla/flash_mla_interface.py
 +++ b/flash_mla/flash_mla_interface.py
-@@ -165,7 +165,8 @@ def flash_mla_with_kvcache(
+@@ -165,7 +165,9 @@ def flash_mla_with_kvcache(
          k_cache is (num_blocks, page_block_size, 1, 576) bfloat16, [NoPE 512 | RoPE 64] per token, V being the NoPE part;
          q is (batch_size, seq_len_q, 64, 576); head_dim_v is 512; extra_k_cache, if given, has the same layout. attn_sink is not supported.
          The same layout as 576 bytes of unscaled float8_e4m3fn per token (k_cache dtype float8_e4m3fn, last dim 576) runs the same
 -        kernel, dequantizing the keys to bf16; q stays bf16.
-+        kernel, dequantizing the keys to bf16; q stays bf16. A block-16 FP4 cache uses 416 uint8 bytes
-+        per row (256 E2M1, 32 UE8M0, 128 BF16 RoPE). Pass is_fp8_kvcache=True with use_legacy=False.
++        kernel, dequantizing the keys to bf16; q stays bf16. A GLM block-16 FP4 cache uses 512 uint8 bytes per row,
++        with a 384-byte latent prefix (E2M1 codes, compact UE8M0 scales and tile64 refinement bits), followed by 64 BF16 RoPE values.
++        Physical slot 0 supplies a zero key and value and contributes to the softmax. Pass is_fp8_kvcache=True with use_legacy=False.
 
      For DeepSeek V4.1:
          head_dim should be 512 while head_dim_v should be 512.

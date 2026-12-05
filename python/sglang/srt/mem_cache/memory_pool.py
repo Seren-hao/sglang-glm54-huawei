@@ -5246,7 +5246,7 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
 
         if self.dsa_kv_cache_store_fp4:
-            # Packed latent and its block scales, without the BF16 RoPE tail.
+            # Nibbles, scales, refinement bits and header form a single V view.
             latent_bytes = self.kv_cache_dim - 2 * self.qk_rope_head_dim
             return self.kv_buffer[layer_id - self.start_layer][..., :latent_bytes]
         if self.store_dtype != self.dtype:

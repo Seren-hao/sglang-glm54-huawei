@@ -655,22 +655,7 @@ class TestGlmLoopAttention(CustomTestCase):
                     self.assertEqual(actual[-1].count_nonzero().item(), 0)
 
     def test_fp4_window_prefill_and_verify_match_dequantized_attention(self):
-        from sglang.srt.layers.quantization.kvfp4_tensor import (
-            FP4MXBlock16KVQuantizeUtil,
-        )
-
-        packed, dequantized = [], []
-        for kv in self.kv:
-            latent, scales = FP4MXBlock16KVQuantizeUtil.batched_quantize(
-                kv[..., :512].contiguous()
-            )
-            rope = kv[..., 512:].contiguous()
-            packed.append(
-                torch.cat((latent, scales[:, None], rope.view(torch.uint8)), -1)
-            )
-            decoded = FP4MXBlock16KVQuantizeUtil.batched_dequantize(latent, scales)
-            dequantized.append(torch.cat((decoded, rope), -1))
-
+        packed, dequantized = self._packed_fp4_banks()
         self.backend.dsa_kv_cache_store_fp4 = True
         self.backend.loop_fused_fp8_decode = True
         self.backend.loop_split_decode_workspace = SparseDecodeWorkspace()
@@ -720,31 +705,34 @@ class TestGlmLoopAttention(CustomTestCase):
                 )
             torch.testing.assert_close(actual, expected, atol=0.008, rtol=0.02)
 
-    def test_flashmla_fp4_verify_graph_matches_dense_reference(self):
+    def _packed_fp4_banks(self):
         from sglang.kernels.ops.kvcache.dsa_fp4 import gather_dsa_fp4, store_dsa_fp4
 
-        if self.backend.device_capability != (
-            10,
-            0,
-        ) or not dsa_loop._flashmla_has_sparse_decode(torch.uint8):
-            self.skipTest(
-                "requires B200 and the FlashMLA GLM block-16 FP4 decode kernel"
-            )
-        self.layer.tp_q_head_num = 64
-        self.layer.v_head_dim = 512
-        self.backend.dsa_kv_cache_store_fp4 = True
-        self.backend.loop_fused_fp4_decode = None
-        batch, q, slots, positions, owners = self._inputs(ForwardMode.TARGET_VERIFY, 64)
         packed = []
         dequantized = []
         for source in self.kv:
             rows = torch.zeros(
-                source.shape[0], 1, 416, device=self.device, dtype=torch.uint8
+                source.shape[0], 1, 512, device=self.device, dtype=torch.uint8
             )
             loc = torch.arange(source.shape[0], device=self.device)
             store_dsa_fp4(rows, loc, source[..., :512], source[..., 512:])
             packed.append(rows)
             dequantized.append(gather_dsa_fp4(rows, loc))
+        return packed, dequantized
+
+    def test_flashmla_fp4_verify_graph_matches_dense_reference(self):
+        if self.backend.device_capability != (
+            10,
+            0,
+        ) or not dsa_loop._flashmla_has_sparse_decode(torch.uint8):
+            self.skipTest("requires SM100 FlashMLA with 512-byte GLM KV support")
+
+        self.layer.tp_q_head_num = 64
+        self.layer.v_head_dim = 512
+        self.backend.dsa_kv_cache_store_fp4 = True
+        self.backend.loop_fused_fp4_decode = None
+        batch, q, slots, positions, owners = self._inputs(ForwardMode.TARGET_VERIFY, 64)
+        packed, dequantized = self._packed_fp4_banks()
 
         def call():
             return forward_split_decode(
@@ -1596,7 +1584,7 @@ class TestGlmLoopCompactKVDispatch(CustomTestCase):
     def test_fp4_single_bank_dispatch(self):
         from sglang.kernels.ops.attention import glm_loop_sparse_decode
 
-        kv = torch.empty((1, 1, 416), dtype=torch.uint8)
+        kv = torch.empty((1, 1, 512), dtype=torch.uint8)
         expanded = torch.empty((1, 1, 576), dtype=torch.bfloat16)
         layer = SimpleNamespace(
             layer_id=0, loop_prefix_layer_id=None, tp_q_head_num=64, v_head_dim=512
@@ -1610,6 +1598,11 @@ class TestGlmLoopCompactKVDispatch(CustomTestCase):
             loop_fused_fp8_decode=False,
         )
         for rows, override, single_split, fused in (
+            (1, None, True, False),
+            (1, True, True, True),
+            (2, None, True, True),
+            (6, None, True, False),
+            (6, True, True, True),
             (42, None, True, True),
             (42, True, True, True),
             (42, False, True, False),
@@ -1622,6 +1615,7 @@ class TestGlmLoopCompactKVDispatch(CustomTestCase):
             backend.loop_fused_fp4_decode = override
             with (
                 self.subTest(rows=rows, override=override, single_split=single_split),
+                envs.SGLANG_ENABLE_GLM_LOOP_FLASHMLA_FP4_DECODE.override(False),
                 envs.SGLANG_ENABLE_GLM_LOOP_COMPACT_KV_DECODE.override(True),
                 envs.SGLANG_OPT_GLM_LOOP_SINGLE_SPLIT_OUTPUT.override(single_split),
                 mock.patch.object(
@@ -1658,7 +1652,7 @@ class TestGlmLoopCompactKVDispatch(CustomTestCase):
     def test_flashmla_fp4_dispatch_guards(self):
         from sglang.kernels.ops.attention import glm_loop_sparse_decode
 
-        kv = torch.empty(64, 1, 416, dtype=torch.uint8)
+        kv = torch.empty(64, 1, 512, dtype=torch.uint8)
         layer = SimpleNamespace(
             layer_id=0, loop_prefix_layer_id=None, tp_q_head_num=64, v_head_dim=512
         )
@@ -1800,19 +1794,88 @@ class TestGlmLoopCompactKVDispatch(CustomTestCase):
     "the physical FP4 split decode targets SM100",
 )
 class TestGlmLoopPhysicalFp4SplitDecode(CustomTestCase):
+    def test_flashmla_reserved_slot_zero_matches_triton(self):
+        if not dsa_loop._flashmla_has_sparse_decode(torch.uint8):
+            self.skipTest("requires FlashMLA with the GLM FP4 V-prefix layout")
+
+        from sglang.kernels.ops.attention.flash_mla_interface import (
+            flash_mla_with_kvcache,
+            get_mla_metadata,
+        )
+        from sglang.kernels.ops.kvcache.dsa_fp4 import gather_dsa_fp4, store_dsa_fp4
+
+        q = torch.zeros(1, 64, 576, device="cuda", dtype=torch.bfloat16)
+        slots = torch.tensor([0, 1, -1, -1], device="cuda", dtype=torch.int32).repeat(
+            1, 16
+        )
+        loc = torch.ones(1, device="cuda", dtype=torch.int32)
+
+        def bank(value):
+            kv = torch.empty(2, 1, 512, device="cuda", dtype=torch.uint8)
+            row = torch.full_like(q[0, :1], value)
+            store_dsa_fp4(kv, loc, row[:, :512], row[:, 512:])
+            # Reserved slot zero can contain the same bytes as a valid row.
+            kv[0].copy_(kv[1])
+            return kv, gather_dsa_fp4(kv, loc)[0, 0, :512].float()
+
+        main, main_value = bank(1)
+        extra, extra_value = bank(4)
+        for dual in (False, True):
+            with self.subTest(dual=dual):
+                native, lse = flash_mla_with_kvcache(
+                    q.unsqueeze(1),
+                    main.unsqueeze(1),
+                    None,
+                    None,
+                    512,
+                    get_mla_metadata()[0],
+                    indices=slots.unsqueeze(1),
+                    extra_k_cache=extra.unsqueeze(1) if dual else None,
+                    extra_indices_in_kvcache=slots.unsqueeze(1) if dual else None,
+                    is_fp8_kvcache=True,
+                    use_legacy=False,
+                )
+                triton_out = sparse_mla_decode(
+                    q=q,
+                    num_heads=64,
+                    kv_a=main,
+                    idx_a=slots,
+                    kv_b=extra if dual else None,
+                    idx_b=slots if dual else None,
+                    sm_scale=576**-0.5,
+                    d_v=512,
+                    workspace=SparseDecodeWorkspace(),
+                )
+                # Zero queries give every nonnegative index equal softmax weight.
+                expected = (main_value + extra_value) / 4 if dual else main_value / 2
+                expected = expected.to(torch.bfloat16).expand_as(triton_out)
+                torch.testing.assert_close(triton_out, expected, rtol=0, atol=0)
+                torch.testing.assert_close(
+                    native.squeeze(1), triton_out, rtol=0, atol=0
+                )
+                torch.testing.assert_close(
+                    lse, torch.full_like(lse, math.log(64 if dual else 32))
+                )
+
     def test_matches_gather_then_compact_decode(self):
+        from sglang.kernels.ops.kvcache.dsa_fp4 import store_dsa_fp4
+
         gen = torch.Generator(device="cuda").manual_seed(32)
 
-        # Give each group its own exponent and vary it across physical rows.
-        # Smaller and larger nibbles in each byte exercise both FP4 code paths.
         def bank(slots, padding):
             storage = torch.empty(
-                (slots, 1, 416 + 2 * padding), device="cuda", dtype=torch.uint8
+                (slots, 1, 512 + 2 * padding), device="cuda", dtype=torch.uint8
             )
-            kv = storage[..., padding : padding + 416]
-            kv[..., :256].random_(0, 256, generator=gen)
-            kv[..., 256:288].random_(122, 128, generator=gen)
-            kv[..., 288:].view(torch.bfloat16).normal_(generator=gen)
+            kv = storage[..., padding : padding + 512]
+            rows = torch.arange(slots, device="cuda")
+            data = torch.randn(
+                slots, 576, dtype=torch.bfloat16, device="cuda", generator=gen
+            )
+            # Alternate rows with different block exponent spans.
+            span = 1 << (rows % 4 + 1)
+            exp = -(torch.arange(32, device="cuda") % span[:, None])
+            data[:, :512].view(slots, 32, 16).mul_(torch.exp2(exp.float())[:, :, None])
+            store_dsa_fp4(kv, rows, data[:, :512], data[:, 512:])
             return kv
 
         physical_a, physical_b = bank(4097, 0), bank(2887, 2)
@@ -1903,10 +1966,10 @@ class TestGlmLoopPhysicalFp4SplitDecode(CustomTestCase):
                 # Replay at fixed addresses with changing query, slots, and physical cache data.
                 q.mul_(0.5)
                 ia.copy_(ia.roll(17, dims=-1))
-                physical_a[..., 288:].view(torch.bfloat16).neg_()
+                physical_a[..., 384:].view(torch.bfloat16).neg_()
                 if dual:
                     ib.copy_(ib.roll(5, dims=-1))
-                    physical_b[..., 256:288].random_(122, 128, generator=gen)
+                    physical_b[..., :256].bitwise_xor_(0x88)
                     valid.fill_(True)
                     valid[0] = False
                 graph.replay()

@@ -853,17 +853,21 @@ class TestEagleConfigurator(CustomTestCase):
         mr.spec_aux_config.eagle_draft_num_layers = 1
         mr.spec_aux_config.draft_model_config = None
 
-        for draft_dtype, draft_bytes in ((None, 416), ("bf16", 1152)):
+        for draft_dtype, draft_bytes in (
+            (None, 512),
+            ("fp8_e4m3", 656),
+            ("bf16", 1152),
+        ):
             with (
                 self.subTest(draft_dtype=draft_dtype),
                 get_spec().override(speculative_draft_kv_cache_dtype=draft_dtype),
             ):
                 cfg = create_memory_pool_configurator(mr)
-                self.assertEqual(cfg._full_per_token, 416)
-                self.assertEqual(cfg._swa_per_token, 416)
+                self.assertEqual(cfg._full_per_token, 512)
+                self.assertEqual(cfg._swa_per_token, 512)
                 # Full target and draft own an additional 132-byte index key each.
-                self.assertEqual(cfg._full_cell_bytes(), 416 + 132 + draft_bytes + 132)
-                self.assertEqual(cfg._swa_cell_bytes(), 416)
+                self.assertEqual(cfg._full_cell_bytes(), 512 + 132 + draft_bytes + 132)
+                self.assertEqual(cfg._swa_cell_bytes(), 512)
 
         # NextN itself has a plain DSA pool with one full layer.
         mr.is_hybrid_swa = False
@@ -873,7 +877,7 @@ class TestEagleConfigurator(CustomTestCase):
             "sglang.srt.model_executor.pool_configurator.is_float4_e2m1fn_x2",
             return_value=True,
         ):
-            self.assertEqual(create_memory_pool_configurator(mr)._cell_size, 416 + 132)
+            self.assertEqual(create_memory_pool_configurator(mr)._cell_size, 512 + 132)
 
     def test_eagle_does_not_exceed_budget(self):
         """Total memory (target + draft KV cache) must not exceed available."""

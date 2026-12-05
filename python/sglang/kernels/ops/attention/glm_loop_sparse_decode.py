@@ -11,8 +11,8 @@ Shapes (last dim contiguous):
           or [rows, >= H, 512] with its RoPE part in q_rope [rows, >= H, 64]
   kv_*:   [slots, 1, 576] bf16 or fp8 e4m3 at unit scale, V is the first 512 dims of a
           row; fp8 rows widen to bf16 exactly, so the query and the softmax weights stay
-          bf16 either way. A packed DSA FP4 bank is uint8 [slots, 1, 416] with
-          a 256-byte E2M1 latent, 32 UE8M0 scales, and 64 BF16 RoPE values
+          bf16 either way. Packed DSA FP4 uses 512-byte rows with refined E2M1
+          latent values, block-16 UE8M0 scales, and 64 BF16 RoPE values
   idx_*:  [rows, topk_*] int32 physical slots, -1 masked
   out:    [rows, H, 512] bf16
 
@@ -31,6 +31,11 @@ import triton.language as tl
 from sglang.kernels.ops.attention.glm_loop_fp8_sparse_decode import (
     fp8_sparse_decode_supported,
     sparse_mla_decode_fp8,
+)
+from sglang.kernels.ops.kvcache.dsa_fp4 import (
+    DSA_FP4_ROPE_OFFSET,
+    DSA_FP4_ROW_BYTES,
+    load_dsa_fp4_tiles,
 )
 
 _LOG2E = 1.4426950408889634
@@ -82,38 +87,12 @@ def _decode_config(rows: int, num_heads: int, device=None):
 @triton.jit
 def _load_dsa_fp4_latent(base, valid, group: tl.constexpr):
     """Load 128 latent columns from the packed DSA row as a BF16 dot operand."""
-    byte = tl.arange(0, _G // 2)
-    packed = tl.load(
-        base + group * (_G // 2) + byte[None, :], mask=valid[:, None], other=0
-    )
-    # Each FP4 pair widens exactly to two IEEE half values on Blackwell.
-    half2 = tl.inline_asm_elementwise(
-        asm="""{
-            .reg .b8 b0, b1, b2, b3;
-            mov.b32 {b0, b1, b2, b3}, $4;
-            cvt.rn.f16x2.e2m1x2 $0, b0;
-            cvt.rn.f16x2.e2m1x2 $1, b1;
-            cvt.rn.f16x2.e2m1x2 $2, b2;
-            cvt.rn.f16x2.e2m1x2 $3, b3;
-        }""",
-        constraints="=r,=r,=r,=r,r",
-        args=[packed],
-        dtype=tl.uint32,
-        is_pure=True,
-        pack=4,
-    )
-    exponent = tl.load(
-        base + 256 + group * (_G // 16) + (byte // 8)[None, :],
-        mask=valid[:, None],
-        other=0,
-    )
-    scale = (exponent.to(tl.uint32) << 23).to(tl.float32, bitcast=True)
-    even = half2.to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
-    odd = (half2 >> 16).to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
-    # Widen before scaling: UE8M0 covers exponents outside the FP16 range.
-    values = tl.interleave(
-        (even * scale).to(tl.bfloat16), (odd * scale).to(tl.bfloat16)
-    )
+    n: tl.constexpr = base.shape[0]
+    rows = tl.broadcast_to(base, (n, 2)).reshape((2 * n,))
+    tiles = 2 * group + tl.arange(0, 2)[None, :]
+    tiles = tl.broadcast_to(tiles, (n, 2)).reshape((2 * n,))
+    mask = tl.broadcast_to(valid[:, None], (n, 2)).reshape((2 * n,))
+    values = load_dsa_fp4_tiles(rows, tiles, mask).reshape((n, _G))
     # Keep the BF16 attention kernel's MMA K packing and accumulation order.
     # Without this barrier Triton traces the operand back to the FP4 byte load.
     return tl.inline_asm_elementwise(
@@ -211,12 +190,15 @@ def _split_kernel(
             slot = t * keys_per_query + key
         kv_base = kv_ptr + tl.where(valid, slot, 0).to(tl.int64)[:, None] * stride_k
         if DSA_FP4:
-            kv0 = _load_dsa_fp4_latent(kv_base, valid, 0)
-            kv1 = _load_dsa_fp4_latent(kv_base, valid, 1)
-            kv2 = _load_dsa_fp4_latent(kv_base, valid, 2)
-            kv3 = _load_dsa_fp4_latent(kv_base, valid, 3)
-            rope_base = (kv_base + 288).to(tl.pointer_type(tl.bfloat16))
-            kv_tail = tl.load(rope_base + dt[None, :], mask=valid[:, None], other=0.0)
+            readable = slot > 0
+            kv0 = _load_dsa_fp4_latent(kv_base, readable, 0)
+            kv1 = _load_dsa_fp4_latent(kv_base, readable, 1)
+            kv2 = _load_dsa_fp4_latent(kv_base, readable, 2)
+            kv3 = _load_dsa_fp4_latent(kv_base, readable, 3)
+            rope_base = (kv_base + DSA_FP4_ROPE_OFFSET).to(tl.pointer_type(tl.bfloat16))
+            kv_tail = tl.load(
+                rope_base + dt[None, :], mask=readable[:, None], other=0.0
+            )
         else:
             kv0 = tl.load(kv_base + g[None, :], mask=valid[:, None], other=0.0)
             kv1 = tl.load(kv_base + (_G + g)[None, :], mask=valid[:, None], other=0.0)
@@ -411,7 +393,7 @@ def sparse_mla_decode(
     assert kv_b is None or kv_b.dtype == kv_a.dtype
     d_tail = q_rope.shape[-1]
     assert d_v == 512 and d_tail == 64
-    kv_width = 416 if dsa_fp4 else d_v + d_tail
+    kv_width = DSA_FP4_ROW_BYTES if dsa_fp4 else d_v + d_tail
     assert kv_a.shape[-1] == kv_width
     assert kv_b is None or kv_b.shape[-1] == kv_width
     assert idx_a.dtype == torch.int32 and idx_a.stride(-1) == 1
