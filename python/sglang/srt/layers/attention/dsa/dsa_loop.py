@@ -66,7 +66,7 @@ SM90_PACKED_FP8_DUAL_BANK_MAX_ROWS = 128
 TRTLLM_SPLIT_DECODE_MAX_ROWS = 16
 # FlashMLA's tcgen05 sparse decode on a bf16 or unscaled fp8 cache runs exactly this many
 # heads; under DP attention a rank holds them all. It splits the KV itself, so it takes any
-# row count from FLASHMLA_DECODE_MIN_ROWS on. Measured on VR at 64 heads, Top-K 2048 +
+# row count from FLASHMLA_DECODE_MIN_ROWS on. Measured on SM107 at 64 heads, Top-K 2048 +
 # window 128, dual bank: bf16 / split-K Triton 1.05 at 8 rows, 1.00 at 10, 0.88 at 12, 0.75
 # at 16, 0.52 at 32, 0.40 at 64, 0.30 at 256; fp8 / fused fp8 1.02 at 8, 0.61 at 12, 0.65 at
 # 16, 0.44 at 32; below that its ~17.5 us floor loses.
@@ -349,7 +349,7 @@ FUSED_H64_SPLITS = (
     (224, 2, 128, 2),
     (256, 1, 128, 2),
 )
-# VR (212 SMs; one wave holds 8 clusters of 16, 16 of 9, 20 of 8, 24 of 7, 28 of 6, 32 of 5), the
+# SM107 (212 SMs; one wave holds 8 clusters of 16, 16 of 9, 20 of 8, 24 of 7, 28 of 6, 32 of 5), the
 # fastest measured at Top-K 2048 + window 128. 128-key tiles win where they halve a CTA's
 # tile count (9 CTAs: 4 -> 2 tiles); a 16-CTA share is 3 tiles, and runs faster in a 3-stage
 # ring. From 17 rows 7 CTAs beat 8.

@@ -217,7 +217,7 @@ costs KV capacity (2.06 million device tokens per rank against 2.12 million).
 Set `SGLANG_OPT_TRTLLM_MOE_BLOCK_FP8_AS_MXFP8=0` to keep the FP8 weights, or
 `=1` to convert a plain-TP MoE as well;
 `--moe-runner-backend flashinfer_trtllm_mxfp8_decode` converts it by default and
-its decode kernels read the MXFP8 experts in place, which on eight VR GPUs with TP8
+its decode kernels read the MXFP8 experts in place, which on eight SM107 GPUs with TP8
 and FP8 KV takes 32768 and 131072-token prompts' time to first token down by 9-10%
 with the decode step unchanged. Measured on the DEP8 configuration
 above, with 32768-token prompts and one output token for prefill and 1000-token

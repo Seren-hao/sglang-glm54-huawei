@@ -265,7 +265,7 @@ def test_fp8_block_gemv_push_prepushed(rows, fp8_quant):
     bit-identical, round after round on the plane."""
     coord, comm = _init()
     ws = coord.world_size
-    k = 64 // ws * 256  # GLM-5.5 o_proj input per rank
+    k = 64 // ws * 256  # GLM LoopLM o_proj input per rank
     assert fg.can_use_fp8_block_gemv(rows, 6144, k)
     w, sf = _gemv_weights(6144, k)
     g = torch.Generator(device="cuda").manual_seed(100 + coord.rank)

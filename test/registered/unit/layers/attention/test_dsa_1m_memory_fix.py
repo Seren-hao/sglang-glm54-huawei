@@ -547,6 +547,9 @@ def _make_stub_dsa_backend(
     backend.max_kv_len = context_len
     backend.experimental_kpool_metadata_fusion = False
     backend.draft_decode_len = 0
+    backend.topk = 1
+    backend._is_draft_worker = False
+    backend._skip_prefill = False
     return backend
 
 

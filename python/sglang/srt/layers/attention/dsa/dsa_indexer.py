@@ -168,7 +168,7 @@ if _use_aiter and not _use_aiter_preshuffle:
         "(needs Triton>=3.5.0 or AITER_ENABLE_AOT_GLUON_PA_MQA_LOGITS=1); "
         "falling back to legacy page_size=1 / KVBlockSize=1 path."
     )
-# (N, K) of the merged wk_weights_proj measured on VR (GLM-5: 128 + 32 heads, 6144).
+# (N, K) of the merged wk_weights_proj measured on SM107 (GLM-5: 128 + 32 heads, 6144).
 _WK_WEIGHTS_TINY_GEMM_SHAPES = ((160, 6144),)
 _WK_WEIGHTS_TINY_GEMM_MAX_M = 256
 

@@ -202,7 +202,7 @@ _PUSH_AR_MAX_ROWS = 28
 _PUSH_AR_MULTINODE_MAX_ROWS = 64
 _PUSH_AR_MAX_FINALIZE_ROWS = 64
 _FP8_INPUT_MIN_ROWS = 8
-# SMs the decode shared expert runs on beside MegaMoE (VR DEP8).
+# SMs the decode shared expert runs on beside MegaMoE (SM107 DEP8).
 _MEGA_MOE_SHARED_EXPERT_SMS = 16
 _PUSH_AR_MULTINODE_TWO_SHOT_MIN_ROWS = 32
 

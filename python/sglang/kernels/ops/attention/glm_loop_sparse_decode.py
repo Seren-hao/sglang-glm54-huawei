@@ -68,7 +68,7 @@ _DECODE_CONFIGS = {
 
 
 def _sm107_decode_config(rows: int, num_heads: int):
-    """Vera Rubin (212 SMs), measured at 8 / 16 / 32 / 64 local heads and 2..64 rows.
+    """SM107 (212 SMs), measured at 8 / 16 / 32 / 64 local heads and 2..64 rows.
 
     Four warps win at every shape. The head block follows the local head count, except
     that 32 heads below 4 rows fill too few programs with a 32-head block; 8-head blocks

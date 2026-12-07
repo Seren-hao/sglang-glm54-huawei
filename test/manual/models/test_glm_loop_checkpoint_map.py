@@ -8,7 +8,7 @@ storage). This reads only ``model.safetensors.index.json`` and ``config.json``
 
 Run:
     GLM_LOOP_CKPT=/path/to/GLM-5-checkpoint \
-        python test/manual/test_glm_loop_checkpoint_map.py
+        python test/manual/models/test_glm_loop_checkpoint_map.py
 """
 
 import json
@@ -18,10 +18,9 @@ import sys
 import unittest
 from collections import Counter
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../../python"))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../../../python"))
 
-DEFAULT_CKPT = "/opensource/yuxuan/GLM-5-1028-Provider"
-CKPT = os.environ.get("GLM_LOOP_CKPT", DEFAULT_CKPT)
+CKPT = os.environ.get("GLM_LOOP_CKPT", "")
 LAYER_RE = re.compile(r"^model\.layers\.(\d+)\.")
 
 
@@ -31,8 +30,8 @@ def _read_json(name):
 
 
 @unittest.skipUnless(
-    os.path.isfile(os.path.join(CKPT, "model.safetensors.index.json")),
-    f"no GLM LoopLM checkpoint at {CKPT}; set GLM_LOOP_CKPT",
+    bool(CKPT) and os.path.isfile(os.path.join(CKPT, "model.safetensors.index.json")),
+    "set GLM_LOOP_CKPT to a local GLM LoopLM checkpoint directory",
 )
 class TestGlmLoopCheckpointMap(unittest.TestCase):
     @classmethod

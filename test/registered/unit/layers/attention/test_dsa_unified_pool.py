@@ -253,7 +253,12 @@ class TestLatentWrites(CustomTestCase):
             out_cache_loc=loc,
             out_cache_loc_is_physical=physical,
         )
-        layer = SimpleNamespace(layer_id=0, is_cross_attention=False)
+        layer = SimpleNamespace(
+            layer_id=0,
+            is_cross_attention=False,
+            loop_padded_query=False,
+            loop_prefix_layer_id=None,
+        )
         with self.assertRaises(_Written):
             getattr(backend, forward)(
                 q=torch.zeros(3, 8),

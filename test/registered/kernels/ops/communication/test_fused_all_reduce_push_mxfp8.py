@@ -15,7 +15,6 @@ from sglang.srt.distributed.comm_cleanup import register_comm_cleanup
 from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
     CustomAllReduceV2,
 )
-from sglang.srt.layers.quantization.fp8_utils import flashinfer_mxfp8_quantize
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.utils import multigpu_pytest_main
@@ -80,6 +79,8 @@ def test_all_reduce_residual_norm_mxfp8_bit_exact(num_tokens: int, two_shot: boo
         two_shot=two_shot,
         residual_out=torch.empty_like(residual),
     )
+    from sglang.srt.layers.quantization.fp8_utils import flashinfer_mxfp8_quantize
+
     q_ref, s_ref = flashinfer_mxfp8_quantize(out_ref, True)
     s_ref_u8 = s_ref.view(torch.uint8).reshape(-1)
 

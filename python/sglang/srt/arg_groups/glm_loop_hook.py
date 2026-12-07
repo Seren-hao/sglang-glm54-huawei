@@ -229,7 +229,8 @@ def _validate_packed_kv(cfg, reject, *, allow_prefill_cp: bool = False) -> None:
     for flag, value, requirement in (
         (
             "--enable-prefill-cp",
-            cfg.enable_prefill_cp and not (allow_prefill_cp and cfg.cp_strategy == "interleave"),
+            cfg.enable_prefill_cp
+            and not (allow_prefill_cp and cfg.cp_strategy == "interleave"),
             "a CP rank's ragged rows are not the batch's, which the "
             "dequantized banks index",
         ),

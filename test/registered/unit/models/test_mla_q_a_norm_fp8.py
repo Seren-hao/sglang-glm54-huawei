@@ -18,11 +18,13 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 _q_a_norm = forward_mla.DeepseekMLAForwardMixin._q_a_norm
 
 
-def _attn(min_rows=8):
+def _attn(min_rows=8, mxfp8=False):
     plain = torch.zeros(1)
     return (
         SimpleNamespace(
-            q_a_norm_fp8_min_rows=min_rows, q_a_layernorm=Mock(return_value=plain)
+            q_a_norm_fp8_min_rows=min_rows,
+            q_a_norm_mxfp8=mxfp8,
+            q_a_layernorm=Mock(return_value=plain),
         ),
         plain,
     )
