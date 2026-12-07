@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING, Dict, Optional
 
 import torch
 
+from sglang.kernels.ops._cuda_arch_guard import SM100_SM103_CAPABILITIES
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_prefill_cuda_graph import (
     _is_in_piecewise_or_breakable_cuda_graph,
@@ -846,7 +847,7 @@ def forward_split_decode(
         and kv_a.dtype == torch.uint8
         and backend.loop_fused_fp4_decode is not False
         and envs.SGLANG_ENABLE_GLM_LOOP_FLASHMLA_FP4_DECODE.get()
-        and backend.device_capability == (10, 0)
+        and _is_sm100_or_sm103_backend(backend)
         # One EAGLE request verifies six rows; smaller ordinary decodes use split-K.
         and (num_rows == 6 or num_rows >= FLASHMLA_DECODE_MIN_ROWS)
         and _flashmla_decode_supported(backend, layer, kv_a.dtype)
@@ -923,7 +924,7 @@ def forward_split_decode(
     if physical_indices and not fused_fp4:
         compact_override = envs.SGLANG_ENABLE_GLM_LOOP_COMPACT_KV_DECODE.get()
         compact_kv = (
-            backend.device_capability == (10, 0) and layer.tp_q_head_num == 64
+            _is_sm100_or_sm103_backend(backend) and layer.tp_q_head_num == 64
             if compact_override is None
             else compact_override
         )
@@ -934,14 +935,14 @@ def forward_split_decode(
     direct_output = (
         single_split_output
         and (fused_fp4 or (compact_kv and num_rows == 48))
-        and backend.device_capability == (10, 0)
+        and _is_sm100_or_sm103_backend(backend)
         and layer.tp_q_head_num == 64
     )
     if direct_output:
         from sglang.srt.utils.log_utils import print_info_once
 
         print_info_once(
-            "GLM LoopLM SM100 single-split verify writes BF16 output directly."
+            "GLM LoopLM SM100/SM103 single-split verify writes BF16 output directly."
         )
     return sparse_mla_decode(
         q=q,
@@ -963,6 +964,14 @@ def forward_split_decode(
         compact_kv=compact_kv,
         enable_single_split_output=direct_output,
         packed_fp8=in_place_packed_fp8,
+    )
+
+
+def _is_sm100_or_sm103_backend(backend) -> bool:
+    return (
+        getattr(torch.version, "hip", None) is None
+        and bool(getattr(backend, "device_is_cuda", True))
+        and getattr(backend, "device_capability", None) in SM100_SM103_CAPABILITIES
     )
 
 

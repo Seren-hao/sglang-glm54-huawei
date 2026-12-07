@@ -1182,5 +1182,158 @@ def test_mxfp8_quantize_swizzled_jit_guard_reflects_device_switch(monkeypatch):
         assert family_mod.target_name == "10.0f"
 
 
+@pytest.mark.parametrize(
+    ("cap", "is_hip", "has_cuda", "expected"),
+    [
+        ((10, 0), False, True, True),
+        ((10, 3), False, True, True),
+        ((9, 0), False, True, False),
+        ((10, 7), False, True, False),
+        ((12, 0), False, True, False),
+        ((10, 3), True, True, False),
+        ((10, 0), False, False, False),
+        ((10, 3), False, False, False),
+    ],
+)
+def test_dsa_fp4_sm100_sm103_arch_guard(monkeypatch, cap, is_hip, has_cuda, expected):
+    """dsa_fp4 CUDA JIT gather and dsa_loop SM100/SM103 helper accept only CUDA
+    SM100 and SM103, rejecting SM90, SM107, SM120, ROCm, and non-CUDA."""
+    from sglang.kernels.jit.utils.arch import CompileArch
+    from sglang.kernels.ops._cuda_arch_guard import (
+        SM100_SM103_CAPABILITIES,
+        is_cuda_sm_in,
+    )
+    from sglang.kernels.ops.kvcache import dsa_fp4
+    from sglang.srt.layers.attention.dsa import dsa_loop
+
+    monkeypatch.setattr(torch.version, "cuda", "13.0" if has_cuda else None)
+    monkeypatch.setattr(torch.version, "hip", "6.2" if is_hip else None, raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: has_cuda)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: cap)
+    monkeypatch.setattr(
+        dsa_fp4,
+        "resolve_compile_arch",
+        lambda policy=None, kernel_name="": CompileArch(10, 0, "f"),
+    )
+
+    assert is_cuda_sm_in(SM100_SM103_CAPABILITIES, torch.device("cuda:0")) is expected
+
+    backend = SimpleNamespace(device_capability=cap, device_is_cuda=has_cuda)
+    assert dsa_loop._is_sm100_or_sm103_backend(backend) is expected
+
+    # Verify gather_dsa_fp4 dispatches to CUDA JIT module iff expected is True.
+    called = {"cuda": 0, "triton": 0}
+    fake_cache = SimpleNamespace(
+        dtype=torch.uint8,
+        shape=(16, 1, dsa_fp4.DSA_FP4_ROW_BYTES),
+        device=torch.device("cuda:0"),
+        stride=lambda d: 512 if d == 0 else 1,
+        storage_offset=lambda: 0,
+        is_contiguous=lambda: True,
+        data_ptr=lambda: 64,
+    )
+    fake_slots = SimpleNamespace(
+        ndim=1,
+        dtype=torch.int32,
+        device=torch.device("cuda:0"),
+        numel=lambda: 8192,
+        stride=lambda d: 1,
+    )
+    monkeypatch.setattr(
+        torch,
+        "empty",
+        lambda shape, dtype=None, device=None: SimpleNamespace(shape=shape),
+    )
+    monkeypatch.setattr(
+        dsa_fp4,
+        "_cuda_gather_module",
+        lambda: SimpleNamespace(
+            gather_slots=lambda c, s, o: called.__setitem__("cuda", called["cuda"] + 1)
+        ),
+    )
+    monkeypatch.setattr(
+        dsa_fp4,
+        "_gather_kernel",
+        {
+            (1024, 8): lambda *a, **kw: called.__setitem__(
+                "triton", called["triton"] + 1
+            )
+        },
+    )
+
+    dsa_fp4.gather_dsa_fp4(fake_cache, fake_slots)
+    assert called["cuda"] == (1 if expected else 0)
+    assert called["triton"] == (0 if expected else 1)
+
+
+def test_dsa_fp4_arch_guard_heterogeneous_device_switch(monkeypatch):
+    """Per-device capability and compile-arch compatibility checks prevent
+    launching an incompatible JIT cubin across heterogeneous GPUs."""
+    from sglang.kernels.jit.utils.arch import CompileArch
+    from sglang.kernels.ops._cuda_arch_guard import (
+        SM100_SM103_CAPABILITIES,
+        is_cuda_sm_in,
+    )
+    from sglang.kernels.ops.kvcache import dsa_fp4
+    from sglang.srt.layers.attention.dsa import dsa_loop
+
+    caps = {0: (10, 3), 1: (9, 0), 2: (12, 0), 3: (10, 7), 4: (10, 0)}
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_capability",
+        lambda device=None: caps[
+            device.index if isinstance(device, torch.device) else (device or 0)
+        ],
+    )
+
+    assert is_cuda_sm_in(SM100_SM103_CAPABILITIES, torch.device("cuda:0")) is True
+    assert is_cuda_sm_in(SM100_SM103_CAPABILITIES, torch.device("cuda:1")) is False
+    assert is_cuda_sm_in(SM100_SM103_CAPABILITIES, torch.device("cuda:2")) is False
+    assert is_cuda_sm_in(SM100_SM103_CAPABILITIES, torch.device("cuda:3")) is False
+    assert is_cuda_sm_in(SM100_SM103_CAPABILITIES, torch.device("cpu")) is False
+
+    # Family target sm_100f serves both SM100 (cuda:4) and SM103 (cuda:0).
+    monkeypatch.setattr(
+        dsa_fp4,
+        "resolve_compile_arch",
+        lambda policy=None, kernel_name="": CompileArch(10, 0, "f"),
+    )
+    assert dsa_fp4._can_use_cuda_gather(torch.device("cuda:0")) is True
+    assert dsa_fp4._can_use_cuda_gather(torch.device("cuda:4")) is True
+    assert dsa_fp4._can_use_cuda_gather(torch.device("cuda:1")) is False
+
+    # Arch-specific sm_100a (e.g. CUDA < 12.9) must reject SM103 and accept SM100.
+    monkeypatch.setattr(
+        dsa_fp4,
+        "resolve_compile_arch",
+        lambda policy=None, kernel_name="": CompileArch(10, 0, "a"),
+    )
+    assert dsa_fp4._can_use_cuda_gather(torch.device("cuda:4")) is True
+    assert dsa_fp4._can_use_cuda_gather(torch.device("cuda:0")) is False
+
+    # Wrong-device compile target (sm_90a) must reject SM103 rather than launch.
+    monkeypatch.setattr(
+        dsa_fp4,
+        "resolve_compile_arch",
+        lambda policy=None, kernel_name="": CompileArch(9, 0, "a"),
+    )
+    assert dsa_fp4._can_use_cuda_gather(torch.device("cuda:0")) is False
+
+    # Backend helper returns strict bool on stub/partial backends.
+    assert (
+        dsa_loop._is_sm100_or_sm103_backend(
+            SimpleNamespace(device_capability=(10, 3), device_is_cuda=None)
+        )
+        is False
+    )
+    assert (
+        dsa_loop._is_sm100_or_sm103_backend(SimpleNamespace(device_is_cuda=True))
+        is False
+    )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

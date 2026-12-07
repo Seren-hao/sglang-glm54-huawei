@@ -8,6 +8,7 @@ from unittest import mock
 
 import torch
 
+from sglang.kernels.ops._cuda_arch_guard import SM100_SM103_CAPABILITIES, is_cuda_sm_in
 from sglang.kernels.ops.attention.dsa.dequant_k_cache import dequantize_k_cache
 from sglang.kernels.ops.attention.glm_loop_sparse_decode import (
     SparseDecodeWorkspace,
@@ -721,11 +722,10 @@ class TestGlmLoopAttention(CustomTestCase):
         return packed, dequantized
 
     def test_flashmla_fp4_verify_graph_matches_dense_reference(self):
-        if self.backend.device_capability != (
-            10,
-            0,
+        if not is_cuda_sm_in(
+            SM100_SM103_CAPABILITIES, self.device
         ) or not dsa_loop._flashmla_has_sparse_decode(torch.uint8):
-            self.skipTest("requires SM100 FlashMLA with 512-byte GLM KV support")
+            self.skipTest("requires SM100/SM103 FlashMLA with 512-byte GLM KV support")
 
         self.layer.tp_q_head_num = 64
         self.layer.v_head_dim = 512
@@ -872,7 +872,9 @@ class TestGlmLoopAttention(CustomTestCase):
                 self.layer.loop_prefix_layer_id = prefix_layer
                 expected = run(False)
                 actual = run(
-                    None if self.backend.device_capability == (10, 0) else True
+                    None
+                    if self.backend.device_capability in SM100_SM103_CAPABILITIES
+                    else True
                 )
                 torch.testing.assert_close(
                     actual.view(torch.int16), expected.view(torch.int16)
@@ -1666,11 +1668,15 @@ class TestGlmLoopCompactKVDispatch(CustomTestCase):
         # Each invocation is a real dispatch, with only the GPU kernels replaced.
         for enabled, marker, fused, sm, rows, index_offset, expected in (
             (True, True, None, (10, 0), 48, 0, True),
+            (True, True, None, (10, 3), 48, 0, True),
             (False, True, None, (10, 0), 48, 0, False),
             (True, False, None, (10, 0), 48, 0, False),
             (True, True, False, (10, 0), 48, 0, False),
-            (True, True, None, (10, 3), 48, 0, False),
+            (True, True, None, (9, 0), 48, 0, False),
+            (True, True, None, (10, 7), 48, 0, False),
+            (True, True, None, (12, 0), 48, 0, False),
             (True, True, None, (10, 0), 6, 0, True),
+            (True, True, None, (10, 3), 6, 0, True),
             (True, True, None, (10, 0), 1, 0, False),
             (True, True, None, (10, 0), 48, 1, False),
         ):
@@ -1725,8 +1731,10 @@ class TestGlmLoopCompactKVDispatch(CustomTestCase):
         cases = (
             ((10, 0), 64, None, "contiguous", True),
             ((10, 0), 64, False, "contiguous", False),
-            ((10, 3), 64, None, "contiguous", False),
-            ((10, 3), 64, True, "contiguous", True),
+            ((10, 3), 64, None, "contiguous", True),
+            ((10, 3), 64, False, "contiguous", False),
+            ((10, 7), 64, None, "contiguous", False),
+            ((12, 0), 64, None, "contiguous", False),
             ((9, 0), 64, True, "contiguous", False),
             ((10, 0), 16, None, "contiguous", False),
             ((10, 0), 16, True, "contiguous", True),
@@ -1790,8 +1798,8 @@ class TestGlmLoopCompactKVDispatch(CustomTestCase):
 
 
 @unittest.skipUnless(
-    torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 0),
-    "the physical FP4 split decode targets SM100",
+    is_cuda_sm_in(SM100_SM103_CAPABILITIES),
+    "the physical FP4 split decode targets SM100/SM103",
 )
 class TestGlmLoopPhysicalFp4SplitDecode(CustomTestCase):
     def test_fp4_expansion_matches_direct_flashmla_on_graph_replay(self):
@@ -2010,7 +2018,7 @@ class TestGlmLoopPhysicalFp4SplitDecode(CustomTestCase):
 
                 expected = launch(True, old_ws)
                 check(launch(False, new_ws), expected)
-                if direct and torch.cuda.get_device_capability() == (10, 0):
+                if direct and is_cuda_sm_in(SM100_SM103_CAPABILITIES):
                     self.assertEqual(old_ws.acc is None, rows == 48)
                     self.assertIsNone(new_ws.acc)
 

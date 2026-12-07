@@ -7,6 +7,8 @@ from typing import Optional
 
 import torch
 
+SM100_SM103_CAPABILITIES: tuple[tuple[int, int], ...] = ((10, 0), (10, 3))
+
 
 def cuda_device_capability(
     device: torch.device | int | None = None,

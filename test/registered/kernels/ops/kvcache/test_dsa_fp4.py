@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from sglang.kernels.ops._cuda_arch_guard import SM100_SM103_CAPABILITIES, is_cuda_sm_in
 from sglang.kernels.ops.kvcache.dsa_fp4 import gather_dsa_fp4, store_dsa_fp4
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -149,8 +150,8 @@ def test_scatter_gather_graph():
 
 @pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
 def test_large_gather_replays_strided_indices(index_dtype):
-    if torch.cuda.get_device_capability() != (10, 0):
-        pytest.skip("the large CUDA gather targets SM100")
+    if not is_cuda_sm_in(SM100_SM103_CAPABILITIES):
+        pytest.skip("the large CUDA gather targets SM100/SM103")
     from sglang.kernels.ops.kvcache.dsa_fp4 import _cuda_gather_module
 
     assert _cuda_gather_module() is not None

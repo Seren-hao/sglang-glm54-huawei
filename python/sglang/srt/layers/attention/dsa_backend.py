@@ -36,6 +36,7 @@ from sglang.srt.runtime_context import (
 )
 
 logger = logging.getLogger(__name__)
+from sglang.kernels.ops._cuda_arch_guard import SM100_SM103_CAPABILITIES
 from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
     concat_cast_kv_fp8_pad,
     gather_cast_kv_fp8_pad_paged,
@@ -1344,7 +1345,12 @@ class DeepseekSparseAttnBackend(
         else:
             self.device_capability = torch.cuda.get_device_capability()
         self.device_sm_major = self.device_capability[0]
-        if self.dsa_kv_cache_store_fp4 and self.device_capability == (10, 0):
+        self.device_is_cuda = _is_cuda
+        if (
+            self.dsa_kv_cache_store_fp4
+            and _is_cuda
+            and self.device_capability in SM100_SM103_CAPABILITIES
+        ):
             self.loop_fused_fp4_decode = (
                 envs.SGLANG_ENABLE_GLM_LOOP_FUSED_FP4_DECODE.get()
             )

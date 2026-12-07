@@ -12,6 +12,8 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.kernels.jit.utils.arch import resolve_compile_arch
+from sglang.kernels.ops._cuda_arch_guard import SM100_SM103_CAPABILITIES, is_cuda_sm_in
 from sglang.kernels.ops.quantization.fp4_indexer_quant import _ceil_ue8m0_exp
 
 DSA_FP4_ROW_BYTES = 512
@@ -217,6 +219,7 @@ def _cuda_gather_module():
                 ("run", "gather_glm_fp4_rows"),
                 ("gather_slots", "gather_glm_fp4_slots"),
             ],
+            cuda_arch_policy="family",
         )
     except (RuntimeError, OSError) as exc:
         logging.getLogger(__name__).warning(
@@ -225,11 +228,29 @@ def _cuda_gather_module():
         return None
 
 
+def _can_use_cuda_gather(device: torch.device) -> bool:
+    if not is_cuda_sm_in(SM100_SM103_CAPABILITIES, device):
+        return False
+    compile_arch = resolve_compile_arch("family", "glm_loop_fp4_gather")
+    dev_major, dev_minor = torch.cuda.get_device_capability(device)
+    if (compile_arch.major, compile_arch.minor) == (dev_major, dev_minor):
+        return True
+    return (
+        compile_arch.suffix == "f"
+        and compile_arch.major == dev_major
+        and dev_minor >= compile_arch.minor
+    )
+
+
 def gather_unique_dsa_fp4(cache: torch.Tensor, slots: torch.Tensor):
     """Expand each selected physical slot once, preserving Top-K order and multiplicity."""
     assert slots.ndim == 2 and slots.dtype == torch.int32 and slots.stride(1) == 1
     n = slots.numel()
-    aligned = cache.is_contiguous() and cache.data_ptr() % 16 == 0
+    aligned = (
+        cache.is_contiguous()
+        and cache.data_ptr() % 16 == 0
+        and _can_use_cuda_gather(cache.device)
+    )
     module = _cuda_gather_module() if aligned else None
     if module is None:
         # Match the packed FlashMLA TMA read: only -1 is masked, and an
@@ -290,11 +311,10 @@ def gather_dsa_fp4(cache: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
     if (
         8192 <= n < 2**31 - 1
         and cache.shape[0] < 2**31
-        and cache.is_cuda
         and not torch.compiler.is_compiling()
         and cache.is_contiguous()
         and cache.data_ptr() % 16 == 0
-        and torch.cuda.get_device_capability(cache.device) == (10, 0)
+        and _can_use_cuda_gather(cache.device)
     ):
         module = _cuda_gather_module()
         if module is not None:
