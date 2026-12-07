@@ -52,7 +52,6 @@ from sglang.srt.runtime_context import (
     get_observability,
     get_parallel,
     get_schedule,
-    get_spec,
 )
 from sglang.srt.utils import get_available_gpu_memory, log_info_on_rank0
 
@@ -87,6 +86,31 @@ def _align_pipeline_layers(layers: list, layer_model) -> list:
     return (
         [None] * start_layer + layers + [None] * (len(layer_model.layers) - end_layer)
     )
+
+
+class _SingleDecoderLayerView:
+    """A read-only ``layers`` view over a draft model's single ``decoder``.
+
+    DeepSeek-style MTP drafts (``DeepseekModelNextN`` and the GLM drafts built
+    on it) hold their one block as ``decoder``, at layer_id 0 of the draft's
+    own [0, 1) layer range, so the graph's layer_id-indexed lookups resolve to
+    it. Giving the model itself a ``layers`` attribute would change every other
+    ``hasattr(model, "layers")`` check, so the view exists only for capture.
+    """
+
+    def __init__(self, model: Any):
+        self._model = model
+        self.layers = [model.decoder]
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._model, name)
+
+
+def _single_decoder_layer_view(layer_model: Any) -> Any:
+    decoder = getattr(layer_model, "decoder", None)
+    if decoder is None or not hasattr(decoder, "self_attn"):
+        return layer_model
+    return _SingleDecoderLayerView(layer_model)
 
 
 def has_standard_gqa_for_all_local_layers(
@@ -294,6 +318,22 @@ def sync_elastic_cuda_graph_config(
         )
 
 
+def _uses_deep_gemm_moe_runner(
+    moe_runner_backend: str, moe_a2a_backend: str, quantization: Optional[str]
+) -> bool:
+    """Whether a model with these MoE choices and quantization runs DeepGEMM."""
+    if moe_runner_backend == "deep_gemm":
+        return True
+    if moe_runner_backend != "auto" or quantization not in ("fp8", "mxfp8"):
+        return False
+    from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
+    from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
+
+    return Fp8MoEMethod.is_deepgemm_moe_runner_backend_enabled(
+        MoeRunnerBackend(moe_runner_backend), MoeA2ABackend(moe_a2a_backend)
+    )
+
+
 def refresh_deep_gemm_layout_memory_budget(
     model_runner: ModelRunner,
     *,
@@ -318,32 +358,43 @@ def refresh_deep_gemm_layout_memory_budget(
         # already used a world-wide collective, so this guard is rank-uniform
         # and also covers a draft-only DeepGEMM backend outside draft context.
     else:
+        from sglang.srt.configs.model_execution import (
+            ModelRole,
+            draft_moe_backend_names,
+            model_execution_config,
+        )
+        from sglang.srt.runtime_context import model_execution_configs_installed
+
         if model_runner.is_draft_worker:
-            moe_runner_backend = (
-                get_spec().speculative_moe_runner_backend
-                or get_exec().moe.moe_runner_backend
-            )
-            moe_a2a_backend = (
-                get_spec().speculative_moe_a2a_backend or get_exec().moe.moe_a2a_backend
+            if (
+                _deep_gemm_layout_memory_budget_initialized
+                or model_execution_configs_installed()
+            ):
+                # A draft may live on the last pipeline stage only, so it never
+                # reduces over WORLD itself; the target and the scheduler set
+                # and refresh the shared budget with every rank.
+                return
+            uses_deep_gemm_moe_runner = _uses_deep_gemm_moe_runner(
+                *draft_moe_backend_names(), model_runner.model_config.quantization
             )
         else:
-            moe_runner_backend = get_exec().moe.moe_runner_backend
-            moe_a2a_backend = get_exec().moe.moe_a2a_backend
-
-        uses_deep_gemm_moe_runner = moe_runner_backend == "deep_gemm"
-        if moe_runner_backend == "auto" and model_runner.model_config.quantization in (
-            "fp8",
-            "mxfp8",
-        ):
-            from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
-            from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
-
-            uses_deep_gemm_moe_runner = (
-                Fp8MoEMethod.is_deepgemm_moe_runner_backend_enabled(
-                    MoeRunnerBackend(moe_runner_backend),
-                    MoeA2ABackend(moe_a2a_backend),
-                )
+            uses_deep_gemm_moe_runner = _uses_deep_gemm_moe_runner(
+                get_exec().moe.moe_runner_backend,
+                get_exec().moe.moe_a2a_backend,
+                model_runner.model_config.quantization,
             )
+            draft = model_execution_config(ModelRole.DRAFT)
+            if (
+                not uses_deep_gemm_moe_runner
+                and draft is not None
+                and draft.moe_backends is not None
+            ):
+                # Every rank resolved the draft, so this decision is rank-uniform.
+                uses_deep_gemm_moe_runner = _uses_deep_gemm_moe_runner(
+                    draft.moe_backends.runner_backend.value,
+                    draft.moe_backends.a2a_backend.value,
+                    draft.quantization,
+                )
         if not uses_deep_gemm_moe_runner:
             return
 
@@ -361,7 +412,7 @@ def refresh_deep_gemm_layout_memory_budget(
         cpu_group=world_group.cpu_group,
     )
     budget_bytes = set_masked_standard_layout_memory_budget(
-        int(available_memory_gb * (1 << 30))
+        int(available_memory_gb * (1 << 30)), all_rank=not solo_join
     )
     _deep_gemm_layout_memory_budget_initialized = True
     logger.info(
@@ -677,6 +728,9 @@ def capture_prefill_graph(
     layer_model = language_model
     while not hasattr(layer_model, "layers") and hasattr(layer_model, "model"):
         layer_model = layer_model.model
+
+    if not hasattr(layer_model, "layers") and role == "draft":
+        layer_model = _single_decoder_layer_view(layer_model)
 
     if not hasattr(layer_model, "layers"):
         log_info_on_rank0(

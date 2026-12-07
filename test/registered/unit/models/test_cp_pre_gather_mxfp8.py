@@ -42,7 +42,7 @@ def _make_moe(max_tok: int = _MAX_TOK, quant_method=None):
         _enable_a2a_moe=False,
         gate=SimpleNamespace(e_score_correction_bias_vl=None),
         _effective_deferred_finalize_max_tokens=lambda: max_tok,
-        _gate_and_topk=lambda x, *a: StandardTopKOutput(
+        gate_and_topk=lambda x, *a: StandardTopKOutput(
             topk_weights=torch.zeros((x.shape[0], _TOP_K), dtype=torch.float32),
             topk_ids=torch.zeros((x.shape[0], _TOP_K), dtype=torch.int32),
             router_logits=None,
@@ -309,7 +309,7 @@ def test_cp_pre_gather_mxfp8_checks_total_rows_for_packed_meta(
     )
 
     moe = _make_moe(max_tok=0)
-    moe._gate_and_topk = lambda x, *a: StandardTopKOutput(
+    moe.gate_and_topk = lambda x, *a: StandardTopKOutput(
         topk_weights=_MetaFakeTensor((x.shape[0], _TOP_K), torch.float32),
         topk_ids=_MetaFakeTensor((x.shape[0], _TOP_K), torch.int32),
         router_logits=None,

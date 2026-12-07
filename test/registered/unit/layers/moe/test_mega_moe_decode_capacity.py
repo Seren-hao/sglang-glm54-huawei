@@ -15,10 +15,11 @@ import torch
 
 import sglang.srt.arg_groups.mega_moe_hook as hook
 import sglang.srt.layers.moe.mega_moe_flydsl as mega
+from sglang.srt.layers.moe.utils import MoeA2ABackend
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 LARGE = 16384
 DECODE = 512
@@ -617,7 +618,7 @@ def test_forward_mega_moe_reserves_sms_only_during_capture(monkeypatch):
             return self
 
     seen = []
-    monkeypatch.setattr(mega_cuda, "_use_amd_flydsl_mega_moe", lambda: False)
+    monkeypatch.setattr(mega_cuda, "_use_amd_flydsl_mega_moe", lambda _: False)
     monkeypatch.setattr(mega_cuda, "_use_ep_fp8_block", lambda *a, **kw: False)
     monkeypatch.setattr(mega_cuda, "is_in_breakable_cuda_graph", lambda: False)
     monkeypatch.setattr(mega_cuda, "is_in_tc_piecewise_cuda_graph", lambda: False)
@@ -640,6 +641,7 @@ def test_forward_mega_moe_reserves_sms_only_during_capture(monkeypatch):
     monkeypatch.setattr(mega_cuda, "_run_mega_routed", _fake_routed)
 
     moe = SimpleNamespace(
+        moe_a2a_backend=MoeA2ABackend.MEGAMOE,
         mega_shared_l1_weights=None,
         num_fused_shared_experts=0,
         alt_stream=_DummyStream(),

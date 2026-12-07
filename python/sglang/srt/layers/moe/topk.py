@@ -61,7 +61,9 @@ from sglang.srt.layers.moe import (
 from sglang.srt.layers.moe.utils import (
     MoeRunnerBackendLike,
     RoutingMethodType,
+    current_shared_experts,
     has_per_rank_fused_shared_slots,
+    is_draft_moe_model,
 )
 from sglang.srt.model_executor.forward_context import (
     get_forward_context,
@@ -69,10 +71,8 @@ from sglang.srt.model_executor.forward_context import (
 )
 from sglang.srt.runtime_context import (
     get_exec,
-    get_flags,
     get_forward,
     get_lora,
-    get_model,
     get_parallel,
     get_server_args,
 )
@@ -716,6 +716,9 @@ class TopK(BaseFusedOp):
       by the router (``TopKConfig.num_shared_topk_slots``), or appended by Waterfill.
     --layer_id: global index of the owning layer. Required: routed-experts capture and
       per-layer EPLB state are keyed by it.
+    --shared_experts: the layout of the layer that owns this router; defaults to the
+      model's (``current_shared_experts``). A layer passes the view it read
+      (``SharedExpertsConfig.for_layer``).
     --routed_scaling_factor: the scaling factor for routed experts in topk_weights.
     --fused_shared_experts_scaling_factor: absolute appended weight on the global AITER
       path; otherwise multiplies the router's existing shared weight under standard EP.
@@ -745,6 +748,7 @@ class TopK(BaseFusedOp):
         sqrtsoftplus_log1p: bool = False,
         fused_gate_packed_ids: bool = False,
         aot_gate_numerics: bool = False,
+        shared_experts: Optional[SharedExpertsConfig] = None,
     ):
         # NOTE: scoring_func is not used for now, but we keep it for future use
         # see https://github.com/sgl-project/sglang/pull/4505 for more details
@@ -754,12 +758,11 @@ class TopK(BaseFusedOp):
             assert num_expert_group is not None and topk_group is not None
 
         self.layer_id = layer_id
-        self.is_draft = (
-            get_flags().moe.in_speculative_scope if is_draft is None else is_draft
-        )
+        self.is_draft = is_draft_moe_model() if is_draft is None else is_draft
         self._runner_backend_bound = False
 
-        shared_experts = get_model().shared_experts
+        if shared_experts is None:
+            shared_experts = current_shared_experts()
         self.enable_waterfill = shared_experts.use_waterfill
         self.waterfill_balancer = None
         num_shared_slots = shared_experts.num_shared_topk_slots

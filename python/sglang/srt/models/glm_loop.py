@@ -691,6 +691,7 @@ class GlmLoopModel(Glm5NextModel):
             quant_config=quant_config,
             prefix=prefix,
             alt_stream=self.alt_stream,
+            cp_moe_fp8_transport=self.cp_moe_fp8_transport,
         )
         source_slot = self._loop_alias_of.get(idx)
         if source_slot is not None:

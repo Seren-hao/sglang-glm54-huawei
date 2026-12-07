@@ -57,6 +57,11 @@ SPARSE_TOPK_GRANULARITY = 128
 #     split-K only wins to 16 (dual bank 25 vs 50 us at 16, 44 vs 56 at 32, where its
 #     split count has halved; kt_trt_split_decode.py).
 SPLIT_DECODE_MAX_ROWS = 64
+# SM90 in-place packed-FP8 decode skips dequant_selected's [rows, topk, 576] BF16
+# workspace (which OOMs TP8 bs=128 at 0.90 frac) and beats FlashMLA prefill up to
+# 512 rows for H<=16 and up to 128 rows for H=64 dual-bank.
+SM90_PACKED_FP8_LOW_HEAD_MAX_ROWS = 512
+SM90_PACKED_FP8_DUAL_BANK_MAX_ROWS = 128
 TRTLLM_SPLIT_DECODE_MAX_ROWS = 16
 # FlashMLA's tcgen05 sparse decode on a bf16 or unscaled fp8 cache runs exactly this many
 # heads; under DP attention a rank holds them all. It splits the KV itself, so it takes any
@@ -66,6 +71,20 @@ TRTLLM_SPLIT_DECODE_MAX_ROWS = 16
 # 16, 0.44 at 32; below that its ~17.5 us floor loses.
 FLASHMLA_DECODE_HEADS = 64
 FLASHMLA_DECODE_MIN_ROWS = 12
+
+
+def _sm90_packed_fp8_max_rows(layer: RadixAttention, kv_cache: torch.Tensor) -> int:
+    from sglang.kernels.ops.attention.glm_loop_sparse_decode import (
+        packed_fp8_decode_supported,
+    )
+
+    if not packed_fp8_decode_supported(kv_cache):
+        return SPLIT_DECODE_MAX_ROWS
+    if layer.tp_q_head_num <= 16:
+        return SM90_PACKED_FP8_LOW_HEAD_MAX_ROWS
+    if layer.loop_prefix_layer_id is not None:
+        return SM90_PACKED_FP8_DUAL_BANK_MAX_ROWS
+    return SPLIT_DECODE_MAX_ROWS
 
 
 def split_decode_workspace_entries(num_heads: int) -> int:
@@ -80,6 +99,71 @@ def split_decode_workspace_entries(num_heads: int) -> int:
     )
 
 
+def packed_fp8_workspace_entries(num_heads: int) -> int:
+    from sglang.kernels.arch import current_arch
+    from sglang.kernels.ops.attention.glm_loop_sparse_decode import (
+        sm90_packed_fp8_reserved_entries,
+    )
+
+    if not current_arch().is_sm(9, 0):
+        return 0
+    return sm90_packed_fp8_reserved_entries(num_heads)
+
+
+def _sm90_packed_fp8_workspace(backend):
+    packed_workspace = getattr(backend, "loop_packed_fp8_decode_workspace", None)
+    if packed_workspace is None:
+        return None
+    if packed_workspace is getattr(backend, "loop_split_decode_workspace", None):
+        return None
+    return packed_workspace
+
+
+def _sm90_packed_fp8_applies(
+    backend,
+    *,
+    layer: RadixAttention,
+    rows: int,
+    kv_cache: torch.Tensor,
+    prefix_slots: Optional[torch.Tensor] = None,
+) -> bool:
+    from sglang.kernels.ops.attention.glm_loop_sparse_decode import (
+        packed_fp8_decode_plan_supported,
+        packed_fp8_decode_supported,
+    )
+
+    packed_workspace = _sm90_packed_fp8_workspace(backend)
+    if packed_workspace is None:
+        return False
+    kv_a = (
+        backend.kv_layers.read(layer.loop_prefix_layer_id).key()
+        if layer.loop_prefix_layer_id is not None
+        else kv_cache
+    )
+    kv_b = kv_cache if layer.loop_prefix_layer_id is not None else None
+    if not packed_fp8_decode_supported(kv_a, kv_b):
+        return False
+    topk_a = (
+        prefix_slots.shape[1]
+        if prefix_slots is not None
+        else getattr(backend, "dsa_index_topk", None)
+    )
+    topk_b = (
+        getattr(layer, "loop_window", None)
+        if layer.loop_prefix_layer_id is not None
+        else 0
+    )
+    if topk_a is None or topk_b is None:
+        return False
+    return packed_fp8_decode_plan_supported(
+        rows=rows,
+        num_heads=layer.tp_q_head_num,
+        topk_a=topk_a,
+        topk_b=topk_b,
+        workspace=packed_workspace,
+    )
+
+
 def split_decode_applies(
     backend,
     *,
@@ -88,16 +172,28 @@ def split_decode_applies(
     q_all: torch.Tensor,
     kv_cache: torch.Tensor,
     attn_sink,
+    prefix_slots: Optional[torch.Tensor] = None,
 ) -> bool:
     """Whether this flashmla_sparse decode-phase call runs ``forward_split_decode``."""
     rows = q_all.shape[0]
     packed = is_packed_kv(backend, kv_cache)
+    max_rows = SPLIT_DECODE_MAX_ROWS
+    if packed and rows > SPLIT_DECODE_MAX_ROWS:
+        candidate = _sm90_packed_fp8_max_rows(layer, kv_cache)
+        if rows <= candidate and _sm90_packed_fp8_applies(
+            backend,
+            layer=layer,
+            rows=rows,
+            kv_cache=kv_cache,
+            prefix_slots=prefix_slots,
+        ):
+            max_rows = candidate
     return (
         _split_decode_call(backend, layer=layer, forward_batch=forward_batch)
         and attn_sink is None
         and rows > 0
         and (
-            rows <= SPLIT_DECODE_MAX_ROWS
+            rows <= max_rows
             # FlashMLA's sparse decode reads bf16 rows from the pool itself.
             or (not packed and flashmla_decode_applies(backend, layer, rows=rows))
         )
@@ -723,7 +819,11 @@ def forward_split_decode(
     padded for FlashMLA: the whole 576-dim query, or its latent 512 dims with
     the RoPE part in ``q_rope``.
     """
-    from sglang.kernels.ops.attention.glm_loop_sparse_decode import sparse_mla_decode
+    from sglang.kernels.ops.attention.glm_loop_sparse_decode import (
+        packed_fp8_decode_plan_supported,
+        packed_fp8_decode_supported,
+        sparse_mla_decode,
+    )
 
     num_rows = q.shape[0]
     current_kv = backend.kv_layers.read(layer.layer_id).key()
@@ -781,8 +881,22 @@ def forward_split_decode(
             valid_rows=valid_rows,
             sm_scale=sm_scale,
         )
+    packed_workspace = _sm90_packed_fp8_workspace(backend)
+    in_place_packed_fp8 = (
+        packed
+        and packed_workspace is not None
+        and packed_fp8_decode_supported(kv_a, kv_b)
+        and packed_fp8_decode_plan_supported(
+            rows=num_rows,
+            num_heads=layer.tp_q_head_num,
+            topk_a=idx_a.shape[1],
+            topk_b=0 if idx_b is None else idx_b.shape[1],
+            workspace=packed_workspace,
+        )
+    )
     physical_indices = (
         packed
+        and not in_place_packed_fp8
         and backend.device_sm_major == 10
         and idx_a.stride(-1) == 1
         and (idx_b is None or idx_b.stride(-1) == 1)
@@ -813,7 +927,7 @@ def forward_split_decode(
             if compact_override is None
             else compact_override
         )
-    if packed and not fused_fp4:
+    if packed and not fused_fp4 and not in_place_packed_fp8:
         kv_a, idx_a = dequant_selected(kv_a, idx_a, keep_physical_slots=compact_kv)
         if kv_b is not None:
             kv_b, idx_b = dequant_selected(kv_b, idx_b, keep_physical_slots=compact_kv)
@@ -839,11 +953,16 @@ def forward_split_decode(
         idx_b=idx_b,
         sm_scale=sm_scale,
         d_v=layer.v_head_dim,
-        workspace=backend.loop_split_decode_workspace,
+        workspace=(
+            packed_workspace
+            if in_place_packed_fp8
+            else backend.loop_split_decode_workspace
+        ),
         valid_rows=valid_rows,
         fused_fp8=backend.loop_fused_fp8_decode,
         compact_kv=compact_kv,
         enable_single_split_output=direct_output,
+        packed_fp8=in_place_packed_fp8,
     )
 
 

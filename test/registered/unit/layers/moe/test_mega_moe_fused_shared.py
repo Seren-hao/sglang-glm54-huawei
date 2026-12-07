@@ -47,6 +47,7 @@ def _make_mxfp8_shared_moe(
 
     moe = DeepseekV2MoE.__new__(DeepseekV2MoE)
     torch.nn.Module.__init__(moe)
+    moe.moe_a2a_backend = MoeA2ABackend.MEGAMOE
     moe.experts = SimpleNamespace(
         _mega_moe_weights_built=True,
         _mega_moe_weight_layout=layout,
@@ -202,7 +203,7 @@ def test_allocate_mega_moe_buffers_guards_shuffled_and_localized_weights(monkeyp
         model.add_module("moe", moe)
         fake_buf = SimpleNamespace(buffer=torch.empty(0, dtype=torch.uint8))
         build_mock = MagicMock(return_value=("l1_packed", "l2_packed"))
-        monkeypatch.setattr(mega_moe, "_use_amd_flydsl_mega_moe", lambda: False)
+        monkeypatch.setattr(mega_moe, "_use_amd_flydsl_mega_moe", lambda _: False)
         monkeypatch.setattr(mega_moe, "is_sm100_supported", lambda: True)
         monkeypatch.setattr(mega_moe, "is_mega_moe_experts_ready", lambda _: True)
         monkeypatch.setattr(mega_moe, "_ep_fp8_block_experts", lambda _: False)
@@ -257,6 +258,7 @@ def test_fused_shared_blocks_online_weight_update_before_mutation(monkeypatch):
     ):
         moe = DeepseekV2MoE.__new__(DeepseekV2MoE)
         torch.nn.Module.__init__(moe)
+        moe.moe_a2a_backend = MoeA2ABackend.MEGAMOE
         moe.experts = SimpleNamespace(
             _mega_moe_weights_built=True,
             _mega_moe_weight_layout="gate_up_block8",
@@ -295,7 +297,7 @@ def test_fused_shared_blocks_online_weight_update_before_mutation(monkeypatch):
 
     def _run_alloc(model, *, fused_env: bool = True, localized_flag: bool = False):
         fake_buf = SimpleNamespace(buffer=torch.empty(0, dtype=torch.uint8))
-        monkeypatch.setattr(mega_moe, "_use_amd_flydsl_mega_moe", lambda: False)
+        monkeypatch.setattr(mega_moe, "_use_amd_flydsl_mega_moe", lambda _: False)
         monkeypatch.setattr(mega_moe, "is_sm100_supported", lambda: True)
         monkeypatch.setattr(mega_moe, "is_mega_moe_experts_ready", lambda _: True)
         monkeypatch.setattr(mega_moe, "_ep_fp8_block_experts", lambda _: False)
@@ -378,6 +380,7 @@ def test_fused_shared_blocks_online_weight_update_before_mutation(monkeypatch):
 def test_precompile_installed_fused_shared_blocks_online_weight_update(monkeypatch):
     moe = DeepseekV2MoE.__new__(DeepseekV2MoE)
     torch.nn.Module.__init__(moe)
+    moe.moe_a2a_backend = MoeA2ABackend.MEGAMOE
     moe.experts = SimpleNamespace(
         _mega_moe_weights_built=True,
         _mega_moe_weight_layout="gate_up_block8",
@@ -425,7 +428,7 @@ def test_precompile_installed_fused_shared_blocks_online_weight_update(monkeypat
     fake_buf = SimpleNamespace(buffer=torch.empty(0, dtype=torch.uint8))
     monkeypatch.setitem(sys.modules, "deep_gemm", fake_deep_gemm)
     monkeypatch.setattr(mega_moe, "_transform_mega_moe_shared_sf", lambda _: None)
-    monkeypatch.setattr(mega_moe, "_use_amd_flydsl_mega_moe", lambda: False)
+    monkeypatch.setattr(mega_moe, "_use_amd_flydsl_mega_moe", lambda _: False)
     monkeypatch.setattr(mega_moe, "is_sm100_supported", lambda: True)
     monkeypatch.setattr(mega_moe, "is_mega_moe_experts_ready", lambda _: True)
     monkeypatch.setattr(mega_moe, "_ep_fp8_block_experts", lambda _: False)

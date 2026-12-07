@@ -32,7 +32,7 @@ from sglang.srt.layers.moe.mega_moe_sm90 import (
     is_sm90_fp8_mega_moe_available,
     run_sm90_mega_routed,
 )
-from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+from sglang.srt.layers.moe.utils import MoeA2ABackend, get_moe_a2a_backend
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
@@ -41,10 +41,9 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     is_in_tc_piecewise_cuda_graph,
 )
-from sglang.srt.models.deepseek_common.utils import _device_sm
 from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
 from sglang.srt.runtime_context import get_forward
-from sglang.srt.utils import is_hip, is_sm100_supported
+from sglang.srt.utils import get_device_sm, is_hip, is_sm100_supported
 
 if TYPE_CHECKING:
     from deep_gemm import SymmBuffer
@@ -57,17 +56,18 @@ logger = logging.getLogger(__name__)
 
 _MEGA_MOE_SYMM_BUFFER: dict = {}
 _is_hip = is_hip()
+_device_sm = get_device_sm()
 
 
-def _use_amd_flydsl_mega_moe() -> bool:
+def _use_amd_flydsl_mega_moe(a2a_backend: MoeA2ABackend) -> bool:
     # DeepGEMM MegaMoE has no ROCm kernels: megamoe on ROCm is aiter MegaMoEv2.
-    return _is_hip and get_moe_a2a_backend().is_megamoe()
+    return _is_hip and a2a_backend.is_megamoe()
 
 
 def _mega_moe_mma_type(experts) -> str:
     if experts._mega_moe_nvfp4:
         return "nvfp4xnvfp4"
-    # Per layer: a draft may differ from the target (draft_model_build_scope).
+    # Per layer: a draft may differ from the target (its resolved MoE choices).
     if experts._mega_moe_w4a4:
         return "mxf4xmxf4"
     # The kernel dispatches on the weight dtype: E4M3 weights are the W8A8
@@ -76,7 +76,7 @@ def _mega_moe_mma_type(experts) -> str:
 
 
 @functools.lru_cache(maxsize=4)
-def _mega_moe_max_num_sms(reserved_num_sms: int = 0) -> Optional[int]:
+def _mega_moe_max_num_sms(min_reserved_num_sms: int = 0) -> Optional[int]:
     if _device_sm < 100:
         # The SM90 MegaMoE implementation does not use the whole-grid clustered
         # launch that needs a residency margin.
@@ -86,7 +86,7 @@ def _mega_moe_max_num_sms(reserved_num_sms: int = 0) -> Optional[int]:
     # indexer reconfigure that process-wide, so reserving on top would compound.
     num_sms = torch.cuda.get_device_properties(device="cuda").multi_processor_count
     reserved_num_sms = max(
-        envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS.get(), reserved_num_sms, 0
+        envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS.get(), min_reserved_num_sms, 0
     )
     return max(2, num_sms - reserved_num_sms)
 
@@ -105,8 +105,8 @@ def _deep_gemm_num_sms(num_sms: int):
 
 
 @contextmanager
-def _configure_mega_moe_deep_gemm_num_sms(deep_gemm, reserved_num_sms: int = 0):
-    max_num_sms = _mega_moe_max_num_sms(reserved_num_sms)
+def _configure_mega_moe_deep_gemm_num_sms(deep_gemm, min_reserved_num_sms: int = 0):
+    max_num_sms = _mega_moe_max_num_sms(min_reserved_num_sms)
     if max_num_sms is None:
         yield
         return
@@ -186,6 +186,9 @@ def _get_mega_moe_symm_buffer(
 ) -> SymmBuffer:
     import deep_gemm
 
+    # Allocate the symmetric buffer at the full (min_reserved_num_sms=0) SM budget
+    # so launching fp8_fp4_mega_moe with a lower active SM cap during CUDA graph
+    # capture reuses this buffer instead of triggering a fresh NVSHMEM allocation.
     with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
         key = (
             id(group),
@@ -258,14 +261,14 @@ def is_mega_moe_experts_ready(experts) -> bool:
 
 
 def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool:
-    if _use_amd_flydsl_mega_moe():
+    if _use_amd_flydsl_mega_moe(moe.moe_a2a_backend):
         from sglang.srt.layers.moe.mega_moe_flydsl import (
             should_use_mega_moe as should_use_flydsl_mega_moe,
         )
 
         return should_use_flydsl_mega_moe(moe, hidden_states)
 
-    if not get_moe_a2a_backend().is_megamoe():
+    if not moe.moe_a2a_backend.is_megamoe():
         return False
     if not is_mega_moe_experts_ready(moe.experts):
         return False
@@ -329,7 +332,7 @@ def should_fuse_mega_moe_shared_experts(moe: DeepseekV2MoE) -> bool:
     layout = getattr(moe.experts, "_mega_moe_weight_layout", None)
     se = moe.shared_experts
     if (
-        not get_moe_a2a_backend().is_megamoe()
+        not moe.moe_a2a_backend.is_megamoe()
         or not getattr(moe.experts, "_mega_moe_weights_built", False)
         or not is_sm100_supported()
         or mma_type not in ("fp8xfp4", "fp8xfp8")
@@ -355,7 +358,7 @@ def forward_mega_moe(
     forward_batch: Optional[ForwardBatch] = None,
     input_ids_global: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    if _use_amd_flydsl_mega_moe():
+    if _use_amd_flydsl_mega_moe(moe.moe_a2a_backend):
         from sglang.srt.layers.moe.mega_moe_flydsl import (
             forward_mega_moe as forward_flydsl_mega_moe,
         )
@@ -379,11 +382,10 @@ def forward_mega_moe(
     )
     fork_mega_moe = (
         moe.alt_stream is not None
+        and not fused_shared
+        and moe.num_fused_shared_experts == 0
         and num_tokens > 0
-        and (
-            (is_capture and (fused_shared or moe.num_fused_shared_experts == 0))
-            or eager_fork
-        )
+        and (is_capture or eager_fork)
     )
 
     if fork_mega_moe:
@@ -733,7 +735,8 @@ def _mark_fused_shared_weight_cache_error(target) -> None:
 def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
     """Allocate the MegaMoE symmetric buffers before the KV cache is sized, so the
     KV budget charges them like the weights rather than the runtime slack."""
-    if not get_moe_a2a_backend().is_megamoe() or _use_amd_flydsl_mega_moe():
+    a2a_backend = get_moe_a2a_backend()
+    if not a2a_backend.is_megamoe() or _use_amd_flydsl_mega_moe(a2a_backend):
         return
     from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
 
@@ -839,7 +842,7 @@ def mega_moe_input_target(
 ) -> Optional[MegaMoeInput]:
     if not (
         should_use_mega_gate(moe, hidden_states, forward_batch)
-        and get_moe_a2a_backend().is_megamoe()
+        and moe.moe_a2a_backend.is_megamoe()
         and is_mega_moe_experts_ready(moe.experts)
         and moe.mega_shared_l1_weights is not None
         and _mega_moe_mma_type(moe.experts) == "fp8xfp4"
@@ -966,7 +969,7 @@ def _run_mega_routed(
         buf=buf,
         eplb_load_row=eplb_load_row,
         pre_dispatched=pre_dispatched,
-        reserved_num_sms=reserved_num_sms,
+        min_reserved_num_sms=reserved_num_sms,
     )
 
 
@@ -1126,9 +1129,10 @@ def run_mega_routed_experts(
     buf: Optional[SymmBuffer] = None,
     eplb_load_row: Optional[torch.Tensor] = None,
     pre_dispatched: bool = False,
-    reserved_num_sms: int = 0,
+    min_reserved_num_sms: int = 0,
 ) -> torch.Tensor:
     # Rows are this rank's tokens; the returned rows are fully combined.
+    # min_reserved_num_sms: SMs to leave for kernels the caller overlaps on another stream.
     import deep_gemm
 
     from sglang.srt.runtime_context import get_parallel
@@ -1286,7 +1290,7 @@ def run_mega_routed_experts(
         dtype=torch.bfloat16,
         device=hidden_states.device,
     )
-    with _configure_mega_moe_deep_gemm_num_sms(deep_gemm, reserved_num_sms):
+    with _configure_mega_moe_deep_gemm_num_sms(deep_gemm, min_reserved_num_sms):
         deep_gemm.fp8_fp4_mega_moe(
             y,
             experts.mega_l1_weights,
@@ -1352,7 +1356,7 @@ def _mega_moe_sf_as_fp32(sf: torch.Tensor) -> torch.Tensor:
 
 
 def build_mega_moe_experts_weights(experts) -> None:
-    if _use_amd_flydsl_mega_moe():
+    if _use_amd_flydsl_mega_moe(get_moe_a2a_backend()):
         from sglang.srt.layers.moe.mega_moe_flydsl import (
             build_mega_moe_experts_weights as build_flydsl_mega_moe_weights,
         )

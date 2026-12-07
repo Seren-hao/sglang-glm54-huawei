@@ -262,9 +262,6 @@ class SWAKVPool(BaseSWAKVPool):
     def get_kv_scale_buf_infos(self):
         return self.full_kv_pool.get_kv_scale_buf_infos()
 
-    def get_swa_kv_scale_buf_infos(self):
-        return self.swa_kv_pool.get_kv_scale_buf_infos()
-
     def get_state_buf_infos(self):
         swa_kv_data_ptrs, swa_kv_data_lens, swa_kv_item_lens = (
             self.swa_kv_pool.get_contiguous_buf_infos()
@@ -387,11 +384,13 @@ class SWAKVPool(BaseSWAKVPool):
         )
 
     def get_index_k_with_scale_buffer(self, layer_id: int) -> torch.Tensor:
+        self._wait_for_layer(layer_id)
         layer_id_pool, is_swa_layer = self.layers_mapping[layer_id]
         assert not is_swa_layer
         return self.full_kv_pool.get_index_k_with_scale_buffer(layer_id_pool)
 
     def get_index_k_scale_buffer(self, layer_id: int, *args, **kwargs):
+        self._wait_for_layer(layer_id)
         layer_id_pool, is_swa_layer = self.layers_mapping[layer_id]
         assert not is_swa_layer
         return self.full_kv_pool.get_index_k_scale_buffer(
