@@ -32,13 +32,16 @@ inline constexpr uint32_t kAtomBytes = 512;
 inline constexpr uint32_t kThreads = 192;
 enum Warp : uint32_t { WARP_TMA = 4, WARP_MMA = 5 };
 
-struct Params {
+struct BaseParams {
   const uint8_t* __restrict__ w_sf;
   const uint8_t* __restrict__ x_sf;
-  bf16_t* __restrict__ out;
   uint32_t num_tokens;
   uint32_t num_out;
   uint32_t num_k_tiles;
+};
+
+struct Params : BaseParams {
+  bf16_t* __restrict__ out;
   uint32_t out_stride;
 };
 
@@ -105,9 +108,9 @@ struct Smem {
   uint32_t tmem_base;
 };
 
-template <uint32_t kTok, uint32_t kStages, uint32_t kSplitK, bool kUsePDL>
-__global__ void __launch_bounds__(kThreads, 1) mxfp8_small_m_gemm_kernel(
-    const __grid_constant__ CUtensorMap w_map, const __grid_constant__ CUtensorMap x_map, const Params p) {
+template <uint32_t kTok, uint32_t kStages, uint32_t kSplitK, bool kUsePDL, bool kCheckNBounds, typename Epilogue>
+SGL_DEVICE void
+run_mainloop(const CUtensorMap* w_map, const CUtensorMap* x_map, const BaseParams& p, Epilogue&& epilogue) {
   static_assert(kTok == 8 || kTok == 16);
   static_assert(kStages >= 2 && kSplitK >= 1);
   using S = Smem<kTok, kStages>;
@@ -142,12 +145,12 @@ __global__ void __launch_bounds__(kThreads, 1) mxfp8_small_m_gemm_kernel(
     }
     ptx::mbar_init(&smem.tmem_done, 1);
     ptx::fence_barrier_init();
-    ptx::prefetch_tensormap(&w_map);
-    ptx::prefetch_tensormap(&x_map);
+    ptx::prefetch_tensormap(w_map);
+    ptx::prefetch_tensormap(x_map);
     for (uint32_t i = 0; i < pre_stages; ++i) {
       const auto k0 = static_cast<int32_t>((k_start + i) * kBlock);
       ptx::mbar_arrive_expect_tx(&smem.full[i], kStageTx);
-      tma_load_2d_evict_first(ptx::to_shared(smem.w[i]), &w_map, k0, w_row, &smem.full[i]);
+      tma_load_2d_evict_first(ptx::to_shared(smem.w[i]), w_map, k0, w_row, &smem.full[i]);
       ptx::cp_async_bulk_g2s(smem.sfa[i], w_sf_base + size_t(i) * kAtomBytes, kAtomBytes, &smem.full[i]);
     }
   }
@@ -166,10 +169,10 @@ __global__ void __launch_bounds__(kThreads, 1) mxfp8_small_m_gemm_kernel(
         if (i >= pre_stages) {
           ptx::mbar_wait_parity(&smem.empty[ring.stage], ring.phase ^ 1);
           ptx::mbar_arrive_expect_tx(bar, kStageTx);
-          tma_load_2d_evict_first(ptx::to_shared(smem.w[ring.stage]), &w_map, k0, w_row, bar);
+          tma_load_2d_evict_first(ptx::to_shared(smem.w[ring.stage]), w_map, k0, w_row, bar);
           ptx::cp_async_bulk_g2s(smem.sfa[ring.stage], w_sf_base + size_t(i) * kAtomBytes, kAtomBytes, bar);
         }
-        ptx::cp_async_bulk_tensor_2d(ptx::to_shared(smem.x[ring.stage]), &x_map, k0, 0, bar);
+        ptx::cp_async_bulk_tensor_2d(ptx::to_shared(smem.x[ring.stage]), x_map, k0, 0, bar);
         ptx::cp_async_bulk_g2s(smem.sfb[ring.stage], x_sf_base + size_t(i) * kAtomBytes, kAtomBytes, bar);
         ring.advance();
       }
@@ -223,13 +226,12 @@ __global__ void __launch_bounds__(kThreads, 1) mxfp8_small_m_gemm_kernel(
     const uint32_t row_in_tile = warp_id * 32u + lane_id;
     const uint32_t n = w_tile * kWRows + row_in_tile;
     if constexpr (kSplitK == 1) {
-      if (n < p.num_out) {
-#pragma unroll
-        for (uint32_t j = 0; j < kTok; ++j) {
-          if (j < p.num_tokens) {
-            p.out[size_t(j) * p.out_stride + n] = cast<bf16_t, fp32_t>(acc[j]);
-          }
+      if constexpr (kCheckNBounds) {
+        if (n < p.num_out) {
+          epilogue(smem, acc, row_in_tile, w_tile, n);
         }
+      } else {
+        epilogue(smem, acc, row_in_tile, w_tile, n);
       }
     } else {
       // Reuse smem.w[0] (16 KB) for cluster DSM reduction after all MMAs finished.
@@ -242,7 +244,14 @@ __global__ void __launch_bounds__(kThreads, 1) mxfp8_small_m_gemm_kernel(
       }
       barrier_cluster_arrive_release();
       barrier_cluster_wait_acquire();
-      if (sk == 0 && n < p.num_out) {
+      const bool active = [&]() {
+        if constexpr (kCheckNBounds) {
+          return sk == 0 && n < p.num_out;
+        } else {
+          return sk == 0;
+        }
+      }();
+      if (active) {
         const uint32_t base_addr = ptx::to_shared(red);
 #pragma unroll
         for (uint32_t r = 1; r < kSplitK; ++r) {
@@ -256,12 +265,7 @@ __global__ void __launch_bounds__(kThreads, 1) mxfp8_small_m_gemm_kernel(
             acc[4 * c + 3] += v.w;
           }
         }
-#pragma unroll
-        for (uint32_t j = 0; j < kTok; ++j) {
-          if (j < p.num_tokens) {
-            p.out[size_t(j) * p.out_stride + n] = cast<bf16_t, fp32_t>(acc[j]);
-          }
-        }
+        epilogue(smem, acc, row_in_tile, w_tile, n);
       }
       barrier_cluster_arrive_relaxed();
       barrier_cluster_wait_acquire();
@@ -281,6 +285,61 @@ __global__ void __launch_bounds__(kThreads, 1) mxfp8_small_m_gemm_kernel(
   if (warp_id == WARP_MMA) {
     tcgen05::fence_after_thread_sync();
     tcgen05::dealloc(tmem_base, kTmemCols);
+  }
+}
+
+template <uint32_t kTok, uint32_t kStages, uint32_t kSplitK, bool kUsePDL>
+__global__ void __launch_bounds__(kThreads, 1) mxfp8_small_m_gemm_kernel(
+    const __grid_constant__ CUtensorMap w_map, const __grid_constant__ CUtensorMap x_map, const Params p) {
+  run_mainloop<kTok, kStages, kSplitK, kUsePDL, /*kCheckNBounds=*/true>(
+      &w_map, &x_map, p, [&](Smem<kTok, kStages>&, const float (&acc)[kTok], uint32_t, uint32_t, uint32_t n) {
+#pragma unroll
+        for (uint32_t j = 0; j < kTok; ++j) {
+          if (j < p.num_tokens) {
+            p.out[size_t(j) * p.out_stride + n] = cast<bf16_t, fp32_t>(acc[j]);
+          }
+        }
+      });
+}
+
+struct TmaMaps {
+  CUtensorMap w_map;
+  CUtensorMap x_map;
+};
+
+template <uint32_t kTok>
+inline TmaMaps make_tma_maps(const void* w_ptr, const void* x_ptr, int64_t m, int64_t n, int64_t k) {
+  using namespace host;
+  const tma::TensorMapParams sw128{.swizzle = CU_TENSOR_MAP_SWIZZLE_128B};
+  const auto uk = static_cast<uint64_t>(k);
+  const auto w_map = tma::make_map(
+      w_ptr, CU_TENSOR_MAP_DATA_TYPE_UINT8, {uk, static_cast<uint64_t>(n)}, {uk}, {kBlock, kWRows}, sw128);
+  const auto x_map =
+      tma::make_map(x_ptr, CU_TENSOR_MAP_DATA_TYPE_UINT8, {uk, static_cast<uint64_t>(m)}, {uk}, {kBlock, kTok}, sw128);
+  return {w_map, x_map};
+}
+
+template <uint32_t kTok, uint32_t kStages, uint32_t kSplitK, bool kUsePDL, auto kKernel, typename ParamsT>
+inline void launch_kernel(
+    DLDevice dev, uint32_t num_n_tiles, const CUtensorMap& w_map, const CUtensorMap& x_map, const ParamsT& params) {
+  using namespace host;
+  constexpr uint32_t kSmem = sizeof(Smem<kTok, kStages>) + 1024;
+  runtime::set_max_dynamic_smem_per_device<kKernel>(dev, kSmem);
+  if constexpr (kSplitK > 1) {
+    if constexpr (kSplitK > 8) {
+      static std::atomic<uint64_t> non_portable_mask{0};
+      const uint64_t bit = dev.device_id < 64 ? (1ULL << dev.device_id) : 0ULL;
+      if (bit == 0ULL || (non_portable_mask.load(std::memory_order_relaxed) & bit) == 0ULL) {
+        CHECK_CUDA(cudaFuncSetAttribute(
+            reinterpret_cast<const void*>(kKernel), cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+        if (bit != 0ULL) non_portable_mask.fetch_or(bit, std::memory_order_relaxed);
+      }
+    }
+    LaunchKernel(dim3{kSplitK, num_n_tiles}, kThreads, dev, kSmem)
+        .config({.use_pdl = kUsePDL, .cluster_dim = dim3{kSplitK}})(kKernel, w_map, x_map, params);
+  } else {
+    LaunchKernel(dim3{1u, num_n_tiles}, kThreads, dev, kSmem)
+        .config({.use_pdl = kUsePDL})(kKernel, w_map, x_map, params);
   }
 }
 
@@ -317,42 +376,21 @@ void mxfp8_small_m_gemm(
   CHECK_HOST(static_cast<int64_t>(x_scale.size(0)) >= int64_t(num_k_tiles) * kAtomBytes);
   const DLDevice dev = device.unwrap();
 
-  const tma::TensorMapParams sw128{.swizzle = CU_TENSOR_MAP_SWIZZLE_128B};
-  const auto uk = static_cast<uint64_t>(k);
-  const auto w_map = tma::make_map(
-      w.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_UINT8, {uk, static_cast<uint64_t>(n)}, {uk}, {kBlock, kWRows}, sw128);
-  const auto x_map = tma::make_map(
-      x.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_UINT8, {uk, static_cast<uint64_t>(m)}, {uk}, {kBlock, kTok}, sw128);
-
+  const auto maps = make_tma_maps<kTok>(w.data_ptr(), x.data_ptr(), m, n, k);
   const Params params{
-      .w_sf = static_cast<const uint8_t*>(w_scale.data_ptr()),
-      .x_sf = static_cast<const uint8_t*>(x_scale.data_ptr()),
-      .out = static_cast<bf16_t*>(out.data_ptr()),
-      .num_tokens = static_cast<uint32_t>(m),
-      .num_out = static_cast<uint32_t>(n),
-      .num_k_tiles = num_k_tiles,
-      .out_stride = static_cast<uint32_t>(ld_out.unwrap()),
+      BaseParams{
+          static_cast<const uint8_t*>(w_scale.data_ptr()),
+          static_cast<const uint8_t*>(x_scale.data_ptr()),
+          static_cast<uint32_t>(m),
+          static_cast<uint32_t>(n),
+          num_k_tiles,
+      },
+      static_cast<bf16_t*>(out.data_ptr()),
+      static_cast<uint32_t>(ld_out.unwrap()),
   };
 
-  constexpr uint32_t kSmem = sizeof(Smem<kTok, kStages>) + 1024;
-  constexpr auto kernel = mxfp8_small_m_gemm_kernel<kTok, kStages, kSplitK, kUsePDL>;
-  runtime::set_max_dynamic_smem_per_device<kernel>(dev, kSmem);
-  if constexpr (kSplitK > 1) {
-    if constexpr (kSplitK > 8) {
-      static std::atomic<uint64_t> non_portable_mask{0};
-      const uint64_t bit = dev.device_id < 64 ? (1ULL << dev.device_id) : 0ULL;
-      if (bit == 0ULL || (non_portable_mask.load(std::memory_order_relaxed) & bit) == 0ULL) {
-        CHECK_CUDA(cudaFuncSetAttribute(
-            reinterpret_cast<const void*>(kernel), cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
-        if (bit != 0ULL) non_portable_mask.fetch_or(bit, std::memory_order_relaxed);
-      }
-    }
-    LaunchKernel(dim3{kSplitK, num_n_tiles}, kThreads, dev, kSmem)
-        .config({.use_pdl = kUsePDL, .cluster_dim = dim3{kSplitK}})(kernel, w_map, x_map, params);
-  } else {
-    LaunchKernel(dim3{1u, num_n_tiles}, kThreads, dev, kSmem)
-        .config({.use_pdl = kUsePDL})(kernel, w_map, x_map, params);
-  }
+  launch_kernel<kTok, kStages, kSplitK, kUsePDL, mxfp8_small_m_gemm_kernel<kTok, kStages, kSplitK, kUsePDL>>(
+      dev, num_n_tiles, maps.w_map, maps.x_map, params);
 }
 
 }  // namespace sglang

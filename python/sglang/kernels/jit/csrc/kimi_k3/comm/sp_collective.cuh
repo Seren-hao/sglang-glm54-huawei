@@ -531,7 +531,7 @@ struct SPCollectiveKernel {
   static void check_push_launch(int64_t num_blocks, int64_t block_size) {
     CHECK_HOST(num_blocks > 0);
     // The RS reduction keeps one 16B vector per producer in registers.
-    // 1024-thread CTAs exceed the GB300 launch resource limit.
+    // 1024-thread CTAs exceed SM100/SM103 per-CTA register limits.
     CHECK_HOST(block_size >= 32 && block_size <= 512 && block_size % 32 == 0);
   }
 

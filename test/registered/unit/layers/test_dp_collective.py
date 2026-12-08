@@ -64,6 +64,13 @@ class _FakeComm(dp_collective.CustomAllReduceV2):
         pass
 
 
+def _mock_cuda_sm103(monkeypatch) -> None:
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (10, 3))
+
+
 def _make_group(world_size: int, comm: _FakeComm) -> SimpleNamespace:
     return SimpleNamespace(
         world_size=world_size,
@@ -78,7 +85,7 @@ def _make_group(world_size: int, comm: _FakeComm) -> SimpleNamespace:
 @pytest.mark.parametrize("gather", [True, False])
 def test_prepare_world_size_and_row_bounds(monkeypatch, world_size, rows, gather):
     registered = []
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (10, 3))
+    _mock_cuda_sm103(monkeypatch)
     monkeypatch.setattr(dp_collective, "v2_push_slot_bytes", lambda _g: 2 * 1024 * 1024)
     monkeypatch.setattr(
         dp_collective.sp_collective,
@@ -102,7 +109,7 @@ def test_prepare_world_size_and_row_bounds(monkeypatch, world_size, rows, gather
 
 
 def test_prepare_rejects_oversized_push_slot_at_ws4_rows128(monkeypatch):
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (10, 3))
+    _mock_cuda_sm103(monkeypatch)
     monkeypatch.setattr(
         dp_collective.sp_collective,
         "register_comm",
@@ -135,7 +142,7 @@ def test_prepare_mxfp8_finalize_target_requires_ws8(monkeypatch):
 
     local = _FakeTensor((48, 6144), ptr=0x1000)
     source = _FakeTensor((384, 6144), ptr=0x2000)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (10, 3))
+    _mock_cuda_sm103(monkeypatch)
     monkeypatch.setattr(dp_collective, "v2_push_slot_bytes", lambda _g: 2 * 1024 * 1024)
     monkeypatch.setattr(
         dp_collective.sp_collective,

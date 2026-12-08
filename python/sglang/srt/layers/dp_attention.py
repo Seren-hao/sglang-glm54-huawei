@@ -9,6 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops._cuda_arch_guard import is_cuda_sm
 from sglang.srt.arg_groups.model_override_base import (
     ep_offset_joiner_of,
     resolving_view,
@@ -834,7 +835,7 @@ def _dp_gather_via_all_gather(
             != global_tokens.untyped_storage().data_ptr()
             and get_parallel().attn_cp_size == 1
             and global_tokens.numel() * global_tokens.element_size() <= 2 * 1024 * 1024
-            and torch.cuda.get_device_capability(local_tokens.device)[0] == 10
+            and is_cuda_sm(10, local_tokens.device)
             and comm.should_custom_ar(global_tokens)
         ):
             _dp_gather_max_len_via_all_reduce(

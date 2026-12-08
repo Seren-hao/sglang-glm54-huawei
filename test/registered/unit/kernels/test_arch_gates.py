@@ -1335,5 +1335,132 @@ def test_dsa_fp4_arch_guard_heterogeneous_device_switch(monkeypatch):
     )
 
 
+@pytest.mark.parametrize(
+    "cap,is_hip,is_avail,dev_str,expected_sm90_plus,expected_sm10,expected_sm100_103",
+    [
+        ((8, 0), False, True, "cuda:0", False, False, False),
+        ((9, 0), False, True, "cuda:0", True, False, False),
+        ((10, 0), False, True, "cuda:0", True, True, True),
+        ((10, 3), False, True, "cuda:0", True, True, True),
+        ((10, 7), False, True, "cuda:0", True, True, False),
+        ((12, 0), False, True, "cuda:0", True, False, False),
+        ((10, 3), True, True, "cuda:0", False, False, False),
+        ((10, 0), False, False, "cpu", False, False, False),
+    ],
+)
+def test_standardized_arch_guards_r2_sites(
+    monkeypatch,
+    cap,
+    is_hip,
+    is_avail,
+    dev_str,
+    expected_sm90_plus,
+    expected_sm10,
+    expected_sm100_103,
+):
+    from sglang.kernels.ops.gemm import fp8_block_gemv
+    from sglang.kernels.ops.moe import trtllm_local_rows
+    from sglang.srt.layers.attention.dsa import dsa_indexer
+    from sglang.srt.layers.communication import dp_collective
+
+    monkeypatch.setattr(
+        torch.version, "cuda", None if (is_hip or not is_avail) else "13.0"
+    )
+    monkeypatch.setattr(
+        torch.version, "hip", "6.3.0" if is_hip else None, raising=False
+    )
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: is_avail)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: cap)
+    dev = torch.device(dev_str)
+
+    monkeypatch.setattr(dsa_indexer, "_is_cuda", is_avail and not is_hip)
+    monkeypatch.setattr(
+        dsa_indexer, "can_use_tiny_gemm", lambda n, k: True, raising=False
+    )
+    expected_max_m = (
+        dsa_indexer._WK_WEIGHTS_TINY_GEMM_MAX_M if expected_sm90_plus else -1
+    )
+    assert dsa_indexer._wk_weights_tiny_gemm_max_m(160, 6144) == expected_max_m
+
+    monkeypatch.setattr(
+        dp_collective,
+        "v2_push_slot_bytes",
+        lambda group: 1024 * 1024 * 16,
+    )
+    monkeypatch.setattr(
+        dp_collective.sp_collective, "register_comm", lambda *a, **k: None
+    )
+
+    class _FakeAR(dp_collective.CustomAllReduceV2):
+        def __init__(self):
+            self.disabled = False
+            self.has_multicast = True
+            self.group = None
+            self.obj = object()
+            self._ipc_manager = None
+
+        def __del__(self):
+            pass
+
+    group = SimpleNamespace(
+        world_size=4,
+        ca_comm=_FakeAR(),
+        _dp_collective_key="k",
+        unique_name="tp",
+    )
+    src = _FakeTensor((4, 6144), dtype=torch.bfloat16, device=dev)
+    dst = _FakeTensor((16, 6144), dtype=torch.bfloat16, device=dev)
+    src.untyped_storage = lambda: SimpleNamespace(data_ptr=lambda: 0x1000)
+    dst.untyped_storage = lambda: SimpleNamespace(data_ptr=lambda: 0x2000)
+    src.element_size = lambda: 2
+    dst.element_size = lambda: 2
+    tuning = dp_collective._prepare(group, src, dst, src, gather=True)
+    assert (tuning is not None) is expected_sm10
+
+    monkeypatch.setattr(
+        fp8_block_gemv,
+        "load_jit",
+        lambda *a, **k: SimpleNamespace(ok=True),
+    )
+    monkeypatch.setattr(fp8_block_gemv, "is_arch_support_pdl", lambda: True)
+    if expected_sm10:
+        assert fp8_block_gemv._jit_module.__wrapped__(1, 2048, 4, 2, 1, 0).ok is True
+    else:
+        with pytest.raises(RuntimeError, match="fp8_block_gemv targets SM100"):
+            fp8_block_gemv._jit_module.__wrapped__(1, 2048, 4, 2, 1, 0)
+
+    fake_fi = SimpleNamespace(__version__="0.7.3")
+    monkeypatch.setitem(sys.modules, "flashinfer", fake_fi)
+    monkeypatch.setitem(sys.modules, "flashinfer.fused_moe", SimpleNamespace())
+    monkeypatch.setitem(
+        sys.modules,
+        "flashinfer.fused_moe.core",
+        SimpleNamespace(_build_trtllm_moe_namespace=lambda *a, **k: None),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "flashinfer.jit",
+        SimpleNamespace(env=SimpleNamespace(FLASHINFER_CSRC_DIR=None)),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "flashinfer.jit.core",
+        SimpleNamespace(gen_jit_spec=lambda *a, **k: None),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "flashinfer.jit.fused_moe",
+        SimpleNamespace(trtllm_gen_fused_moe_build_inputs=lambda *a, **k: None),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "flashinfer.jit.utils",
+        SimpleNamespace(write_if_different=lambda *a, **k: None),
+    )
+    if not expected_sm100_103:
+        with pytest.raises(RuntimeError, match="requires SM100 or SM103"):
+            trtllm_local_rows._local_rows_module.__wrapped__()
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

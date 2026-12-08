@@ -3,15 +3,18 @@ and the standalone fp8 group-128 quant it replaces."""
 
 import unittest
 
+import pytest
 import torch
 
-from sglang.kernels.ops.moe.sigmoid_topk_fp8_quant import sigmoid_topk_fp8_quant
 from sglang.kernels.ops.moe.moe_fused_gate import moe_fused_gate
+from sglang.kernels.ops.moe.sigmoid_topk_fp8_quant import sigmoid_topk_fp8_quant
 from sglang.kernels.ops.quantization.fp8_kernel import per_token_group_quant_fp8
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 H, N, K, SCALE = 6144, 256, 8, 2.5
 

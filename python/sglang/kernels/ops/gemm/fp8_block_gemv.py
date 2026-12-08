@@ -21,6 +21,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.kernels.ops._cuda_arch_guard import is_cuda_sm
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -67,7 +68,7 @@ def _jit_module(
 ) -> Module:
     """The plain GEMV at ``world_size`` 0, else the one that also pushes its output
     into a ``world_size``-rank push plane."""
-    if torch.cuda.get_device_capability()[0] != 10:
+    if not is_cuda_sm(10):
         raise RuntimeError("fp8_block_gemv targets SM100 (DeepGEMM's UE8M0 layout)")
     params = (m, k, num_warps, blocks_per_warp, split, is_arch_support_pdl())
     if world_size == 0:

@@ -4,6 +4,7 @@ from typing import NamedTuple
 
 import torch
 
+from sglang.kernels.ops._cuda_arch_guard import is_cuda_sm
 from sglang.kernels.ops.communication import sp_collective
 from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
     CustomAllReduceV2,
@@ -33,7 +34,7 @@ def _prepare(group, source, output, local, *, gather):
         not isinstance(comm, CustomAllReduceV2)
         or comm.disabled
         or not comm.has_multicast
-        or torch.cuda.get_device_capability(local.device)[0] != 10
+        or not is_cuda_sm(10, local.device)
     ):
         return None
     rows = local.shape[0]

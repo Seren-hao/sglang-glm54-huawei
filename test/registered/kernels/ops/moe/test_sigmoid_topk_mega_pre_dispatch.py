@@ -17,6 +17,8 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+
 N, K, RSF = 256, 8, 2.5
 ROWS = (1, 4, 8, 16, 32, 64, 128)
 

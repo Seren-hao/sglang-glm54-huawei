@@ -1199,9 +1199,10 @@ class OpenAIServingChat(OpenAIServingBase):
         pre-rendered input_ids with single placeholder ids and leave the text
         empty; pass those through rather than re-tokenizing an empty prompt.
         """
-        # A lossy text round-trip makes the rendered prompt unusable, so send the
-        # ids instead. Only when nothing needs placeholder expansion: with media
-        # attached the MM processor still has to tokenize the text itself.
+        # A lossy text round-trip makes the rendered prompt unusable, and the
+        # text-only VLM fast path intentionally skips decoding prompt_ids back
+        # to text (leaving processed_messages.prompt empty). In both cases,
+        # send input_ids directly when no media requires placeholder expansion.
         prefers_prompt_ids = (
             self._prompt_text_round_trip_is_lossy
             and isinstance(processed_messages.prompt_ids, list)
@@ -1211,7 +1212,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 or processed_messages.video_data
                 or processed_messages.audio_data
             )
-        )
+        ) or self._can_reuse_text_only_prompt_ids(processed_messages, is_multimodal)
         if (
             is_multimodal
             and not chat_encoding.spec_renders_prompt_ids(self.chat_encoding_spec)
@@ -1321,9 +1322,7 @@ class OpenAIServingChat(OpenAIServingBase):
         )
 
         # Handle single vs multiple requests
-        if request.input_ids is not None or self._can_reuse_text_only_prompt_ids(
-            processed_messages, is_multimodal
-        ):
+        if request.input_ids is not None:
             prompt_kwargs = {"input_ids": processed_messages.prompt_ids}
         else:
             prompt_key, prompt_value = self._engine_prompt(

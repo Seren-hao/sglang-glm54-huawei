@@ -151,7 +151,7 @@ AR_PUSH void fused_all_reduce_2shot(const __grid_constant__ PushParams<kWorldSiz
     x = poll.wait_reduce_except(p.rank, vid, partial);
     VecLamport<bf16_t>::clear_pos_zero(x.data());
 #pragma unroll
-    for (uint32_t i = 1; i < kWorldSize; ++i) {  // rank-rotated order: measured faster than 0..W-1 on GB300 at 4 ranks
+    for (uint32_t i = 1; i < kWorldSize; ++i) {  // rank-rotated order reduces fan-out contention across ranks
       port.store((p.rank + i) % kWorldSize, vid, x);
     }
   } else {

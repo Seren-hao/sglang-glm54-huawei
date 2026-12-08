@@ -23,6 +23,8 @@ from sglang.test.kernels.utils import multigpu_pytest_main
 
 register_cuda_ci(est_time=120, stage="extra-b", runner_config="8-gpu-b300")
 
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+
 # GLM-5-LP's routed experts on 8 ranks
 E, TOP_K, HIDDEN, INTER, TOKENS_PER_RANK = 32, 8, 6144, 2048, 32
 

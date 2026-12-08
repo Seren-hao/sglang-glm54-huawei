@@ -6,6 +6,10 @@ from pathlib import Path
 import torch
 
 from sglang.kernels.jit.utils import cache_once
+from sglang.kernels.ops._cuda_arch_guard import (
+    SM100_SM103_CAPABILITIES,
+    is_cuda_sm_in,
+)
 
 
 @cache_once
@@ -20,7 +24,7 @@ def _local_rows_module():
 
     if flashinfer.__version__ != "0.7.3":
         raise RuntimeError("TRTLLM local-row MoE requires FlashInfer 0.7.3")
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+    if not is_cuda_sm_in(SM100_SM103_CAPABILITIES):
         raise RuntimeError("TRTLLM local-row MoE requires SM100 or SM103")
 
     source_path = (

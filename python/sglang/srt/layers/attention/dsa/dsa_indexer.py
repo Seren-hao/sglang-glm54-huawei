@@ -8,6 +8,7 @@ import torch
 from einops import rearrange
 
 from sglang.kernels.fused_op import BaseFusedOp
+from sglang.kernels.ops._cuda_arch_guard import is_cuda_sm_at_least
 from sglang.kernels.ops.attention.dsa.fp8_fused_writer_hip import (
     aiter_fused_fp8_qk_write,
     aiter_fused_fp8_writer_available,
@@ -178,7 +179,7 @@ def _wk_weights_tiny_gemm_max_m(n: int, k: int) -> int:
     if (
         not _is_cuda
         or (n, k) not in _WK_WEIGHTS_TINY_GEMM_SHAPES
-        or torch.cuda.get_device_capability()[0] < 9
+        or not is_cuda_sm_at_least(9)
     ):
         return -1
     return _WK_WEIGHTS_TINY_GEMM_MAX_M if can_use_tiny_gemm(n, k) else -1

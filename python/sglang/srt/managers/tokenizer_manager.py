@@ -1779,6 +1779,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # truncation below could cut the prompt.
         self._validate_joint_schema_request(obj, input_ids)
         input_len = len(input_ids) if input_ids is not None else 0
+        if (
+            isinstance(obj, GenerateReqInput)
+            and input_len == 0
+            and obj.input_embeds is None
+            and not obj.need_wait_for_mm_inputs
+            and obj.session_params is None
+            and not self.model_config.is_encoder_decoder
+        ):
+            raise ValueError(
+                "Input prompt is empty after tokenization; provide non-empty input."
+            )
         error_msg = get_input_length_error(
             input_len, self.max_req_input_len, is_multimodal=is_multimodal
         )
