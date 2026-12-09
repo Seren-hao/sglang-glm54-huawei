@@ -128,6 +128,7 @@ class MLADraftRegion(msgspec.Struct, frozen=True, kw_only=True):
     store_dtype: torch.dtype
     kv_dtype: Optional[torch.dtype] = None
     token_replicas: int = 1
+    index_geometry: Optional[Any] = None  # IndexKeyGeometry
 
     def validate(self):
         assert self.lane_num > 0 and self.token_replicas > 0
@@ -136,10 +137,11 @@ class MLADraftRegion(msgspec.Struct, frozen=True, kw_only=True):
     def resolved_kv_dtype(self):
         return self.store_dtype if self.kv_dtype is None else self.kv_dtype
 
+    def row_bytes(self) -> int:
+        return (self.kv_lora_rank + self.qk_rope_head_dim) * self.store_dtype.itemsize
+
     def entry_bytes(self):
-        return self.lane_num * align_part_offset(
-            (self.kv_lora_rank + self.qk_rope_head_dim) * self.store_dtype.itemsize
-        )
+        return self.lane_num * align_part_offset(self.row_bytes())
 
     def parts(self, offset_bytes):
         width = self.kv_lora_rank + self.qk_rope_head_dim
@@ -158,6 +160,7 @@ class MLADraftRegion(msgspec.Struct, frozen=True, kw_only=True):
 class DraftMLAGeometry(msgspec.Struct, frozen=True, kw_only=True):
     kv_lora_rank: int
     qk_rope_head_dim: int
+    index_geometry: Optional[Any] = None  # IndexKeyGeometry
 
 
 class DraftKVGeometry(msgspec.Struct, frozen=True, kw_only=True):
@@ -333,6 +336,7 @@ class DenseHostKind(HostKind):
                 qk_rope_head_dim=geometry.qk_rope_head_dim,
                 store_dtype=store_dtype,
                 kv_dtype=kv_dtype,
+                index_geometry=geometry.index_geometry,
             )
         assert isinstance(geometry, DraftKVGeometry), geometry
         return DenseDraftRegion(
@@ -603,7 +607,12 @@ def draft_kv_profile(
     its runner will resolve it, so a window equal to a target's shares its sub-pool.
     """
     from sglang.srt.configs.hybrid_arch import mambaish_config
-    from sglang.srt.configs.model_config import AttentionArch
+    from sglang.srt.configs.model_config import (
+        AttentionArch,
+        get_dsa_index_head_dim,
+        is_deepseek_dsa,
+    )
+    from sglang.srt.mem_cache.kv.decl import IndexKeyGeometry
 
     mc = draft_model_config
     if num_depths is None:
@@ -614,6 +623,14 @@ def draft_kv_profile(
     assert set(window_ids) <= set(range(num_layers)), (
         f"draft window layer ids {window_ids} outside range({num_layers})"
     )
+    hf_config = getattr(mc, "hf_config", None)
+    draft_index_geometry = (
+        IndexKeyGeometry(index_head_dim=int(get_dsa_index_head_dim(hf_config)))
+        if hf_config is not None
+        and is_deepseek_dsa(hf_config)
+        and getattr(hf_config, "index_head_dim", None) is not None
+        else None
+    )
     kinds: Dict[str, DraftLayerSet] = {}
     full_ids = tuple(i for i in range(num_layers) if i not in window_ids)
     if full_ids:
@@ -623,6 +640,7 @@ def draft_kv_profile(
             geometry=DraftMLAGeometry(
                 kv_lora_rank=int(mc.kv_lora_rank),
                 qk_rope_head_dim=int(mc.qk_rope_head_dim),
+                index_geometry=draft_index_geometry,
             )
             if mc.attention_arch == AttentionArch.MLA
             else DraftKVGeometry(

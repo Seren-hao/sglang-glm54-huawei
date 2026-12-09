@@ -577,11 +577,11 @@ The window sub-pool also runs on the
 [unified memory pool](/docs/advanced_features/unified_memory) with
 `--enable-unified-memory`, which holds the two sub-pools in one arena that
 resizes between them instead of two fixed pools. It requires
-`--dsa-prefill-backend trtllm --dsa-decode-backend trtllm`: the arena keeps
-every layer of a token in one entry, so a layer's KV rows are strided by the
-entry, and trtllm-gen is the sparse route measured to address that layout (it
-reads by row id from the base pointer, so the stride rides in the sparse
-index).
+`--dsa-prefill-backend trtllm --dsa-decode-backend trtllm`: the arena packs
+each `full` page's raw latent rows layer by layer beside its indexer keys in a
+composite page unit, and trtllm-gen is the sparse route measured to address
+that layout (it reads by row id from the base pointer, so the page stride rides
+in the sparse index).
 
 The window sub-pool combines with
 [prefill context parallelism](#prefill-context-parallelism), under the same KV

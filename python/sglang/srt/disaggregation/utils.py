@@ -283,7 +283,6 @@ def _state_rows(storage, state_types: Sequence, state_indices: Optional[Sequence
 
     if state_indices is None:
         return
-    page_parts = storage.plan.page_part_entries()
     # State entries are registered in the storage's wire order, so the i-th
     # entry carries the i-th wire entry's sub-pool.
     for entry, state_type, ids in zip(
@@ -291,10 +290,7 @@ def _state_rows(storage, state_types: Sequence, state_indices: Optional[Sequence
     ):
         if (
             ids is None
-            or (
-                entry.part not in (KV_PART, STATE_PART)
-                and (entry.sub_pool, entry.part) not in page_parts
-            )
+            or entry.part not in (KV_PART, STATE_PART)
             or _wire_state_type(entry.state_type) != _wire_state_type(state_type)
         ):
             continue

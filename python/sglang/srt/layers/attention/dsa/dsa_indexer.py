@@ -2929,7 +2929,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             page_size = pool.index_page_size
             buf = pool.get_index_k_with_scale_buffer(layer_id=layer_id)
             kv_cache = buf.view(-1, page_size, 132).view(fp8_dtype)
-            out_loc = forward_batch.out_cache_loc
+            out_loc = out_cache_loc
             if dcp_size > 1:
                 out_loc = dsa_indexer_hip.dcp_local_store_loc(
                     forward_batch, layer_id, out_loc, dcp_size, dcp_rank

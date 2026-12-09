@@ -87,11 +87,52 @@ def parse_cuda_graph_config(server_args: Any):
         )
 
     # ---- Explicit JSON config (highest precedence) ----
+    json_backend_phases: set = set()
     for phase, phase_config in explicit_input.items():
         if not isinstance(phase_config, dict):
             continue
         for key, value in phase_config.items():
             _set(phase, key, value)
+            if key == "backend":
+                json_backend_phases.add(phase)
+
+    # Warn only when the final resolved backend actually overrides a
+    # --disable-*-cuda-graph flag, distinguishing JSON vs convenience-flag sources.
+    for phase, disable_flag, convenience_backend in (
+        (
+            Phase.DECODE,
+            cfg.disable_decode_cuda_graph,
+            cfg.cuda_graph_backend_decode,
+        ),
+        (
+            Phase.PREFILL,
+            cfg.disable_prefill_cuda_graph,
+            cfg.cuda_graph_backend_prefill,
+        ),
+    ):
+        resolved_backend = getattr(config, phase).backend
+        if not disable_flag or resolved_backend == Backend.DISABLED:
+            continue
+        if phase in json_backend_phases:
+            logger.warning(
+                "--cuda-graph-config %s.backend=%s overrides --disable-%s-cuda-graph; "
+                'set %s.backend="disabled" to disable %s CUDA graphs.',
+                phase,
+                resolved_backend,
+                phase,
+                phase,
+                phase,
+            )
+        elif convenience_backend is not None:
+            logger.warning(
+                "--cuda-graph-backend-%s=%s overrides --disable-%s-cuda-graph; "
+                "pass --cuda-graph-backend-%s=disabled to disable %s CUDA graphs.",
+                phase,
+                resolved_backend,
+                phase,
+                phase,
+                phase,
+            )
 
     declare_resolution(
         server_args,

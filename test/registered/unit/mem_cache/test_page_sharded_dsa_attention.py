@@ -210,11 +210,12 @@ def _attention_backend(pool, req_to_token, device, prefill_impl="flashmla_sparse
     backend.hisparse_coordinator = None
     backend.flashmla_prefill_token_packing = False
     backend._trtllm_fused_q = False
-    backend.device_sm_major = (
-        torch.cuda.get_device_capability()[0]
+    backend.device_capability = (
+        torch.cuda.get_device_capability()
         if torch.device(device).type == "cuda"
-        else 0
+        else (0, 0)
     )
+    backend.device_sm_major = backend.device_capability[0]
     backend.flashmla_sparse_head_padding = (
         DeepseekSparseAttnBackend._flashmla_sparse_head_padding(
             device_sm_major=backend.device_sm_major,

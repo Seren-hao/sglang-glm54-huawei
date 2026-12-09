@@ -17,7 +17,6 @@ from sglang.srt.mem_cache.kv.decl import (
     INDEX_K_PART,
     KV_PART,
     STATE_PART,
-    DerivedPartDecl,
     FullLifetime,
     IndexKeyGeometry,
     KVLayerDecl,
@@ -37,12 +36,14 @@ from sglang.srt.mem_cache.kv.decl import (
 )
 from sglang.srt.mem_cache.kv.layout.base import SubPoolSpec, _store_dtype_for
 from sglang.srt.mem_cache.kv.layout.composite import (
+    DRAFT_KV_PART,
     CompositeSubPoolSpec,
     LayerMajorRows,
     PageBlobs,
     UnitPart,
     UnitPartGeometry,
 )
+from sglang.srt.mem_cache.kv.layout.index_key import DRAFT_INDEX_K_PART
 from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec
 from sglang.srt.mem_cache.kv.layout.mla import MLASubPoolSpec
 from sglang.srt.mem_cache.kv.layout.request import RequestSubPoolSpec
@@ -231,7 +232,6 @@ class KVStoragePlan(msgspec.Struct, frozen=True, kw_only=True):
     sub_pools: Tuple[PlannedSubPool, ...]
     fused_draft: Optional[FusedDraftPlacement] = None
     scratch: Tuple[ScratchDecl, ...] = ()
-    derived_parts: Tuple[DerivedPartDecl, ...] = ()
 
     def storage_format_tag(self) -> Optional[str]:
         """Separate persisted payloads by their layout and producer identity."""
@@ -388,20 +388,6 @@ class KVStoragePlan(msgspec.Struct, frozen=True, kw_only=True):
             for s in self.sub_pools
             if s.external.wire is not None
         ]
-        groups = {}
-        for declared in self.derived_parts:
-            if declared.wire is not None:
-                key = (declared.sub_pool, declared.wire)
-                groups.setdefault(
-                    key,
-                    WireEntry(
-                        sub_pool=declared.sub_pool,
-                        part=declared.wire,
-                        state_type=declared.wire,
-                        key=self.sub_pool(declared.sub_pool).external.wire_key,
-                    ),
-                )
-        entries.extend(groups.values())
         unknown = [e.state_type for e in entries if e.state_type not in _WIRE_ORDER]
         if unknown:
             raise ValueError(f"PD transfers have no state type for {unknown}")
@@ -410,15 +396,6 @@ class KVStoragePlan(msgspec.Struct, frozen=True, kw_only=True):
                 entries,
                 key=lambda e: (_WIRE_ORDER.index(e.state_type), e.key),
             )
-        )
-
-    def page_part_entries(self) -> frozenset:
-        """``(sub_pool, part)`` of the wire entries that carry page parts: their
-        ids name the sub-pool's physical pages, as its own token KV's do."""
-        return frozenset(
-            (declared.sub_pool, declared.wire)
-            for declared in self.derived_parts
-            if declared.wire is not None
         )
 
 
@@ -510,8 +487,7 @@ def _has_unit_view(geometry: PartGeometry) -> bool:
     return isinstance(geometry, (UnitPartGeometry, IndexKeyGeometry)) or (
         isinstance(geometry, MLAGeometry)
         and geometry.layer_major
-        and geometry.row_format is not None
-        and geometry.row_format.name == FP8_DS_MLA
+        and (geometry.row_format is None or geometry.row_format.name == FP8_DS_MLA)
     )
 
 
@@ -589,19 +565,48 @@ def _composite_spec(
     grow_direction: str,
     fused_draft: Optional[FusedDraftPlacement],
 ) -> CompositeSubPoolSpec:
-    if fused_draft is not None and fused_draft.region(name) is not None:
-        raise ValueError(
-            f"a fused draft cannot ride in composite sub-pool {name!r} yet"
+    draft_region = None if fused_draft is None else fused_draft.region(name)
+    unit_parts: List[UnitPart] = [
+        _unit_part(
+            parts[0].geometry, name=parts[0].name, layer_num=len(parts[0].layer_ids)
+        )
+    ]
+    if draft_region is not None:
+        if (
+            not isinstance(draft_region, MLADraftRegion)
+            or draft_region.token_replicas != 1
+        ):
+            raise ValueError(
+                f"a fused draft cannot ride in composite sub-pool {name!r} yet"
+            )
+        # Keep draft latent rows immediately after target KV rows so both stay
+        # row-aligned before any variable-width per-page blobs.
+        unit_parts.append(
+            LayerMajorRows(
+                name=DRAFT_KV_PART,
+                layer_num=draft_region.lane_num,
+                row_bytes=draft_region.row_bytes(),
+            )
+        )
+    unit_parts.extend(
+        _unit_part(p.geometry, name=p.name, layer_num=len(p.layer_ids))
+        for p in parts[1:]
+    )
+    if draft_region is not None and draft_region.index_geometry is not None:
+        unit_parts.append(
+            PageBlobs(
+                name=DRAFT_INDEX_K_PART,
+                layer_num=draft_region.lane_num,
+                bytes_per_token=draft_region.index_geometry.bytes_per_token,
+            )
         )
     return CompositeSubPoolSpec(
         name=name,
         layer_num=len(parts[0].layer_ids),
         grow_direction=grow_direction,
         page_size=page_size,
-        parts=tuple(
-            _unit_part(p.geometry, name=p.name, layer_num=len(p.layer_ids))
-            for p in parts
-        ),
+        parts=tuple(unit_parts),
+        draft_region=draft_region,
     )
 
 
@@ -674,7 +679,6 @@ def plan_kv_storage(
     page_size: int,
     fused_draft: Optional[FusedDraftPlacement] = None,
     speculative_num_draft_tokens: Optional[int] = None,
-    derived_parts: Sequence[DerivedPartDecl] = (),
 ) -> KVStoragePlan:
     """The unified-buffer plan for these declarations."""
     assert page_size >= 1, f"page_size must be >= 1, got {page_size}"
@@ -816,27 +820,9 @@ def plan_kv_storage(
                         )
                     )
                 )
-    names = {s.name for s in sub_pools}
-    for derived in derived_parts:
-        if derived.sub_pool not in names:
-            raise ValueError(
-                f"derived part {derived.part.name!r} has no owning sub-pool"
-            )
-    wire_owners = {}
-    for declared in derived_parts:
-        if declared.wire is None:
-            continue
-        if declared.wire not in _WIRE_ORDER:
-            raise ValueError(f"unknown transfer wire name {declared.wire!r}")
-        owner = ("page", declared.sub_pool)
-        if wire_owners.setdefault(declared.wire, owner) != owner:
-            raise ValueError(
-                f"wire component {declared.wire!r} mixes allocation domains"
-            )
     return KVStoragePlan(
         page_size=page_size,
         sub_pools=tuple(sub_pools),
         fused_draft=fused_draft,
         scratch=tuple(scratch),
-        derived_parts=tuple(derived_parts),
     )

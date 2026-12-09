@@ -313,13 +313,10 @@ def storage_parts(storage) -> SimpleNamespace:
     )
 
 
-def plan_stand_in(
-    arena: SpecArena, fused_draft=None, derived_parts=()
-) -> SimpleNamespace:
+def plan_stand_in(arena: SpecArena, fused_draft=None) -> SimpleNamespace:
     """What draft binding reads of a plan, over a test arena's specs."""
     return SimpleNamespace(
         fused_draft=fused_draft,
-        derived_parts=tuple(derived_parts),
         sub_pool=lambda name: SimpleNamespace(
             spec=arena.spec(name),
             lifetime=FullLifetime()

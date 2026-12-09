@@ -1,61 +1,15 @@
-"""A sparse-attention indexer's keys: one blob per page per layer (the page's
-keys, then their scales), addressed by physical page, read and written by the
-paged index kernels.
+"""A sparse-attention indexer's keys as a part of a composite unit: one blob per
+page per layer (the page's keys, then their scales), addressed by physical page,
+read and written by the paged index kernels."""
 
-The blobs live either inside a composite unit, beside layer-major latent rows,
-or as a page part of a plain sub-pool (`index_key_page_part`). The latter keeps
-the token entries one uniform stride, which the readers that index latent rows
-by slot need."""
-
-from typing import Sequence, Tuple
+from typing import Optional, Sequence, Tuple
 
 import torch
 
-from sglang.srt.mem_cache.kv.decl import (
-    INDEX_K_PART,
-    DerivedPartDecl,
-    IndexKeyGeometry,
-    TensorPartDecl,
-)
+from sglang.srt.mem_cache.kv.decl import INDEX_K_PART, IndexKeyGeometry
 from sglang.srt.mem_cache.kv.layout.composite import CompositeSubPoolSpec
 
-# The PD state type index keys travel as, by physical page; both peers list the
-# target's layers then a fused draft's lanes, in the same order.
-INDEX_KEYS_WIRE = "dsa"
 DRAFT_INDEX_K_PART = "draft_index_k"
-
-
-def index_key_page_part(
-    *,
-    sub_pool: str,
-    name: str,
-    layer_ids: Sequence[int],
-    page_size: int,
-    geometry: IndexKeyGeometry,
-) -> DerivedPartDecl:
-    """``layer_ids``' index keys as a page part of ``sub_pool``."""
-    return DerivedPartDecl(
-        sub_pool=sub_pool,
-        part=TensorPartDecl(
-            name=name,
-            shape=(page_size * geometry.bytes_per_token,),
-            dtype=torch.uint8,
-            layer_ids=tuple(layer_ids),
-        ),
-        wire=INDEX_KEYS_WIRE,
-    )
-
-
-def page_part_geometry(part: TensorPartDecl, page_size: int) -> IndexKeyGeometry:
-    """The FP8 key geometry whose page blob ``part`` declares."""
-    bytes_per_token = part.shape[0] // page_size
-    block = IndexKeyGeometry.quant_block_size
-    geometry = IndexKeyGeometry(index_head_dim=bytes_per_token * block // (block + 4))
-    assert geometry.bytes_per_token * page_size == part.shape[0], (
-        f"page part {part.name!r} of {part.shape[0]} bytes per page does not hold "
-        f"FP8 index keys of {page_size}-token pages"
-    )
-    return geometry
 
 
 class IndexKeyView:
@@ -98,34 +52,17 @@ class IndexKeyView:
         geometry: IndexKeyGeometry,
         page_size: int,
         model_layer_ids: Tuple[int, ...],
+        part_name: str = INDEX_K_PART,
+        layer_index: Optional[Sequence[int]] = None,
     ) -> "IndexKeyView":
         """The index keys a composite sub-pool's units hold, pages a unit apart."""
+        buffers = spec.part_views(arena, part_name)
+        if layer_index is not None:
+            buffers = [buffers[i] for i in layer_index]
         return cls(
-            buffers=spec.part_views(arena, INDEX_K_PART),
+            buffers=buffers,
             sub_pool_name=spec.name,
             geometry=geometry,
-            page_size=page_size,
-            model_layer_ids=model_layer_ids,
-        )
-
-    @classmethod
-    def in_page_part(
-        cls,
-        *,
-        arena,
-        derived: DerivedPartDecl,
-        page_size: int,
-        layer_index: Sequence[int],
-        model_layer_ids: Tuple[int, ...],
-    ) -> "IndexKeyView":
-        """The index keys a page part of a plain sub-pool holds, for the part's
-        layers at ``layer_index`` (the part's own layer order), named
-        ``model_layer_ids`` by the runner that reads them."""
-        tensor = arena.page_parts[derived.sub_pool].tensors[derived.part.name]
-        return cls(
-            buffers=[tensor[i] for i in layer_index],
-            sub_pool_name=derived.sub_pool,
-            geometry=page_part_geometry(derived.part, page_size),
             page_size=page_size,
             model_layer_ids=model_layer_ids,
         )

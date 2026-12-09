@@ -600,6 +600,7 @@ def _plain_row_write(
         and w.cache_k_nope.data_ptr() == nope.data_ptr()
         and w.cache_k_rope.data_ptr() == rope.data_ptr()
         and w.kv_buffer.element_size() == 1
+        and w.kv_buffer.dim() <= 3
         and paged_layout(w.kv_buffer) is None
     ):
         return w
@@ -765,12 +766,18 @@ def forward_fused_h64_decode(
             leading_in_range=True,
         )
         kv_a = backend.kv_layers.read(layer.loop_prefix_layer_id).key()
-        kv_b = (
-            backend.kv_layers.read(layer.layer_id).key().view(-1, backend.kv_cache_dim)
-        )
+        kv_b = backend.kv_layers.read(layer.layer_id).key()
     else:
         # The kernel skips padding rows, whose Top-K may read the reserved slot 0.
         valid_rows = valid_query_rows(forward_batch, num_rows)
+    row_a = backend.sparse_rows(kv_a)
+    kv_a_2d = row_a.rows_2d
+    idx_a = row_a.row_ids(prefix_slots)
+    kv_b_2d = None
+    if kv_b is not None:
+        row_b = backend.sparse_rows(kv_b)
+        kv_b_2d = row_b.rows_2d
+        idx_b = row_b.row_ids(idx_b)
     if prep is not None:
         if query.data_ptr() != prep.q.data_ptr():
             raise RuntimeError(
@@ -779,9 +786,9 @@ def forward_fused_h64_decode(
         prep.run()
     out = sparse_mla_dual_bank_decode_fp8_h64(
         q=query.view(num_rows, FUSED_H64_HEADS, -1),
-        kv_a=kv_a.view(-1, backend.kv_cache_dim),
-        idx_a=prefix_slots,
-        kv_b=kv_b,
+        kv_a=kv_a_2d,
+        idx_a=idx_a,
+        kv_b=kv_b_2d,
         idx_b=idx_b,
         sm_scale=sm_scale,
         valid_rows=valid_rows,
@@ -935,6 +942,13 @@ def forward_split_decode(
         kv_a, idx_a = dequant_selected(kv_a, idx_a, keep_physical_slots=compact_kv)
         if kv_b is not None:
             kv_b, idx_b = dequant_selected(kv_b, idx_b, keep_physical_slots=compact_kv)
+    elif not packed:
+        if kv_a.dim() == 4:
+            row_a = backend.sparse_rows(kv_a)
+            kv_a, idx_a = row_a.rows_2d, row_a.row_ids(idx_a)
+        if kv_b is not None and kv_b.dim() == 4:
+            row_b = backend.sparse_rows(kv_b)
+            kv_b, idx_b = row_b.rows_2d, row_b.row_ids(idx_b)
     direct_output = (
         single_split_output
         and (fused_fp4 or (compact_kv and num_rows == 48))
@@ -1026,6 +1040,7 @@ def _flashmla_split_decode(
     q = q[:, : layer.tp_q_head_num].unsqueeze(1)
     key = (num_rows, slots.shape[-1], extra_kv is not None, kv.dtype)
     schedule = _flashmla_schedule(backend, forward_batch, key)
+    expanded_fp4 = False
     if (
         kv.dtype == torch.uint8
         and backend.loop_fused_fp4_decode is None
@@ -1044,6 +1059,16 @@ def _flashmla_split_decode(
         kv, slots = gather_unique_dsa_fp4(kv, slots)
         if extra_kv is not None:
             extra_kv, extra_slots = gather_unique_dsa_fp4(extra_kv, extra_slots)
+        expanded_fp4 = True
+    if not expanded_fp4 and kv.dtype != torch.uint8:
+        if kv.dim() == 4 or kv.stride(0) != kv.shape[-1]:
+            row_a = backend.sparse_rows(kv)
+            kv, slots = row_a.rows_2d, row_a.row_ids(slots)
+        if extra_kv is not None and (
+            extra_kv.dim() == 4 or extra_kv.stride(0) != extra_kv.shape[-1]
+        ):
+            row_b = backend.sparse_rows(extra_kv)
+            extra_kv, extra_slots = row_b.rows_2d, row_b.row_ids(extra_slots)
     extra = {}
     if extra_kv is not None:
         extra = dict(

@@ -404,11 +404,9 @@ class _UnifiedSparseRows(msgspec.Struct, frozen=True, kw_only=True):
     """How a sparse-attention model's full layers store their latent rows and
     the indexer keys on the unified pool.
 
-    ``row_format`` None keeps raw latent rows token-major, read by trtllm-gen by
-    row id; the index keys are then a page part of the sub-pool
-    (`index_key_page_part`). Otherwise the rows are block-scaled and laid out
-    layer-major beside their index keys in one unit, for the flashmla_kv
-    kernels.
+    Both raw latent rows (`row_format` None, read by trtllm-gen by row id) and
+    block-scaled FP8 rows (`fp8_ds_mla`, read by flashmla_kv) are laid out
+    layer-major beside their index keys in one composite unit.
     """
 
     row_format: Optional[Any]  # MLARowFormat
@@ -1246,53 +1244,6 @@ class KVCacheConfigurator:
             index_geometry=index_geometry,
         )
 
-    def _kv_derived_parts(self, placement) -> tuple:
-        """The page parts the unified plan keeps beside the owner's token
-        entries: a sparse model's index keys when its latent rows stay raw, for
-        the target's indexer layers and a fused sparse draft's lanes."""
-        if not self.use_mla_backend:
-            return ()
-        from sglang.srt.mem_cache.kv.decl import INDEX_K_PART, IndexKeyGeometry
-        from sglang.srt.mem_cache.kv.layout.index_key import (
-            DRAFT_INDEX_K_PART,
-            index_key_page_part,
-        )
-
-        sparse = self._unified_sparse_attention(self._unified_full_layer_ids())
-        if sparse is None or sparse.row_format is not None:
-            return ()
-        owner = self._unified_host_names()[0]
-        parts = []
-        if sparse.index_layer_ids:
-            parts.append(
-                index_key_page_part(
-                    sub_pool=owner,
-                    name=INDEX_K_PART,
-                    layer_ids=sparse.index_layer_ids,
-                    page_size=self.page_size,
-                    geometry=sparse.index_geometry,
-                )
-            )
-        region = None if placement is None else placement.region(owner)
-        draft = self.spec_aux_config.draft_model_config
-        if (
-            region is not None
-            and draft is not None
-            and is_deepseek_dsa(draft.hf_config)
-        ):
-            parts.append(
-                index_key_page_part(
-                    sub_pool=owner,
-                    name=DRAFT_INDEX_K_PART,
-                    layer_ids=range(region.lane_num),
-                    page_size=self.page_size,
-                    geometry=IndexKeyGeometry(
-                        index_head_dim=get_dsa_index_head_dim(draft.hf_config)
-                    ),
-                )
-            )
-        return tuple(parts)
-
     def _unified_full_layer_ids(self) -> list:
         """This stage's full-attention layer ids, as the unified plan declares
         them."""
@@ -1338,7 +1289,7 @@ class KVCacheConfigurator:
                 qk_rope_head_dim=self.model_config.qk_rope_head_dim,
                 kv_cache_dtype=self.kv_cache_dtype,
             )
-            if sparse is not None and sparse.row_format is not None:
+            if sparse is not None:
                 full_geometry = MLAGeometry(
                     kv_lora_rank=self.model_config.kv_lora_rank,
                     qk_rope_head_dim=self.model_config.qk_rope_head_dim,
@@ -1346,12 +1297,13 @@ class KVCacheConfigurator:
                     row_format=sparse.row_format,
                     layer_major=True,
                 )
-                full_layer_parts = (
-                    FullLayerParts(
-                        layer_ids=sparse.index_layer_ids,
-                        geometry=sparse.index_geometry,
-                    ),
-                )
+                if sparse.index_layer_ids:
+                    full_layer_parts = (
+                        FullLayerParts(
+                            layer_ids=sparse.index_layer_ids,
+                            geometry=sparse.index_geometry,
+                        ),
+                    )
         elif has_window:
             geometry = self._unified_swa_head_geometry()
             full_geometry = MHAGeometry(
@@ -1742,7 +1694,6 @@ class KVCacheConfigurator:
             self._kv_layer_decls(),
             page_size=self.page_size,
             fused_draft=placement,
-            derived_parts=self._kv_derived_parts(placement),
         )
         return plan.sub_pool(sub_pool_name).spec.entry_bytes()
 
@@ -4068,7 +4019,6 @@ class KVCacheConfigurator:
                 speculative_num_draft_tokens=None
                 if _pd_prefill_skips_mamba_spec_state()
                 else max_speculative_num_draft_tokens(),
-                derived_parts=self._kv_derived_parts(placement),
             )
         from sglang.srt.mem_cache.kv.decl import StateLifetime, WindowLifetime
 

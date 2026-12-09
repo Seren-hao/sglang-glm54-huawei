@@ -13,6 +13,7 @@ import msgspec
 
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.decl import INDEX_K_PART, WindowLifetime
+from sglang.srt.mem_cache.kv.layout.composite import CompositeSubPoolSpec
 from sglang.srt.mem_cache.kv.layout.index_key import DRAFT_INDEX_K_PART, IndexKeyView
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView
 from sglang.srt.mem_cache.kv.layout.mla import DraftMLAView
@@ -268,6 +269,7 @@ def routed_draft_pool(
         pool,
         arena=arena,
         plan=plan,
+        owner=owner,
         page_size=page_size,
         layer_lanes=lanes_by_host.get(owner, {}),
     )
@@ -279,25 +281,34 @@ def _bind_draft_index_keys(
     *,
     arena: KVArena,
     plan: KVStoragePlan,
+    owner: str,
     page_size: int,
     layer_lanes: Mapping[int, int],
 ) -> None:
     """Routes a sparse-attention draft's index keys, kept by lane in the
-    owner's page part, to the runner's layers there."""
-    derived = [d for d in plan.derived_parts if d.part.name == DRAFT_INDEX_K_PART]
-    if not derived or not layer_lanes:
+    owner's composite unit, to the runner's layers there."""
+    if not layer_lanes:
         return
-    (derived,) = derived
+    spec = plan.sub_pool(owner).spec
+    region = spec.draft_region
+    if (
+        not isinstance(spec, CompositeSubPoolSpec)
+        or not isinstance(region, MLADraftRegion)
+        or region.index_geometry is None
+    ):
+        return
     layer_ids = tuple(sorted(layer_lanes))
     pool.layer_router.bind_part(
-        sub_pool=derived.sub_pool,
+        sub_pool=owner,
         part=INDEX_K_PART,
-        view=IndexKeyView.in_page_part(
+        view=IndexKeyView.in_unit(
             arena=arena,
-            derived=derived,
+            spec=spec,
+            geometry=region.index_geometry,
             page_size=page_size,
-            layer_index=[layer_lanes[layer_id] for layer_id in layer_ids],
             model_layer_ids=layer_ids,
+            part_name=DRAFT_INDEX_K_PART,
+            layer_index=[layer_lanes[layer_id] for layer_id in layer_ids],
         ),
         indices={layer_id: i for i, layer_id in enumerate(layer_ids)},
     )

@@ -157,12 +157,15 @@ def set_mla_kv_buffer_naive(
     # reshape would have to copy is one this write cannot serve. The sources
     # are read-only, so a copy there is harmless.
     paged = paged_layout(kv_buffer)
-    page_size = 1 if paged is None else paged[0]
-    if paged is None:
-        rows = kv_buffer.view(kv_buffer.shape[0], -1)
-    else:
-        assert dcp_world_size == 1, "a paged buffer holds rank-local rows"
+    is_4d = kv_buffer.dim() == 4
+    if is_4d:
+        if paged is not None:
+            assert dcp_world_size == 1, "a paged buffer holds rank-local rows"
+        page_size = kv_buffer.shape[1]
         rows = kv_buffer[:, :, 0, :]
+    else:
+        page_size = 1
+        rows = kv_buffer.view(kv_buffer.shape[0], -1)
     nope = cache_k_nope.reshape(cache_k_nope.shape[0], -1)
     nope_dim = nope.shape[-1]
     has_rope = cache_k_rope is not None and cache_k_rope.numel() > 0
@@ -172,17 +175,17 @@ def set_mla_kv_buffer_naive(
     if dcp_world_size > 1:
         is_valid &= loc % dcp_world_size == dcp_rank
     dst = loc[is_valid] // dcp_world_size
-    at = dst if page_size == 1 else (dst // page_size, dst % page_size)
+    at = (dst // page_size, dst % page_size) if is_4d else dst
 
     nope_rows = nope[is_valid]
-    if page_size == 1:
+    if not is_4d:
         rows[dst, :nope_dim] = nope_rows
     else:
         rows[at[0], at[1], :nope_dim] = nope_rows
     if has_rope:
         rope = cache_k_rope.reshape(cache_k_rope.shape[0], -1)[is_valid]
         span = slice(nope_dim, nope_dim + rope.shape[-1])
-        if page_size == 1:
+        if not is_4d:
             rows[dst, span] = rope
         else:
             rows[at[0], at[1], span] = rope
@@ -218,11 +221,16 @@ def _row_addressing(kv_buffer: torch.Tensor, dcp_world_size: int):
     """``(row_stride, {PAGE_SIZE, PAGE_STRIDE})`` for set_mla_kv_buffer_kernel to
     address token rows in ``kv_buffer``, flat or paged (``paged_layout``)."""
     paged = paged_layout(kv_buffer)
-    if paged is None:
-        return kv_buffer.stride(0), {"PAGE_SIZE": 1, "PAGE_STRIDE": 0}
-    assert dcp_world_size == 1, "a paged buffer holds rank-local rows"
-    page_size, page_stride, row_stride = paged
-    return row_stride, {"PAGE_SIZE": page_size, "PAGE_STRIDE": page_stride}
+    if paged is not None:
+        assert dcp_world_size == 1, "a paged buffer holds rank-local rows"
+        page_size, page_stride, row_stride = paged
+        return row_stride, {"PAGE_SIZE": page_size, "PAGE_STRIDE": page_stride}
+    if kv_buffer.dim() == 4:
+        row_stride = (
+            kv_buffer.stride(0) if kv_buffer.shape[1] == 1 else kv_buffer.stride(1)
+        )
+        return row_stride, {"PAGE_SIZE": 1, "PAGE_STRIDE": 0}
+    return kv_buffer.stride(0), {"PAGE_SIZE": 1, "PAGE_STRIDE": 0}
 
 
 def _set_mla_kv_buffer_impl(
@@ -642,10 +650,14 @@ def get_mla_kv_buffer_kernel(
     rope_stride: tl.constexpr,
     nope_dim: tl.constexpr,
     rope_dim: tl.constexpr,
+    PAGE_SIZE: tl.constexpr = 1,
+    PAGE_STRIDE: tl.constexpr = 0,
 ):
     pid_loc = tl.program_id(0)
     loc = tl.load(loc_ptr + pid_loc).to(tl.int64)
-    loc_src_ptr = kv_buffer_ptr + loc * buffer_stride
+    loc_src_ptr = kv_buffer_ptr + paged_row_offset(
+        loc, PAGE_STRIDE, buffer_stride, PAGE_SIZE
+    )
 
     nope_offs = tl.arange(0, nope_dim)
     nope_src_ptr = loc_src_ptr + nope_offs
@@ -673,10 +685,14 @@ def get_mla_kv_buffer_kernel_norope(
     buffer_stride: tl.constexpr,
     nope_stride: tl.constexpr,
     nope_dim: tl.constexpr,
+    PAGE_SIZE: tl.constexpr = 1,
+    PAGE_STRIDE: tl.constexpr = 0,
 ):
     pid_loc = tl.program_id(0)
     loc = tl.load(loc_ptr + pid_loc).to(tl.int64)
-    loc_src_ptr = kv_buffer_ptr + loc * buffer_stride
+    loc_src_ptr = kv_buffer_ptr + paged_row_offset(
+        loc, PAGE_STRIDE, buffer_stride, PAGE_SIZE
+    )
 
     nope_offs = tl.arange(0, nope_dim)
     nope_src = tl.load(loc_src_ptr + nope_offs)
@@ -686,16 +702,50 @@ def get_mla_kv_buffer_kernel_norope(
     )
 
 
+def get_mla_kv_buffer_naive(
+    kv_buffer: torch.Tensor,
+    loc: torch.Tensor,
+    cache_k_nope: torch.Tensor,
+    cache_k_rope: Optional[torch.Tensor] = None,
+) -> None:
+    """Torch-native gather mirroring ``get_mla_kv_buffer_kernel`` for flat and
+    paged (``paged_layout``) buffers."""
+    idx = loc.to(torch.int64)
+    if kv_buffer.dim() == 4:
+        page_size = kv_buffer.shape[1]
+        rows = kv_buffer[idx // page_size, idx % page_size, 0, :]
+    else:
+        rows = kv_buffer.view(kv_buffer.shape[0], -1)[idx]
+    nope_dim = cache_k_nope.shape[-1]
+    cache_k_nope.copy_(
+        rows[:, :nope_dim].to(cache_k_nope.dtype).reshape_as(cache_k_nope)
+    )
+    if cache_k_rope is not None and cache_k_rope.numel() > 0:
+        rope_dim = cache_k_rope.shape[-1]
+        cache_k_rope.copy_(
+            rows[:, nope_dim : nope_dim + rope_dim]
+            .to(cache_k_rope.dtype)
+            .reshape_as(cache_k_rope)
+        )
+
+
 def get_mla_kv_buffer_triton(
     kv_buffer: torch.Tensor,
     loc: torch.Tensor,
     cache_k_nope: torch.Tensor,
     cache_k_rope: Optional[torch.Tensor] = None,
 ):
+    from sglang.srt.platforms import current_platform
+
+    if not current_platform.capabilities.supports_triton:
+        get_mla_kv_buffer_naive(kv_buffer, loc, cache_k_nope, cache_k_rope)
+        return
+
     # The source data type will be implicitly converted to the target data type.
     nope_dim = cache_k_nope.shape[-1]  # 512
     n_loc = loc.numel()
     grid = (n_loc,)
+    row_stride, page_kwargs = _row_addressing(kv_buffer, 1)
 
     has_rope = cache_k_rope is not None and cache_k_rope.numel() > 0
     if not has_rope:
@@ -703,9 +753,10 @@ def get_mla_kv_buffer_triton(
             kv_buffer,
             cache_k_nope,
             loc,
-            kv_buffer.stride(0),
+            row_stride,
             cache_k_nope.stride(0),
             nope_dim,
+            **page_kwargs,
         )
         return
 
@@ -715,9 +766,10 @@ def get_mla_kv_buffer_triton(
         cache_k_nope,
         cache_k_rope,
         loc,
-        kv_buffer.stride(0),
+        row_stride,
         cache_k_nope.stride(0),
         cache_k_rope.stride(0),
         nope_dim,
         rope_dim,
+        **page_kwargs,
     )
