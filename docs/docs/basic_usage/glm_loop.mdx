@@ -60,6 +60,12 @@ Both run one sparse FlashMLA kernel and are merged by their log-sum-exp.
 The following NVIDIA CUDA configuration was validated on eight B200 GPUs.
 Use a local checkpoint whose architecture is `GlmLoopForConditionalGeneration`.
 
+When launching from a source checkout without a prebuilt Rust radix-tree wheel,
+SGLang compiles and caches the Rust tree core automatically when Cargo is
+available (`SGLANG_RUST_BUILD_MODE=auto`, the default); set
+`SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python` to force the Python tree core
+instead.
+
 ```bash
 python -m sglang.launch_server \
   --model-path /path/to/glm-loop-checkpoint \
@@ -70,20 +76,25 @@ python -m sglang.launch_server \
   --context-length 8192 \
   --max-running-requests 32 --cuda-graph-max-bs-decode 4 \
   --disable-prefill-cuda-graph \
-  --reasoning-parser glm45 --tool-call-parser glm47
+  --reasoning-parser auto --tool-call-parser auto
 ```
 
 The checkpoint is a reasoning chat model: its chat template opens `<think>` in
-the generation prompt and emits GLM-5's `<tool_call>` format, so the two
-parsers return the thinking in `message.reasoning_content` and tool calls in
-`message.tool_calls`, as for [GLM-5.3](/cookbook/autoregressive/GLM/GLM-5.3).
-The checkpoint's recommended sampling is `temperature=1.0`, `top_p=0.95`.
+the generation prompt and emits GLM-5's `<tool_call>` format. Passing
+`--reasoning-parser auto --tool-call-parser auto` resolves `glm45` and `glm47`
+from the checkpoint's config so thinking lands in `message.reasoning_content`
+and tool calls in `message.tool_calls`, as for
+[GLM-5.3](/cookbook/autoregressive/GLM/GLM-5.3). Append
+`--enable-response-store` when using stateful `/v1/responses` chaining via
+`previous_response_id`. The checkpoint's recommended sampling is
+`temperature=1.0`, `top_p=0.95`.
 
 A repeated loop (`loop_cycles > 1`) runs on the routes its dual-bank read is
-implemented for: the `dsa` attention backend with `flashmla_sparse` or `trtllm`
-for `--dsa-prefill-backend` and `--dsa-decode-backend`. By default SGLang
-selects `flashmla_sparse` for both and a `bfloat16` KV cache. Two other routes
-are supported, measured at TP8 with MTP on eight B200 GPUs:
+implemented for: the `dsa` attention backend with `flashmla_sparse`, `trtllm`,
+or `prims_ts` for `--dsa-prefill-backend` and `--dsa-decode-backend` (plus
+`flashmla_kv` for decode with packed FP8 KV). By default SGLang selects
+`flashmla_sparse` for both and a `bfloat16` KV cache. Two other routes are
+supported, measured at TP8 with MTP on eight B200 GPUs:
 
 | Route | Flags | gsm8k (chat) | Decode, 1 / 8 requests | KV tokens at TP8 |
 | --- | --- | --- | --- | --- |
@@ -91,7 +102,16 @@ are supported, measured at TP8 with MTP on eight B200 GPUs:
 | `trtllm`, bf16 KV | `--dsa-prefill-backend trtllm --dsa-decode-backend trtllm` | 96.5% | 186 / 749 tok/s | 350K |
 | `trtllm`, fp8 KV | `--kv-cache-dtype fp8_e4m3` | 95.8% | 180 / 745 tok/s | 685K |
 
-An fp8 KV cache selects `trtllm` for any DSA backend left unset. gsm8k uses
+With `--kv-cache-dtype fp8_e4m3`, any unset DSA backend defaults to
+`flashmla_sparse` on Hopper (SM90), and on SM100/SM103 defaults decode to
+`trtllm` and prefill to `prims_ts` on SM103 when local attention heads are at
+least 64 (e.g. attention-DP `DEP8` or `4P`), `flashinfer.attention.prims_ts` is
+available, and unified memory, HiSparse, prefill CP, decode-only PD, and
+incompatible decode backends are not active (and `trtllm` otherwise, e.g.
+`TP8`). On SM100/SM103 with native MXFP8 checkpoints (`quant_method: "mxfp8"`),
+plain `TP8` (`ep=1`, automatic runner) auto-selects
+`flashinfer_trtllm_mxfp8_decode`, while `DEP8` MegaMoE (`--moe-a2a-backend megamoe`; `--moe-runner-backend megamoe`
+is accepted as a legacy alias) resolves `moe_runner_backend=deep_gemm`. gsm8k uses
 the checkpoint's sampling (600 problems; 200 for the trtllm bf16 row), decode
 runs 1000-token prompts to 1000 tokens, and the KV column uses
 `--mem-fraction-static 0.75`. The decode column predates the split-K sparse
@@ -109,32 +129,36 @@ An fp8 KV cache also runs on `flashmla_sparse` when you pass it for both
 part, against 576 bytes for the unscaled rows `trtllm` reads and 1152 for
 bf16), in the full pool and in the sliding-window sub-pool, and the sparse
 kernels read those rows dequantized to bf16. With
-`--dsa-decode-backend flashmla_kv` the decode phase reads the same rows in
+`--dsa-decode-backend flashmla_kv` on SM100/SM103 the decode phase reads the same rows in
 place instead: FlashMLA's sparse decode takes a later cycle's window as its
 extra cache, so both banks run in one launch with no dequantized copy. This
-route serves one static pool on one server: it rejects prefill CP,
-`--enable-unified-memory`, `--enable-hisparse` and prefill/decode
-disaggregation.
+route serves one static pool on one server: on SM100/SM103 it rejects prefill CP
+(Hopper SM90 supports `--enable-prefill-cp --cp-strategy interleave` with
+`flashmla_sparse` FP8 KV), `--enable-unified-memory`, `--enable-hisparse` and
+prefill/decode disaggregation.
 
 On plain TP the FlashInfer AllReduce fusion is enabled automatically, as for
 the other GLM architectures; the launch above opts out of it by running
 attention-data parallelism.
 
 The MTP head lives in the target checkpoint at physical layer `P + L + C`, so
-the draft path points at the same directory. To enable MTP, append:
+the draft path defaults to `--model-path` (or can be passed explicitly). To
+enable MTP, append:
 
 ```bash
 --speculative-algorithm EAGLE \
 --speculative-num-steps 3 --speculative-eagle-topk 1 \
---speculative-num-draft-tokens 4 \
---speculative-draft-model-path /path/to/glm-loop-checkpoint
+--speculative-num-draft-tokens 4
 ```
 
 At TP8 on eight B200 GPUs this accepts about 2.6 tokens per verify step on chat
 prompts and serves one request at 2.4x the decode throughput of serving without
-MTP (1.85x at eight concurrent requests). Five draft steps accept little more,
-since the fourth and fifth drafts survive about 7% and 2% of the time, and lose
-throughput on chat traffic.
+MTP (1.85x at eight concurrent requests). On checkpoints whose config sets
+`index_share_for_mtp_iteration: true`, the draft step reuses Top-K indices
+across MTP iterations, making five draft steps
+(`--speculative-num-steps 5 --speculative-eagle-topk 1 --speculative-num-draft-tokens 6`)
+worth benchmarking for low-batch decode throughput; earlier checkpoints without
+shared MTP indexing accept little more past step three and favor `3/1/4`.
 
 DeepEP `auto` mode supports decode CUDA graph replay. `normal` mode disables
 CUDA graphs through the existing DeepEP configuration rules.
@@ -144,8 +168,13 @@ CUDA graphs through the existing DeepEP configuration rules.
 For the TRTLLM MoE backend on eight NVIDIA B300 GPUs, use this DEP8
 configuration with the same local checkpoint for the target and draft.
 
-Use FlashInfer 0.7.3 or 0.7.4 with matching cubin and JIT-cache packages. Version 0.7.2
-can return incorrect output and LSE for FP8 sparse MLA with larger query batches.
+Use FlashInfer `0.7.6.post1` (pinned in `python/pyproject.toml`, with matching
+cubin and JIT-cache packages; required when `--dsa-topk-backend flashinfer` is
+set and recommended on SM103 and native MXFP8 checkpoints). Earlier releases
+such as `0.7.2` can return incorrect output and LSE for FP8 sparse MLA with larger
+query batches. First launch with a cold FlashInfer MoE autotune cache can take
+5-10 minutes while `trtllm_fp8_block_scale_moe` profiles tactics; subsequent
+launches reuse the cached tactics.
 
 ```bash
 python -m sglang.launch_server \
@@ -201,7 +230,7 @@ chunks into one output allocation, so this configuration can retain the default
 384 MiB FlashInfer attention workspace. The FP32 LM head keeps the final logits
 in FP32 through the DP gather.
 
-On SM100 and SM103 with FlashInfer 0.7.3, block-FP8 SwiGLU MoE uses local expert
+On SM100 and SM103 with FlashInfer `0.7.6.post1`, block-FP8 SwiGLU MoE uses local expert
 rows for activation batches of at least 1024 tokens when EP is enabled. The
 first use compiles a separate cached JIT module. Set
 `SGLANG_ENABLE_TRTLLM_MOE_LOCAL_ROWS=0` to use the standard FlashInfer
@@ -217,7 +246,7 @@ costs KV capacity (2.06 million device tokens per rank against 2.12 million).
 Set `SGLANG_OPT_TRTLLM_MOE_BLOCK_FP8_AS_MXFP8=0` to keep the FP8 weights, or
 `=1` to convert a plain-TP MoE as well;
 `--moe-runner-backend flashinfer_trtllm_mxfp8_decode` converts it by default and
-its decode kernels read the MXFP8 experts in place, which on eight SM107 GPUs with TP8
+its decode kernels read the MXFP8 experts in place, which on eight Blackwell (SM100/SM103) GPUs with TP8
 and FP8 KV takes 32768 and 131072-token prompts' time to first token down by 9-10%
 with the decode step unchanged. Measured on the DEP8 configuration
 above, with 32768-token prompts and one output token for prefill and 1000-token
@@ -246,7 +275,10 @@ from 6,339 to 7,017 computed tokens per second per GPU at 16 concurrent
 32768-token prompts, and from 6,420 to 7,113 at 32.
 
 For prefill-heavy instances, such as the prefill side of a disaggregated
-deployment, `--moe-runner-backend megamoe` runs the routed experts on DeepGEMM
+deployment, `--moe-a2a-backend megamoe` (replacing `--moe-a2a-backend none`
+and dropping `--moe-runner-backend flashinfer_trtllm`, or passing
+`--moe-runner-backend deep_gemm`, since native MXFP8 rejects combining
+`megamoe` A2A with `flashinfer_trtllm`) runs the routed experts on DeepGEMM
 MegaMoE in place of the DP gather, the TRTLLM experts and the reduce-scatter:
 one kernel dispatches the tokens, runs both expert GEMMs and combines the
 results, overlapping the NVLink transfers with the GEMMs. It reads the
@@ -300,7 +332,8 @@ slower than the current one at up to 8 requests per rank. On one B300 an indexer
 takes 104.7 in place of 133.1 us for an 8192-token prompt and 24.6 in place of
 29.7 ms for a 122880-token one. It needs sgl-deep-gemm 0.2.9 and does not
 support `--dcp-size > 1`. Measured with an MXFP8 checkpoint on the DEP8
-configuration above with `--moe-runner-backend megamoe`,
+configuration above with `--moe-a2a-backend megamoe --moe-runner-backend deep_gemm`
+(replacing `--moe-runner-backend flashinfer_trtllm --moe-a2a-backend none`),
 `SGLANG_OPT_DEEPGEMM_MEGA_MOE_MXFP8_LAYOUT=1`,
 `SGLANG_USE_EP_FP8_BLOCK_DECODE_MOE=1`, `--cuda-graph-max-bs-decode 8` and
 `SGLANG_SIMULATE_ACC_LEN=2`, 32 requests at a time, two runs each:
@@ -371,8 +404,17 @@ B300 GPUs, start from the DEP8 configuration above and replace
 
 ```bash
 --enable-prefill-cp --cp-strategy interleave --attn-cp-size 8 \
---cuda-graph-backend-prefill breakable
+--cuda-graph-backend-prefill disabled
 ```
+
+When `--cuda-graph-backend-prefill` is unset and `--disable-prefill-cuda-graph`
+is removed, prefill CP defaults to `breakable` graphs (which currently hit a
+padded-length mismatch in `fused_store_index_k_cache` on short or
+non-bucket-aligned prompts). Pass `--cuda-graph-backend-prefill disabled` (or
+retain `--disable-prefill-cuda-graph` without setting
+`--cuda-graph-backend-prefill`) to keep prefill CP eager; note that
+`--disable-prefill-cuda-graph` alone does not override an explicit
+`--cuda-graph-backend-prefill breakable`.
 
 Time to first token for one request with MTP, the mean of three after every rank
 has served the prompt length:
@@ -555,8 +597,9 @@ the slots that run the indexer own a DSA index cache. Both are carried by the
 standard disaggregation transfer, so a prefill/decode pair needs no
 model-specific flags. The two servers must load the same checkpoint so their
 expanded layouts agree. The following recipe uses two four-GPU NVIDIA GB300
-nodes with attention DP, MegaMoE, FP8 KV and MTP. Use FlashInfer 0.7.4 and the
-patched sgl-deep-gemm 0.2.9 build described above. CUDA graphs stay enabled.
+nodes with attention DP, MegaMoE, FP8 KV and MTP. Use FlashInfer `0.7.6.post1`
+and the patched sgl-deep-gemm 0.2.9 build described above. CUDA graphs stay
+enabled.
 
 On both engine nodes, set the checkpoint path and RDMA devices for that host.
 For a source checkout, `SGLANG_RUST_BUILD_MODE=auto` builds the Rust radix tree
@@ -568,9 +611,12 @@ export SGLANG_DP_USE_GATHERV=1 MC_ENABLE_DEST_DEVICE_AFFINITY=1
 COMMON=(
   --model-path /path/to/glm-loop-checkpoint --served-model-name glm-loop
   --host 0.0.0.0 --tp-size 4 --ep-size 4 --attn-dp-size 4
-  --moe-runner-backend megamoe --kv-cache-dtype fp8_e4m3
-  --speculative-algorithm EAGLE --detokenizer-worker-num 4
-  --reasoning-parser glm45 --tool-call-parser glm47
+  --moe-a2a-backend megamoe --kv-cache-dtype fp8_e4m3
+  --speculative-algorithm EAGLE
+  --speculative-num-steps 3 --speculative-eagle-topk 1
+  --speculative-num-draft-tokens 4
+  --detokenizer-worker-num 4
+  --reasoning-parser auto --tool-call-parser auto
   --disaggregation-ib-device ibp0p0,ibp1p0,ibp2p0,ibp3p0
   --load-publish-endpoint auto
 )
@@ -585,16 +631,28 @@ MOONCAKE_LOCAL_HOSTNAME=PREFILL_HOST SGLANG_HOST_IP=PREFILL_HOST \
 python -m sglang.launch_server "${COMMON[@]}" \
   --disaggregation-mode prefill --port 34020 \
   --dist-init-addr 127.0.0.1:34030 --disaggregation-bootstrap-port 34023 \
-  --chunked-prefill-size 32768 --mem-fraction-static 0.90 \
+  --chunked-prefill-size 32768 --mem-fraction-static 0.86 \
+  --enable-hierarchical-cache --hicache-size 64 \
+  --hicache-write-policy write_through \
   --kv-events-config '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:34100"}'
 
 # Decode node
 MOONCAKE_LOCAL_HOSTNAME=DECODE_HOST SGLANG_HOST_IP=DECODE_HOST \
 python -m sglang.launch_server "${COMMON[@]}" \
   --disaggregation-mode decode --port 34021 \
-  --dist-init-addr 127.0.0.1:34040 --mem-fraction-static 0.96 \
+  --dist-init-addr 127.0.0.1:34040 --mem-fraction-static 0.94 \
   --kv-events-config '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:34120"}'
 ```
+
+To enable bounded breakable prefill graphs on the prefill node, append
+`--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 8192 --cuda-graph-max-seq-len-prefill 16384`
+(with `--mem-fraction-static 0.86` leaving headroom alongside the 64 GiB host
+HiCache); on `DEP8` and `4P+4D` attention-DP layouts, `--moe-dense-tp-size 1 --enable-dp-lm-head`
+can also be appended. When launching a single 8-GPU server across two 4-GPU
+GB300 nodes (`TP8`, `DEP8`, or `TP8+PCP8`), pass
+`--nnodes 2 --node-rank {0,1} --dist-init-addr <RANK0_IP>:<PORT>` with
+`NCCL_CUMEM_ENABLE=1 NCCL_MNNVL_ENABLE=1` and the host's `NCCL_SOCKET_IFNAME` /
+`GLOO_SOCKET_IFNAME`.
 
 Build the in-tree router from the same source revision as the engines on the
 router host. Use the Rust toolchain pinned in `sgl-router/rust-toolchain.toml`
@@ -737,9 +795,12 @@ Its outputs stay as close to a unified server of the decode layout as the two
 unified layouts are to each other, and every divergence falls on a near-tie.
 
 With `--attn-dp-size > 1`, a server also binds the six ports after its
-`--dist-init-addr` port for its ZMQ sockets. When the prefill and decode
-servers share a host, give them `--dist-init-addr` ports at least seven apart,
-for example `127.0.0.1:29502` and `127.0.0.1:29602`.
+`--dist-init-addr` port for its ZMQ sockets. When prefill and decode servers
+share one eight-GPU host (for example `4P+4D` on 8× B300 with
+`--disaggregation-transfer-backend nixl` when RDMA is not used), keep both
+their HTTP `--port` values (e.g. `30000` and `30100`) and their
+`--dist-init-addr` ranges (e.g. `127.0.0.1:29502` and `127.0.0.1:29602`) well
+separated so their internal ZMQ and detokenizer sockets do not collide.
 
 ## Expert placement
 
@@ -781,9 +842,12 @@ These are rejected at launch rather than silently mis-served:
 | `--speculative-eagle-topk > 1` (when `K > 1`) | the current-cycle window requires a linear draft chain |
 | `--cpu-offload-gb > 0` | an alias slot holds the cycle-0 storage |
 | `--enable-aiter-allreduce-fusion` | the fused allreduce + norm path is not validated on ROCm at the loop region's boundaries |
-| `--kv-cache-dtype fp8_e4m3` with `flashmla_sparse` for one DSA backend and `trtllm` for the other (when `K > 1`) | `trtllm` reads unscaled fp8 rows and `flashmla_sparse` the scaled rows it dequantizes to bf16, and the two layouts cannot share a pool; pass one backend for both |
-| `--enable-prefill-cp`, `--enable-unified-memory`, `--enable-hisparse` or `--disaggregation-mode` with `--kv-cache-dtype fp8_e4m3` on `flashmla_sparse` (when `K > 1`) | the dequantized banks index one server's static pool; these paths move or re-address its rows |
-| `--dsa-*-backend` other than `flashmla_sparse` or `trtllm` (when `K > 1`) | the two-bank merge is implemented for those kernels; `--dsa-decode-backend flashmla_kv` is the exception, with `--kv-cache-dtype fp8_e4m3` and `--dsa-prefill-backend flashmla_sparse` |
+| `--kv-cache-dtype fp8_e4m3` with `flashmla_sparse` for one DSA backend and `trtllm`/`prims_ts` for the other (when `K > 1`) | `trtllm` and `prims_ts` read unscaled fp8 rows and `flashmla_sparse` the tile-scaled rows it dequantizes to bf16, and the two layouts cannot share a pool; keep both backends on one row layout |
+| `--enable-prefill-cp` (non-SM90), `--enable-unified-memory`, `--enable-hisparse` or `--disaggregation-mode` with `--kv-cache-dtype fp8_e4m3` on `flashmla_sparse` (when `K > 1`) | the dequantized banks index one server's static pool; these paths move or re-address its rows (on Hopper SM90, `--enable-prefill-cp --cp-strategy interleave` is supported with `flashmla_sparse` FP8 KV) |
+| `--dsa-*-backend` other than `flashmla_sparse`, `trtllm`, or `prims_ts` (when `K > 1`) | the two-bank merge is implemented for those kernels; `--dsa-decode-backend flashmla_kv` is the exception, with `--kv-cache-dtype fp8_e4m3` and `--dsa-prefill-backend flashmla_sparse` on SM100/SM103 |
+| `--dsa-*-backend trtllm`, `prims_ts`, or `flashmla_kv` on Hopper (SM90, when `K > 1`) | these sparse MLA paths require SM100/SM103; use `flashmla_sparse` on SM90 |
+| `--disable-hybrid-swa-memory` with `--enable-hisparse` (when `K > 1`) | a later cycle's own KV must stay in the device-resident window sub-pool when HiSparse is enabled |
+| `--kv-cache-dtype fp4_mx_block16` outside `dsa` + `flashmla_sparse`, or with HiCache / LMCache / prefill CP / unified memory / HiSparse / PD disaggregation | packed FP4 KV rows require `flashmla_sparse` for prefill and decode (including draft) on a single static pool |
 
 ## Verify a checkpoint
 

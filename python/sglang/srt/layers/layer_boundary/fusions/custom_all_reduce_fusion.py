@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from functools import partial
-from typing import Callable, Optional
+from typing import Optional
 
 import torch
 
@@ -58,37 +58,16 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
 from sglang.srt.utils import is_cuda
 
-# (normed bf16 tensor, (fp8, packed scales)) from the last attention-input kernel.
-# ponytail: one slot keyed by tensor identity; a per-forward field if a second
-# consumer appears.
-_attn_input_fp8 = None
+_ATTN_INPUT_FP8_ATTR = "_sglang_attn_input_fp8"
 
 
 def take_attn_input_fp8(hidden_states: torch.Tensor):
     """The (fp8, scales) quant the fused kernel wrote alongside exactly this
     normed ``hidden_states``, or None."""
-    global _attn_input_fp8
-    entry, _attn_input_fp8 = _attn_input_fp8, None
-    if entry is not None and entry[0] is hidden_states:
-        return entry[1]
-    return None
-
-
-# (data_ptr, shape) of the o_proj output fp8_block_gemv_push already pushed into the
-# plane; the next FFN-input boundary must reduce it with the pre-pushed kernel.
-_oproj_pushed = None
-
-
-def _take_oproj_pushed(hidden_states: torch.Tensor) -> bool:
-    global _oproj_pushed
-    entry, _oproj_pushed = _oproj_pushed, None
-    if entry is None:
-        return False
-    if entry != (hidden_states.data_ptr(), tuple(hidden_states.shape)):
-        raise RuntimeError(
-            "o_proj pushed a partial the FFN-input boundary did not receive"
-        )
-    return True
+    quant = getattr(hidden_states, _ATTN_INPUT_FP8_ATTR, None)
+    if quant is not None:
+        delattr(hidden_states, _ATTN_INPUT_FP8_ATTR)
+    return quant
 
 
 def _uses_small_m_mxfp8_oproj_push(o_proj: RowParallelLinear, m: int) -> bool:
@@ -123,63 +102,40 @@ def oproj_push(
 ) -> torch.Tensor:
     """``o_proj(x)`` through a push-fused GEMV/GEMM so the output lands directly in
     the push plane for the FFN-input boundary."""
-    global _oproj_pushed
     tp = get_parallel().tp_size
     comm = ar_fusion.get_registered_comm(tp)
     if uses_small_m_block_fp8_gemv(o_proj):
         x2 = x.reshape(-1, x.shape[-1])
-        out = fp8_block_gemv_push(
+        return fp8_block_gemv_push(
             x2,
             o_proj.weight,
             o_proj.weight_scale_inv,
             comm,
             tp,
         )
+    if isinstance(x, Mxfp8SwizzledInput):
+        q_x, sf_x = x.data, x.scales
     else:
-        if isinstance(x, Mxfp8SwizzledInput):
-            q_x, sf_x = x.data, x.scales
-        else:
-            from flashinfer import mxfp8_quantize
+        from flashinfer import mxfp8_quantize
 
-            x2 = x.reshape(-1, x.shape[-1])
-            q_x, sf_x = mxfp8_quantize(x2, is_sf_swizzled_layout=True, alignment=32)
-        m = q_x.shape[0]
-        tok, stages, split_k, min_blocks = select_mxfp8_small_m_push_config(
-            m, o_proj.weight.shape[0], o_proj.weight.shape[1]
-        )
-        out = mxfp8_small_m_gemm_push_sm100(
-            q_x,
-            sf_x,
-            o_proj.weight,
-            o_proj.weight_scale_inv_swizzled,
-            comm,
-            tp,
-            tok=tok,
-            stages=stages,
-            split_k=split_k,
-            min_blocks=min_blocks,
-        )
-    assert _oproj_pushed is None
-    _oproj_pushed = (out.data_ptr(), tuple(out.shape))
-    return out
-
-
-@contextmanager
-def oproj_push_scope(
-    attn: torch.nn.Module, push: Callable[[torch.Tensor], torch.Tensor]
-):
-    """Arm ``attn.o_proj_push`` with ``push`` from the attention through the FFN-input
-    boundary. Exit disarms it and drops a pending push even when the forward raised, so
-    no later forward inherits either; a push no boundary took raises."""
-    global _oproj_pushed
-    attn.o_proj_push = push
-    try:
-        yield
-    finally:
-        attn.o_proj_push = None
-        pending, _oproj_pushed = _oproj_pushed, None
-    if pending is not None:
-        raise RuntimeError("o_proj pushed a partial no FFN-input boundary took")
+        x2 = x.reshape(-1, x.shape[-1])
+        q_x, sf_x = mxfp8_quantize(x2, is_sf_swizzled_layout=True, alignment=32)
+    m = q_x.shape[0]
+    tok, stages, split_k, min_blocks = select_mxfp8_small_m_push_config(
+        m, o_proj.weight.shape[0], o_proj.weight.shape[1]
+    )
+    return mxfp8_small_m_gemm_push_sm100(
+        q_x,
+        sf_x,
+        o_proj.weight,
+        o_proj.weight_scale_inv_swizzled,
+        comm,
+        tp,
+        tok=tok,
+        stages=stages,
+        split_k=split_k,
+        min_blocks=min_blocks,
+    )
 
 
 def _publish_mxfp8(result):
@@ -191,10 +147,9 @@ def _publish_mxfp8(result):
 
 
 def _publish(result):
-    global _attn_input_fp8
     if len(result) == 4:
         normed, residual_out, quantized, scales = result
-        _attn_input_fp8 = (normed, (quantized, scales))
+        setattr(normed, _ATTN_INPUT_FP8_ATTR, (quantized, scales))
         return normed, residual_out
     return result
 
@@ -253,6 +208,41 @@ class CustomAllReduceFusion:
         self.attn_input_mxfp8: bool = False
         self.ffn_input_mxfp8: bool = False
         self.final_norm_eps: Optional[float] = None
+        # (data_ptr, shape) of an o_proj partial already pushed into the plane;
+        # the paired FFN-input boundary must reduce it with the pre-pushed kernel.
+        self._oproj_pushed: Optional[tuple[int, tuple[int, ...]]] = None
+
+    def _take_oproj_pushed(self, hidden_states: torch.Tensor) -> bool:
+        entry, self._oproj_pushed = self._oproj_pushed, None
+        if entry is None:
+            return False
+        if entry != (hidden_states.data_ptr(), tuple(hidden_states.shape)):
+            raise RuntimeError(
+                "o_proj pushed a partial the FFN-input boundary did not receive"
+            )
+        return True
+
+    @contextmanager
+    def oproj_push_scope(self, attn: torch.nn.Module, o_proj: RowParallelLinear):
+        """Arm ``attn.o_proj_push`` from attention through this layer's FFN-input
+        boundary. Exit disarms it and drops a pending push even when the forward
+        raised, so no later forward inherits either; a push no boundary took
+        raises."""
+
+        def _push(x: torch.Tensor | Mxfp8SwizzledInput) -> torch.Tensor:
+            out = oproj_push(o_proj, x)
+            assert self._oproj_pushed is None
+            self._oproj_pushed = (out.data_ptr(), tuple(out.shape))
+            return out
+
+        attn.o_proj_push = _push
+        try:
+            yield
+        finally:
+            attn.o_proj_push = None
+            pending, self._oproj_pushed = self._oproj_pushed, None
+        if pending is not None:
+            raise RuntimeError("o_proj pushed a partial no FFN-input boundary took")
 
     def _plain_max_rows(self) -> Optional[int]:
         if self.multinode_max_rows is not None and is_fused_all_reduce_multinode():
@@ -413,7 +403,7 @@ class CustomAllReduceFusion:
         )
 
     def _ffn_input_add_norm(self, plan, hidden_states, residual, forward_batch):
-        pushed = _take_oproj_pushed(hidden_states)
+        pushed = self._take_oproj_pushed(hidden_states)
         gamma = _bf16_norm_gamma(plan.norm)
         if (
             gamma is None

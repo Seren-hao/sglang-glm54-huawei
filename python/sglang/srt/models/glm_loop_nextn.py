@@ -32,6 +32,7 @@ from sglang.srt.layers.layer_boundary.fusions.custom_all_reduce_fusion import (
     CustomAllReduceFusion,
     install_terminal_finalize,
 )
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
 from sglang.srt.models.glm5_next import (
     _PUSH_AR_MAX_FINALIZE_ROWS,
@@ -47,7 +48,6 @@ from sglang.srt.models.glm_loop import (
     iter_glm_loop_nextn_weights,
     serve_block_fp8_experts_as_mxfp8,
 )
-from sglang.srt.models.utils import WeightsMapper
 
 logger = logging.getLogger(__name__)
 

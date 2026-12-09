@@ -3,7 +3,6 @@ import logging
 import math
 from array import array
 from contextlib import nullcontext
-from functools import partial
 from typing import Iterable, List, Optional, Tuple, Union
 
 import torch
@@ -62,8 +61,6 @@ from sglang.srt.layers.layer_boundary import (
 from sglang.srt.layers.layer_boundary.fusions.custom_all_reduce_fusion import (
     CustomAllReduceFusion,
     install_terminal_finalize,
-    oproj_push,
-    oproj_push_scope,
     push_plane_fusion_supported,
     take_attn_input_fp8,
 )
@@ -130,6 +127,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     PPProxyTensors,
 )
 from sglang.srt.model_executor.runner import get_is_capture_mode
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     sharded_weight_loader,
@@ -160,7 +158,6 @@ from sglang.srt.models.glm_ocr import (
     GlmOcrVisionPatchEmbed,
     GlmOcrVisionPatchMerger,
 )
-from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.multimodal.encoder_preprocessing import EncoderMediaProcessorConfig
 from sglang.srt.multimodal.mm_utils import (
     run_dp_presharded_mrope_vision_model,
@@ -1257,7 +1254,7 @@ class Glm5NextDecoderLayer(nn.Module):
             fusion.ffn_input_takes_push(self.ffn_boundary.plan, forward_batch, o_proj)
         ):
             return nullcontext()
-        return oproj_push_scope(self.self_attn, partial(oproj_push, o_proj))
+        return fusion.oproj_push_scope(self.self_attn, o_proj)
 
     def _qkv_latent_from_fused_fp8(self, hidden_states, forward_batch):
         quant = take_attn_input_fp8(hidden_states)
@@ -1476,7 +1473,9 @@ class Glm5NextDecoderLayer(nn.Module):
                     attn_cp_gather_override,
                 )
 
-                with attn_cp_gather_override(self.mlp.cp_pre_gather_mxfp8):
+                with attn_cp_gather_override(
+                    forward_batch, self.mlp.cp_pre_gather_mxfp8
+                ):
                     hidden_states = self.ffn_boundary.prepare(
                         hidden_states, forward_batch
                     )

@@ -52,7 +52,9 @@ def clear(forward_batch):
             stream.transport[1].release()
         if stream.pending is not None:
             stream.pending.release()
-        stream.pending = stream.residual = stream.transport = None
+        stream.pending = stream.residual = stream.transport = (
+            stream.cp_gather_override
+        ) = None
     forward_batch.residual_stream = None
 
 

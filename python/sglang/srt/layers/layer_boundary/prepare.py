@@ -573,18 +573,17 @@ def _tp_sum_with_residual_read(
     return _tp_all_reduce_with_scattered_residual(hidden_states, residual, norm, read)
 
 
-_attn_cp_gather_override: Optional[Callable] = None
-
-
 @contextmanager
-def attn_cp_gather_override(fn: Optional[Callable]):
-    global _attn_cp_gather_override
-    prev = _attn_cp_gather_override
-    _attn_cp_gather_override = fn
+def attn_cp_gather_override(forward_batch: ForwardBatch, fn: Optional[Callable]):
+    from sglang.srt.layers.layer_boundary.residual.batch import stream_of
+
+    stream = stream_of(forward_batch)
+    prev = stream.cp_gather_override
+    stream.cp_gather_override = fn
     try:
         yield
     finally:
-        _attn_cp_gather_override = prev
+        stream.cp_gather_override = prev
 
 
 def _then_attn_cp_gather(
@@ -604,8 +603,10 @@ def _then_attn_cp_gather(
     hidden_states, residual = gather(
         hidden_states, residual, forward_batch, norm, update=update, cache=cache, **call
     )
-    if _attn_cp_gather_override is not None:
-        gathered = _attn_cp_gather_override(hidden_states, forward_batch)
+    stream = getattr(forward_batch, "residual_stream", None)
+    override = stream.cp_gather_override if stream is not None else None
+    if override is not None:
+        gathered = override(hidden_states, forward_batch)
         if gathered is not None:
             return gathered, residual
     return attn_cp_interleave_gather(hidden_states), residual

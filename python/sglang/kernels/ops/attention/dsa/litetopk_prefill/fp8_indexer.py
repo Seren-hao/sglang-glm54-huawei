@@ -66,31 +66,41 @@ def pick_tail_chunks(num_blocks: int, num_ctas: int, block_tiles: int) -> int:
     return min((1, 2, 4, 8, 16, 32), key=launch_time)
 
 
-# The scratch buffers below are one per process: launches sharing them must not overlap (indexer calls on two
-# streams at once).
+# The scratch buffers below are cached per device: launches on the same device must not overlap
+# (indexer calls on two streams at once).
 # TODO(DarkSharpness): borrow them from a per-stream zero allocator;
 # a kernel that leaves its scratch zero can share it.
-_WORKSPACE: Optional[torch.Tensor] = None
-_SAMPLE_CODES: Optional[torch.Tensor] = None
+_WORKSPACE: dict[int, torch.Tensor] = {}
+_SAMPLE_CODES: dict[int, torch.Tensor] = {}
+
+
+def _device_index(device: torch.device) -> int:
+    if device.index is not None:
+        return device.index
+    return torch.cuda.current_device() if device.type == "cuda" else -1
 
 
 def _workspace(device: torch.device, size: int) -> torch.Tensor:
     """int32 scratch of the scan pieces (zero between launches; every launch leaves it zero)."""
-    global _WORKSPACE
-    if _WORKSPACE is None or _WORKSPACE.numel() < size:
-        _WORKSPACE = torch.zeros(max(size, 4096), dtype=torch.int32, device=device)
-    return _WORKSPACE
+    dev_idx = _device_index(device)
+    buf = _WORKSPACE.get(dev_idx)
+    if buf is None or buf.numel() < size:
+        buf = torch.zeros(max(size, 4096), dtype=torch.int32, device=device)
+        _WORKSPACE[dev_idx] = buf
+    return buf
 
 
 def _sample_codes(device: torch.device) -> torch.Tensor:
     """Scratch of the sample codes between the two threshold passes: per CTA 32 sample tiles x 2 key halves x 256
     math threads x 4 rows x 16 bits (2 rows used at 64 heads; no zeroing needed)."""
-    global _SAMPLE_CODES
-    if _SAMPLE_CODES is None:
-        _SAMPLE_CODES = torch.empty(
+    dev_idx = _device_index(device)
+    buf = _SAMPLE_CODES.get(dev_idx)
+    if buf is None:
+        buf = torch.empty(
             _num_sms(device) * 32 * 2 * 256 * 2, dtype=torch.int32, device=device
         )
-    return _SAMPLE_CODES
+        _SAMPLE_CODES[dev_idx] = buf
+    return buf
 
 
 @cache_once
