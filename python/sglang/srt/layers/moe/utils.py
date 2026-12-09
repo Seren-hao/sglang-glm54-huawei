@@ -578,6 +578,9 @@ def initialize_moe_config():
     overlap = get_exec().overlap
     moe = get_flags().moe
     moe.a2a_backend = MoeA2ABackend(exec_moe.moe_a2a_backend)
+    if get_parallel().pp_stage_ep_sizes and get_parallel().moe_ep_size == 1:
+        # A pipeline stage without an expert group runs its MoE in tensor parallelism.
+        moe.a2a_backend = MoeA2ABackend.NONE
     moe.runner_backend = resolve_moe_runner_backend(exec_moe.moe_runner_backend)
     moe.runner_backend_explicit = bool(exec_moe._moe_runner_backend_explicitly_set)
     moe.deepep_mode = DeepEPMode(exec_moe.deepep_mode)
@@ -961,6 +964,21 @@ def should_use_flashinfer_cutlass_moe_fp4_allgather():
         # The current model's own method: a draft may be quantized differently.
         and get_model().quantization == "modelopt_fp4"
         and get_parallel().moe_ep_size == get_parallel().attn_dp_size
+    )
+
+
+def stage_moe_input_scattered(stage: int) -> bool:
+    """Whether pipeline stage `stage` routes its MoE on a rank-local token shard.
+
+    A stage reads its neighbour's answer from the neighbour's own expert group,
+    not from this process's a2a flag, which a stage without one forces off.
+    """
+    parallel = get_parallel()
+    sizes = parallel.pp_stage_ep_sizes
+    if not sizes:
+        return is_moe_input_scattered_across_dp_ranks()
+    return (
+        not MoeA2ABackend(get_exec().moe.moe_a2a_backend).is_none() and sizes[stage] > 1
     )
 
 

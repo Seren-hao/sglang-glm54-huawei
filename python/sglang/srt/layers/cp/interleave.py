@@ -180,12 +180,16 @@ class InterleaveCPStrategy(ContextParallelStrategy):
             )
         return metadata.moe_local_token_count
 
+    def __init__(self, cp_size: int, min_tokens: int = 0):
+        super().__init__(cp_size)
+        self.min_tokens = min_tokens
+
     def can_apply(self, num_tokens: int, forward_batch) -> bool:
         if not forward_batch.forward_mode.is_context_parallel_extend():
             return False
         cp_size = self.cp_size
         seq_len = sum(forward_batch.extend_seq_lens_cpu)
-        return seq_len > 0 and seq_len >= cp_size and cp_size > 1
+        return seq_len > 0 and seq_len >= max(cp_size, self.min_tokens) and cp_size > 1
 
     def build_metadata(
         self,

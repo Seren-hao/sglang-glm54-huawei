@@ -310,6 +310,11 @@ def handle_model_specific_adjustments(server_args: Any):
 
         apply_glm5_next_spec_backend_defaults(server_args)
 
+    if (
+        getattr(cfg, "pp_stage_tp_sizes", None)
+        and model_arch != "GlmLoopForConditionalGeneration"
+    ):
+        raise ValueError("--pp-stage-tp-sizes currently supports GLM LoopLM")
     if model_arch == "GlmLoopForConditionalGeneration":
         from sglang.srt.arg_groups.glm_loop_hook import (
             apply_glm_loop_autotune_skips,

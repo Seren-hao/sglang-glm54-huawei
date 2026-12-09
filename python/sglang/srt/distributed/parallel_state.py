@@ -2740,6 +2740,101 @@ def _use_message_queue_broadcaster() -> bool:
     )
 
 
+def _initialize_unequal_pipeline(widths, backend):
+    from sglang.srt.distributed.pipeline_layout import (
+        PipelineLayout,
+        UnequalPipelineGroup,
+        stage_sizes,
+    )
+
+    global _TP, _ATTN_TP, _MOE_TP, _PP, _ATTN_CP, _MOE_EP, _MOE_DP, _SELF_PP
+    assert _TP is None and _PP is None
+    world = get_world_group()
+    layout = PipelineLayout(tuple(widths))
+    if sum(widths) != world.world_size:
+        raise ValueError(
+            f"pipeline widths {widths} do not cover WORLD ({world.world_size})"
+        )
+    _TP = init_model_parallel_group(
+        layout.group_ranks(),
+        world.local_rank,
+        backend,
+        group_name="tp",
+        use_message_queue_broadcaster=_use_message_queue_broadcaster(),
+    )
+    singletons = [[rank] for rank in range(world.world_size)]
+    _SELF_PP = init_model_parallel_group(
+        singletons,
+        world.local_rank,
+        backend,
+        group_name="self_pp",
+        use_custom_allreduce=False,
+    )
+    ep_sizes = stage_sizes(widths, get_parallel().pp_stage_ep_sizes)
+    if any(e > 1 for e in ep_sizes):
+        ep_ranks, moe_tp_ranks = layout.expert_group_ranks(ep_sizes)
+        _MOE_EP = init_model_parallel_group(
+            ep_ranks,
+            world.local_rank,
+            backend,
+            use_pynccl=False,
+            use_custom_allreduce=False,
+            group_name="moe_ep",
+        )
+        _MOE_TP = init_model_parallel_group(
+            moe_tp_ranks,
+            world.local_rank,
+            backend,
+            use_pynccl=False,
+            use_custom_allreduce=False,
+            group_name="moe_tp",
+        )
+    else:
+        _MOE_EP = _SELF_PP
+        _MOE_TP = _TP
+    cp_sizes = stage_sizes(widths, get_parallel().pp_stage_cp_sizes)
+    if any(c > 1 for c in cp_sizes):
+        attn_tp_ranks, attn_cp_ranks = layout.attention_group_ranks(cp_sizes)
+        _ATTN_TP = init_model_parallel_group(
+            attn_tp_ranks,
+            world.local_rank,
+            backend,
+            use_custom_allreduce=None,
+            use_torch_symm_mem_allreduce=False,
+            group_name="attention_tp",
+        )
+        _ATTN_CP = init_model_parallel_group(
+            attn_cp_ranks,
+            world.local_rank,
+            backend,
+            use_custom_allreduce=False,
+            group_name="attn_cp",
+        )
+    else:
+        _ATTN_TP = _TP
+        _ATTN_CP = _SELF_PP
+    # MoE-DP aliases the attention-CP group, as in the equal-width layout.
+    _MOE_DP = _ATTN_CP
+    transport = init_model_parallel_group(
+        [list(range(world.world_size))],
+        world.local_rank,
+        backend,
+        group_name="pp",
+        use_custom_allreduce=False,
+        use_pynccl=False,
+    )
+    _PP = UnequalPipelineGroup(transport, layout, world.rank)
+    get_parallel().override_permanently(
+        tp_group=_TP,
+        pp_group=_PP,
+        attn_tp_group=_ATTN_TP,
+        moe_tp_group=_MOE_TP,
+        attn_cp_group=_ATTN_CP,
+        moe_ep_group=_MOE_EP,
+        moe_dp_group=_MOE_DP,
+    )
+
+
 def initialize_model_parallel(
     backend: Optional[str] = None,
     enable_symm_mem: bool = False,
@@ -2804,6 +2899,9 @@ def initialize_model_parallel(
     backend = backend or torch.distributed.get_backend(get_world_group().device_group)
 
     parallel = get_parallel()
+    if parallel.pp_stage_tp_sizes:
+        _initialize_unequal_pipeline(parallel.pp_stage_tp_sizes, backend)
+        return
     tensor_model_parallel_size = parallel.tp_size
     expert_model_parallel_size = parallel.moe_ep_size
     pipeline_model_parallel_size = parallel.pp_size
@@ -3456,8 +3554,11 @@ def destroy_model_parallel():
         set_global_dwdp_manager(None)
 
     global _SHARED_EXPERTS_TP, _TP, _PP, _DCP, _MOE_EP, _MOE_TP, _MOE_DP
-    global _ATTN_CP, _ATTN_TP
+    global _ATTN_CP, _ATTN_TP, _SELF_PP
+    # The heterogeneous layout reuses this singleton for CP without query shards
+    # and for EP without expert shards; _destroy_groups_once releases it once.
     _destroy_groups_once(
+        _SELF_PP,
         _SHARED_EXPERTS_TP,
         _TP,
         _PP,
@@ -3468,7 +3569,7 @@ def destroy_model_parallel():
         _ATTN_CP,
         _ATTN_TP,
     )
-    _SHARED_EXPERTS_TP = _TP = _PP = _DCP = None
+    _SHARED_EXPERTS_TP = _TP = _PP = _DCP = _SELF_PP = None
     _MOE_EP = _MOE_TP = _MOE_DP = _ATTN_CP = _ATTN_TP = None
 
 

@@ -322,7 +322,43 @@ def check_server_args(server_args: Any):
     cfg = resolving_view(server_args)
 
     # Check parallel size constraints (offset joiners run per-cohort tp_size).
-    if not ep_offset_joiner_of(cfg):
+    if widths := getattr(cfg, "pp_stage_tp_sizes", None):
+        if (
+            any(w <= 0 for w in widths)
+            or len(widths) != cfg.pp_size
+            or sum(widths) % cfg.nnodes
+        ):
+            raise ValueError(
+                "--pp-stage-tp-sizes requires one positive width per stage and equal GPU counts per node"
+            )
+        # Prefill CP resolves --attn-cp-size to the first stage's width; the
+        # per-stage sizes of --pp-stage-cp-sizes replace it at launch.
+        sizes = (
+            cfg.dp_size,
+            cfg.attn_dp_size,
+            1 if cfg.pp_stage_cp_sizes else cfg.attn_cp_size,
+            cfg.dcp_size,
+            cfg.moe_dp_size,
+            # An all-to-all backend rewrites --ep-size to the TP size; the stage
+            # sizes of --pp-stage-ep-sizes replace it at launch.
+            1 if cfg.pp_stage_ep_sizes else cfg.ep_size,
+        )
+        if sizes != (1, 1, 1, 1, 1, 1):
+            raise ValueError(
+                "unequal-width pipeline stages require TP-only attention and MoE; "
+                f"got dp, attn_dp, attn_cp, dcp, moe_dp, ep = {sizes}"
+            )
+        # TODO(yz-wqf): support PD disaggregation: each prefill stage sends its own
+        # KV slice, so the sender and receiver layouts need a per-stage mapping.
+        if (
+            cfg.speculative_algorithm
+            or cfg.enable_unified_memory
+            or cfg.disaggregation_mode != "null"
+        ):
+            raise ValueError(
+                "unequal-width pipeline stages currently support integrated target-only serving with static KV pools"
+            )
+    elif not ep_offset_joiner_of(cfg):
         assert (cfg.tp_size * cfg.pp_size) % cfg.nnodes == 0, (
             "tp_size must be divisible by number of nodes"
         )

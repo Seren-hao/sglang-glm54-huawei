@@ -44,6 +44,8 @@ from sglang.srt.layers.attention.dsa.dsa_loop import (
     CurrentBankWindow,
     PaddedQueryBuffer,
 )
+from sglang.srt.layers.cp.base import get_cp_strategy
+from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.linear import LinearBase
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -378,6 +380,149 @@ def _sync_moe_correction_bias(layer: nn.Module) -> None:
         mlp.correction_bias = gate_bias.data
 
 
+# The stage hand-off fields that hold one row per token, by name: a producer
+# may pad its rows (for example to its attention-TP width), so a field is a
+# token field by its name and never by the size of its first dimension.
+_TOKEN_ROW_FIELDS = ("hidden_states", "residual", "topk_indices")
+_TOKEN_ROW_PAD_VALUES = {"topk_indices": -1}
+
+
+def _pad_token_rows(
+    value: torch.Tensor, target_rows: int, *, fill_value: int = 0
+) -> torch.Tensor:
+    pad_rows = target_rows - value.shape[0]
+    if pad_rows == 0:
+        return value
+    pad_shape = (pad_rows, *value.shape[1:])
+    padding = (
+        value.new_zeros(pad_shape)
+        if fill_value == 0
+        else torch.full(pad_shape, fill_value, dtype=value.dtype, device=value.device)
+    )
+    return torch.cat((value, padding), dim=0)
+
+
+def _receiver_row_count(
+    positions: Optional[torch.Tensor], forward_batch: Optional[ForwardBatch]
+) -> Optional[int]:
+    if positions is not None:
+        return int(positions.shape[-1])
+    if forward_batch is None:
+        return None
+    for attr in ("positions", "mrope_positions"):
+        tensor = getattr(forward_batch, attr, None)
+        if tensor is not None:
+            return int(tensor.shape[-1])
+    input_ids = getattr(forward_batch, "input_ids", None)
+    if input_ids is not None:
+        return int(input_ids.shape[0])
+    return None
+
+
+def _logical_row_count(forward_batch: Optional[ForwardBatch]) -> Optional[int]:
+    if forward_batch is None:
+        return None
+    cp_meta = getattr(forward_batch, "attn_cp_metadata", None)
+    if cp_meta is not None and getattr(cp_meta, "total_seq_lens", None) is not None:
+        return int(cp_meta.total_seq_lens)
+    for attr in ("_original_num_tokens", "global_num_token_non_padded_cpu"):
+        count = getattr(forward_batch, attr, None)
+        if count is not None:
+            return int(count)
+    return None
+
+
+def _normalize_token_field(
+    value: torch.Tensor,
+    *,
+    name: str,
+    logical_rows: Optional[int],
+    target_rows: int,
+) -> torch.Tensor:
+    incoming_rows = value.shape[0]
+    if logical_rows is not None and incoming_rows < logical_rows:
+        raise ValueError(
+            f"PP hand-off field {name!r} has {incoming_rows} rows, "
+            f"fewer than logical_rows={logical_rows}"
+        )
+    prefix_rows = (
+        min(incoming_rows, target_rows)
+        if logical_rows is None
+        else min(logical_rows, target_rows)
+    )
+    if prefix_rows == incoming_rows == target_rows:
+        return value
+    trimmed = value[:prefix_rows]
+    if prefix_rows == target_rows:
+        return trimmed
+    return _pad_token_rows(
+        trimmed,
+        target_rows,
+        fill_value=_TOKEN_ROW_PAD_VALUES.get(name, 0),
+    )
+
+
+def _shard_query_rows(
+    proxy: PPProxyTensors, forward_batch: ForwardBatch
+) -> PPProxyTensors:
+    # The previous stage sends every row; this CP rank keeps its query shard of
+    # the logical rows and drops any padding the producer added.
+    strategy = get_cp_strategy()
+    rows = forward_batch.attn_cp_metadata.total_seq_lens
+    sharded = {}
+    for name, value in proxy.tensors.items():
+        if name in _TOKEN_ROW_FIELDS and value is not None:
+            if value.shape[0] < rows:
+                raise ValueError(
+                    f"PP hand-off field {name!r} has {value.shape[0]} rows, "
+                    f"fewer than logical_rows={rows}"
+                )
+            sharded[name] = strategy.shard_hidden_states(value[:rows], forward_batch)
+        else:
+            sharded[name] = value
+    return PPProxyTensors(sharded)
+
+
+def _normalize_pipeline_input(
+    proxy: PPProxyTensors,
+    positions: Optional[torch.Tensor],
+    forward_batch: Optional[ForwardBatch],
+    *,
+    shard_cp: bool,
+) -> PPProxyTensors:
+    if shard_cp:
+        return _shard_query_rows(proxy, forward_batch)
+    target_rows = _receiver_row_count(positions, forward_batch)
+    if target_rows is None:
+        return proxy
+    logical_rows = _logical_row_count(forward_batch)
+    updated = {}
+    changed = False
+    for name, value in proxy.tensors.items():
+        if name in _TOKEN_ROW_FIELDS and value is not None:
+            normalized = _normalize_token_field(
+                value,
+                name=name,
+                logical_rows=logical_rows,
+                target_rows=target_rows,
+            )
+            if normalized is not value:
+                changed = True
+            updated[name] = normalized
+        else:
+            updated[name] = value
+    return PPProxyTensors(updated) if changed else proxy
+
+
+def _gather_query_rows(proxy: PPProxyTensors, forward_batch: ForwardBatch) -> None:
+    # The next stage runs without query shards: send every row in sequence order.
+    strategy = get_cp_strategy()
+    for name in _TOKEN_ROW_FIELDS:
+        value = proxy.tensors.get(name)
+        if value is not None:
+            proxy.tensors[name] = strategy.gather_hidden_states(value, forward_batch)
+
+
 class GlmLoopSharedSlots:
     """The loop's parameter sharing, as the loader's weight-sharing contract.
 
@@ -390,9 +535,15 @@ class GlmLoopSharedSlots:
     attributes a kernel backend materializes once per layer.
     """
 
-    def __init__(self, layers: nn.ModuleList, layout: GlmLoopLayout) -> None:
+    def __init__(
+        self, layers: nn.ModuleList, layout: GlmLoopLayout, owned=None
+    ) -> None:
         self._layers = layers
-        self._alias_pairs = layout.alias_pairs
+        self._alias_pairs = tuple(
+            (dst, src)
+            for dst, src in layout.alias_pairs
+            if owned is None or dst in owned
+        )
         self._source_states: Optional[dict] = None
         for dst_slot, _ in self._alias_pairs:
             for module in layers[dst_slot].modules():
@@ -682,7 +833,38 @@ class GlmLoopModel(Glm5NextModel):
         self.loop_state = GlmLoopState(self.loop_layout)
         self.loop_damp_gates = self._build_damp_gates(config)
         self._configure_loop_slots()
-        self.shared_slots = GlmLoopSharedSlots(self.layers, self.loop_layout)
+        self.shared_slots = GlmLoopSharedSlots(
+            self.layers, self.loop_layout, range(self.start_layer, self.end_layer)
+        )
+
+    def pipeline_layer_range(self):
+        if not get_parallel().pp_stage_tp_sizes:
+            return None
+        layout = self.loop_layout
+        cuts = (
+            0,
+            layout.first_cycle_start,
+            layout.first_coda_slot,
+            layout.effective_layers,
+        )
+        stage = get_parallel().pp_rank
+        return cuts[stage], cuts[stage + 1]
+
+    def receive_pipeline_input(self, proxy, forward_batch):
+        if self.start_layer == self.loop_layout.first_coda_slot:
+            # The middle stage already committed the final cycle's damp gate.
+            residual_batch.start(forward_batch)
+            hidden_states = proxy["hidden_states"]
+            target_rows = _receiver_row_count(None, forward_batch)
+            if target_rows is not None and hidden_states.shape[0] != target_rows:
+                hidden_states = _normalize_token_field(
+                    hidden_states,
+                    name="hidden_states",
+                    logical_rows=_logical_row_count(forward_batch),
+                    target_rows=target_rows,
+                )
+            return hidden_states
+        return super().receive_pipeline_input(proxy, forward_batch)
 
     def _build_layer(self, idx: int, prefix: str, quant_config) -> nn.Module:
         layer = GlmLoopDecoderLayer(
@@ -727,7 +909,9 @@ class GlmLoopModel(Glm5NextModel):
             # retains the checkpoint's model.loop_damp_gates.* loader paths.
             object.__setattr__(layer, "loop_damp_gates", self.loop_damp_gates)
             layer.loop_region_entry = (
-                layout.cycles > 1 and slot in layout.region_boundaries
+                layout.cycles > 1
+                and slot in layout.region_boundaries
+                and not (slot == self.start_layer == layout.first_coda_slot)
             )
             cycle = (
                 layout.cycle_index(slot)
@@ -795,16 +979,44 @@ class GlmLoopModel(Glm5NextModel):
         input_embeds: Optional[torch.Tensor] = None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[torch.Tensor, PPProxyTensors]:
+        # Normalize every token field of the hand-off to this stage's row
+        # layout before parent forward reads hidden states, residual and Top-K.
+        if pp_proxy_tensors is not None:
+            shard_cp = (
+                self.start_layer != self.loop_layout.first_coda_slot
+                and is_cp_active(forward_batch)
+            )
+            pp_proxy_tensors = _normalize_pipeline_input(
+                pp_proxy_tensors, positions, forward_batch, shard_cp=shard_cp
+            )
         # The parent's parameters by name: the prefill graph runner binds the
         # CP-local input_embeds only to a forward that declares it.
         try:
-            return super().forward(
+            result = super().forward(
                 input_ids,
                 positions,
                 forward_batch,
                 input_embeds=input_embeds,
                 pp_proxy_tensors=pp_proxy_tensors,
             )
+            if (
+                self.end_layer == self.loop_layout.first_coda_slot
+                and not self.pp_group.is_last_rank
+            ):
+                # Keep both cycles, their Top-K snapshots, and their gate input on
+                # the loop stage. The coda consumes one materialized residual.
+                hidden = result["hidden_states"]
+                residual = result.tensors.pop("residual", None)
+                if residual is not None:
+                    hidden = hidden + residual
+                if self.loop_layout.cycles > 1:
+                    hidden = blend_cycle_output(
+                        hidden, self.loop_state.cycle_input, self.loop_state.beta
+                    )
+                result.tensors["hidden_states"] = hidden
+                if is_cp_active(forward_batch):
+                    _gather_query_rows(result, forward_batch)
+            return result
         finally:
             self.loop_state.reset()
 
@@ -869,6 +1081,13 @@ class GlmLoopForConditionalGeneration(Glm5NextForConditionalGeneration):
         def remapped():
             # Streamed: the checkpoint's tensors must not all be held at once.
             for name, loaded_weight in iter_glm_loop_weights(weights, self.loop_layout):
+                if self.model is not None and self.pp_group.world_size > 1:
+                    layer = LAYER_NAME_RE.match(name)
+                    if (
+                        layer
+                        and not self.start_layer <= int(layer.group(1)) < self.end_layer
+                    ):
+                        continue
                 if name.startswith("model.loop_damp_gates."):
                     gate_names.add(name)
                 yield name, loaded_weight

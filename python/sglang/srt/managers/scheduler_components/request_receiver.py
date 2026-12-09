@@ -55,6 +55,7 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_parallel,
     is_control_broadcast_local,
+    stage_first_rank,
 )
 from sglang.srt.utils import (
     broadcast_pyobj,
@@ -202,10 +203,13 @@ class SchedulerRequestReceiver:
                 )
                 recv_reqs = point_to_point_pyobj(
                     [],
-                    get_parallel().pp_rank * get_parallel().tp_size + dp_offset,
+                    stage_first_rank(get_parallel(), get_parallel().pp_rank)
+                    + dp_offset,
                     get_parallel().world_group.cpu_group,
-                    (get_parallel().pp_rank - 1) * get_parallel().tp_size + dp_offset,
-                    get_parallel().pp_rank * get_parallel().tp_size + dp_offset,
+                    stage_first_rank(get_parallel(), get_parallel().pp_rank - 1)
+                    + dp_offset,
+                    stage_first_rank(get_parallel(), get_parallel().pp_rank)
+                    + dp_offset,
                 )
             else:
                 recv_reqs = None

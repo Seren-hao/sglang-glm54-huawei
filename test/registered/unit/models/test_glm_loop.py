@@ -40,6 +40,7 @@ from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla imp
 from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
 from sglang.srt.models.glm5_next import (
     Glm5NextForConditionalGeneration,
+    Glm5NextModel,
     swiglu_clamped,
 )
 from sglang.srt.models.glm_loop import (
@@ -366,11 +367,352 @@ class TestLoopDampBlend(CustomTestCase):
             layer.self_attn.attn_mqa.loop_force_mla = False
             layers.append(layer)
         model.layers = nn.ModuleList(layers)
+        model.start_layer, model.end_layer = 0, len(layers)
         model.loop_state = GlmLoopState(model.loop_layout)
         model.loop_damp_gates = model._build_damp_gates(model.config)
 
         model._configure_loop_slots()
         return model
+
+    def test_pipeline_middle_stage_commits_the_cycle_before_the_coda(self):
+        from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+
+        model = self._wired_model()
+        model.start_layer = model.loop_layout.first_cycle_start
+        model.end_layer = model.loop_layout.first_coda_slot
+        model.pp_group = SimpleNamespace(is_last_rank=False)
+        hidden = torch.tensor([[4.0, 5.0]])
+        residual = torch.tensor([[2.0, 3.0]])
+        cycle_input = torch.tensor([[1.0, 2.0]])
+        beta = torch.tensor([[0.25]])
+        indices = torch.tensor([[1, 0]], dtype=torch.int32)
+        model.loop_state.cycle_input, model.loop_state.beta = cycle_input, beta
+        proxy = PPProxyTensors(
+            dict(hidden_states=hidden, residual=residual, topk_indices=indices)
+        )
+        with patch.object(Glm5NextModel, "forward", return_value=proxy):
+            output = model.forward(None, None, None)
+        torch.testing.assert_close(
+            output["hidden_states"],
+            blend_cycle_output(hidden + residual, cycle_input, beta),
+        )
+        self.assertNotIn("residual", output.tensors)
+        self.assertIs(output["topk_indices"], indices)
+        self.assertIsNone(model.loop_state.cycle_input)
+
+        model.start_layer = model.loop_layout.first_coda_slot
+        model._configure_loop_slots()
+        self.assertFalse(model.layers[model.start_layer].loop_region_entry)
+        batch = SimpleNamespace(residual_stream=None)
+        self.assertIs(
+            model.receive_pipeline_input(output, batch), output["hidden_states"]
+        )
+        self.assertIsNotNone(batch.residual_stream)
+
+    def test_loop_stage_shards_every_token_field_once_before_the_parent_forward(self):
+        """A producer may pad its rows (8 physical rows for 7 tokens), and the
+        parent forward reads Top-K indices from the proxy it is given: the loop
+        stage must hand it hidden states, residual and Top-K indices cut to the
+        same query shard of the logical rows."""
+        from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+
+        model = self._wired_model()
+        model.start_layer = model.loop_layout.first_cycle_start
+        model.end_layer = model.loop_layout.first_coda_slot
+        model.pp_group = SimpleNamespace(is_last_rank=False)
+        rows = 7
+        hidden = torch.arange(8 * 2, dtype=torch.float32).reshape(8, 2)
+        indices = torch.arange(8 * 2, dtype=torch.int32).reshape(8, 2)
+        proxy = PPProxyTensors(
+            dict(hidden_states=hidden, residual=hidden + 1, topk_indices=indices)
+        )
+        model.loop_state.cycle_input = torch.zeros(1, 2)
+        model.loop_state.beta = torch.tensor([[0.25]])
+        strategy = SimpleNamespace(shard_hidden_states=lambda value, _: value[1::2])
+        batch = SimpleNamespace(attn_cp_metadata=SimpleNamespace(total_seq_lens=rows))
+        seen = {}
+
+        def parent_forward(_, input_ids, positions, forward_batch, **kwargs):
+            seen.update(kwargs["pp_proxy_tensors"].tensors)
+            return PPProxyTensors(dict(hidden_states=hidden, topk_indices=indices))
+
+        with (
+            patch.object(Glm5NextModel, "forward", parent_forward),
+            patch("sglang.srt.models.glm_loop.is_cp_active", return_value=True),
+            patch("sglang.srt.models.glm_loop.get_cp_strategy", return_value=strategy),
+            patch("sglang.srt.models.glm_loop._gather_query_rows"),
+        ):
+            model.forward(None, None, batch, pp_proxy_tensors=proxy)
+        for name, full in (
+            ("hidden_states", hidden),
+            ("residual", hidden + 1),
+            ("topk_indices", indices),
+        ):
+            torch.testing.assert_close(seen[name], full[:rows][1::2])
+
+    def test_inactive_cp_normalizes_producer_padding_for_first_layer(self):
+        """Short prefills below threshold, CP1 and decode must trim producer
+        padding across hidden_states, residual and topk_indices without mutating
+        the caller's proxy dictionary."""
+        from sglang.srt.layers.cp.base import ContextParallelStrategy
+        from sglang.srt.layers.layer_boundary.stage import StageBoundary
+        from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+        from sglang.srt.models import glm5_next as gn
+        from sglang.srt.models import glm_loop as gl
+
+        class _Boundary:
+            declaration = SimpleNamespace(
+                previous=SimpleNamespace(
+                    update=SimpleNamespace(applied_at_exit=False),
+                    writes_at_handoff=False,
+                )
+            )
+            from_pp = StageBoundary.from_pp
+
+        class _ObserverLayer(nn.Module):
+            def __init__(self, seen):
+                super().__init__()
+                self.seen = seen
+                self.attn_boundary = _Boundary()
+
+            def forward(self, pos, hidden, b, *args, prev_topk_indices=None, **kwargs):
+                self.seen["hidden"] = hidden[:, 0].tolist()
+                self.seen["positions"] = pos.tolist()
+                self.seen["residual"] = (
+                    None
+                    if b.residual_stream.residual is None
+                    else b.residual_stream.residual[:, 0].tolist()
+                )
+                self.seen["topk"] = (
+                    None
+                    if prev_topk_indices is None
+                    else prev_topk_indices[:, 0].tolist()
+                )
+                return hidden, prev_topk_indices
+
+        cases = (
+            (ForwardMode.EXTEND, 4, 8),
+            (ForwardMode.EXTEND, 2, 8),
+            (ForwardMode.EXTEND, 1, 0),
+            (ForwardMode.DECODE, 2, 0),
+            (ForwardMode.DECODE, 4, 8),
+        )
+        for mode, cp, threshold in cases:
+            for has_topk in (False, True):
+                for has_residual in (True, False):
+                    with self.subTest(
+                        mode=mode.name,
+                        cp=cp,
+                        threshold=threshold,
+                        has_topk=has_topk,
+                        has_residual=has_residual,
+                    ):
+                        strategy = InterleaveCPStrategy(cp, min_tokens=threshold)
+                        batch = SimpleNamespace(
+                            attn_cp_metadata=None,
+                            forward_mode=mode,
+                            input_ids=torch.arange(7),
+                            extend_seq_lens_cpu=[7] if mode.is_extend() else None,
+                            global_num_token_non_padded_cpu=7,
+                            can_run_tbo=False,
+                            residual_stream=None,
+                        )
+                        self.assertFalse(strategy.can_apply(7, batch))
+                        tensors = {"hidden_states": torch.arange(8.0).reshape(8, 1)}
+                        if has_residual:
+                            tensors["residual"] = torch.arange(10.0, 18.0).reshape(8, 1)
+                        if has_topk:
+                            tensors["topk_indices"] = torch.arange(
+                                8, dtype=torch.int32
+                            ).reshape(8, 1)
+                        proxy = PPProxyTensors(tensors)
+                        original = proxy.tensors.copy()
+
+                        model = GlmLoopModel.__new__(GlmLoopModel)
+                        nn.Module.__init__(model)
+                        model.start_layer, model.end_layer = 1, 2
+                        model.loop_layout = SimpleNamespace(first_coda_slot=4)
+                        model.loop_state = SimpleNamespace(reset=lambda: None)
+                        model.pp_group = SimpleNamespace(
+                            is_first_rank=False, is_last_rank=False
+                        )
+                        model.dflash_capture = False
+                        model.layers_to_capture = []
+                        model.config = SimpleNamespace()
+                        seen = {}
+                        model.layers = nn.ModuleList(
+                            [nn.Identity(), _ObserverLayer(seen)]
+                        )
+                        if not has_residual:
+                            model.layers[1].attn_boundary.declaration = SimpleNamespace(
+                                previous=SimpleNamespace(
+                                    update=SimpleNamespace(applied_at_exit=True),
+                                    writes_at_handoff=False,
+                                )
+                            )
+
+                        with (
+                            patch.object(gl, "is_cp_active", return_value=False),
+                            patch.object(gl, "get_cp_strategy", return_value=strategy),
+                            patch.object(
+                                ContextParallelStrategy,
+                                "cp_rank",
+                                new=property(lambda _: 1 if cp > 1 else 0),
+                            ),
+                            patch.object(gn, "BumpAllocator", return_value=None),
+                            patch.object(
+                                gn, "check_cuda_graph_backend", return_value=True
+                            ),
+                            patch.object(gn, "is_deepseek_dsa", return_value=True),
+                            patch.object(
+                                gn, "dsa_layer_skips_topk", return_value=has_topk
+                            ),
+                        ):
+                            result = model.forward(
+                                None, torch.arange(7), batch, pp_proxy_tensors=proxy
+                            )
+
+                        self.assertEqual(seen["hidden"], list(range(7)))
+                        self.assertEqual(seen["positions"], list(range(7)))
+                        self.assertEqual(
+                            seen["residual"],
+                            list(range(10, 17)) if has_residual else list(range(7)),
+                        )
+                        self.assertEqual(
+                            seen["topk"], list(range(7)) if has_topk else None
+                        )
+                        self.assertEqual(len(result["hidden_states"]), 7)
+                        self.assertTrue(
+                            all(proxy.tensors[k] is v for k, v in original.items())
+                        )
+
+    def test_unsharded_handoff_trims_dirty_producer_padding_and_repads_to_receiver(
+        self,
+    ):
+        """A receiver with EP/TP padding needs clean receiver-sized rows across
+        both loop and coda boundaries, replacing any dirty producer tail."""
+        from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+
+        model = self._wired_model()
+        model.start_layer = model.loop_layout.first_coda_slot
+        model.end_layer = model.loop_layout.effective_layers
+        model.pp_group = SimpleNamespace(is_first_rank=False, is_last_rank=True)
+
+        # Direct coda receive_pipeline_input pads 7 logical rows to 8 positions.
+        direct_batch = SimpleNamespace(residual_stream=None, positions=torch.arange(8))
+        direct_proxy = PPProxyTensors(
+            {"hidden_states": torch.arange(1.0, 8.0).reshape(7, 1)}
+        )
+        coda_hidden = model.receive_pipeline_input(direct_proxy, direct_batch)
+        torch.testing.assert_close(
+            coda_hidden[:, 0], torch.tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 0.0])
+        )
+        self.assertEqual(len(direct_proxy["hidden_states"]), 7)
+
+        # Full forward normalization across differing/equal receiver padding,
+        # MRoPE 2D positions, optional None fields and passthrough metadata.
+        cases = (
+            ("coda_pad_7_to_8", 7, 7, torch.arange(8)),
+            ("mrope_pad_7_to_8", 7, 7, torch.zeros((3, 8), dtype=torch.int64)),
+            ("equal_pad_cleans_dirty_tail", 8, 7, torch.arange(8)),
+            ("wider_receiver_6_to_8", 6, 5, torch.arange(8)),
+            ("narrower_receiver_10_to_8", 10, 7, torch.arange(8)),
+        )
+        for label, incoming_rows, logical_rows, positions in cases:
+            with self.subTest(case=label):
+                target_rows = positions.shape[-1]
+                hidden = torch.full((incoming_rows, 2), 99.0)
+                hidden[:logical_rows] = torch.arange(
+                    1, logical_rows * 2 + 1, dtype=torch.float32
+                ).reshape(logical_rows, 2)
+                topk = torch.full((incoming_rows, 2), 77, dtype=torch.int32)
+                topk[:logical_rows] = torch.arange(
+                    logical_rows * 2, dtype=torch.int32
+                ).reshape(logical_rows, 2)
+                extra = torch.tensor([42.0])
+                proxy = PPProxyTensors(
+                    {
+                        "hidden_states": hidden,
+                        "residual": None,
+                        "topk_indices": topk,
+                        "metadata": extra,
+                    }
+                )
+                original = proxy.tensors.copy()
+                seen = {}
+
+                def parent_forward(_, input_ids, pos, forward_batch, **kwargs):
+                    seen.update(kwargs["pp_proxy_tensors"].tensors)
+                    return kwargs["pp_proxy_tensors"]["hidden_states"]
+
+                batch = SimpleNamespace(
+                    _original_num_tokens=logical_rows,
+                    residual_stream=None,
+                )
+                with (
+                    patch.object(Glm5NextModel, "forward", parent_forward),
+                    patch(
+                        "sglang.srt.models.glm_loop.is_cp_active", return_value=False
+                    ),
+                ):
+                    model.forward(None, positions, batch, pp_proxy_tensors=proxy)
+
+                self.assertEqual(seen["hidden_states"].shape, (target_rows, 2))
+                torch.testing.assert_close(
+                    seen["hidden_states"][:logical_rows], hidden[:logical_rows]
+                )
+                torch.testing.assert_close(
+                    seen["hidden_states"][logical_rows:],
+                    torch.zeros((target_rows - logical_rows, 2)),
+                )
+                self.assertIsNone(seen["residual"])
+                self.assertEqual(seen["topk_indices"].shape, (target_rows, 2))
+                torch.testing.assert_close(
+                    seen["topk_indices"][:logical_rows], topk[:logical_rows]
+                )
+                torch.testing.assert_close(
+                    seen["topk_indices"][logical_rows:],
+                    torch.full((target_rows - logical_rows, 2), -1, dtype=torch.int32),
+                )
+                self.assertIs(seen["metadata"], extra)
+                self.assertTrue(all(proxy.tensors[k] is v for k, v in original.items()))
+
+    def test_cp_sharding_handles_explicit_none_and_rejects_short_proxy(self):
+        """An explicit None optional field passes through without TypeError,
+        while a proxy shorter than total_seq_lens fails fast."""
+        from sglang.srt.layers.cp.base import ContextParallelStrategy
+        from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+        from sglang.srt.models import glm_loop as gl
+
+        strategy = InterleaveCPStrategy(2)
+        batch = SimpleNamespace(attn_cp_metadata=strategy.build_metadata(7, [7]))
+        proxy = PPProxyTensors(
+            {
+                "hidden_states": torch.arange(8.0).reshape(8, 1),
+                "residual": None,
+                "extra": torch.arange(8),
+            }
+        )
+        with (
+            patch.object(gl, "get_cp_strategy", return_value=strategy),
+            patch.object(ContextParallelStrategy, "cp_rank", new=property(lambda _: 1)),
+        ):
+            sharded = gl._shard_query_rows(proxy, batch)
+            self.assertIsNot(sharded, proxy)
+            self.assertEqual(sharded["hidden_states"][:, 0].tolist(), [1.0, 3.0, 5.0])
+            self.assertIsNone(sharded["residual"])
+            self.assertIs(sharded["extra"], proxy["extra"])
+
+            short_proxy = PPProxyTensors(
+                {"hidden_states": torch.arange(5.0).reshape(5, 1)}
+            )
+            with self.assertRaises(ValueError):
+                gl._shard_query_rows(short_proxy, batch)
+
+    def test_draft_loader_classes_define_builds_visual(self):
+        """The target loader reads builds_visual, and a NextN draft reaches it
+        without running the target's constructor."""
+        self.assertTrue(GlmLoopForConditionalGenerationNextN.builds_visual)
 
     def test_index_share_forces_mla_on_every_slot(self):
         """For prompts inside the Top-K width a slot may take the dense MHA

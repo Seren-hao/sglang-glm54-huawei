@@ -1738,6 +1738,8 @@ def get_cuda_graph_batch_size_alignment(
     if (
         (include_cp_alignment or gathered_buffer_required)
         and not is_hip()
+        # A pipeline stage's query shards exist in prefill only; its decode rows stay whole.
+        and not get_parallel().pp_stage_cp_sizes
         and alignment % get_parallel().attn_cp_size != 0
     ):
         alignment *= get_parallel().attn_cp_size

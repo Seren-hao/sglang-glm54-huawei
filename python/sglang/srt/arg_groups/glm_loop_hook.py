@@ -53,7 +53,34 @@ def validate_glm_loop_server_args(server_args: ServerArgs, hf_config) -> None:
     def reject(flag: str, value, requirement: str):
         raise ValueError(f"GLM LoopLM does not support {flag}={value!r}; {requirement}")
 
-    if cfg.pp_size != 1:
+    if cfg.pp_stage_cp_sizes and not cfg.pp_stage_tp_sizes:
+        reject(
+            "--pp-stage-cp-sizes",
+            cfg.pp_stage_cp_sizes,
+            "it applies to the stages of --pp-stage-tp-sizes",
+        )
+    if cfg.pp_stage_ep_sizes and not cfg.pp_stage_tp_sizes:
+        reject(
+            "--pp-stage-ep-sizes",
+            cfg.pp_stage_ep_sizes,
+            "it applies to the stages of --pp-stage-tp-sizes",
+        )
+    if cfg.pp_stage_tp_sizes:
+        _validate_stage_cp_sizes(cfg, reject)
+        _validate_stage_ep_sizes(cfg, reject)
+        if cfg.pp_size != 3:
+            reject(
+                "--pipeline-parallel-size",
+                cfg.pp_size,
+                "use one stage each for prelude, loop and coda",
+            )
+        if not text_config.loop_prelude_layers or not text_config.loop_coda_layers:
+            reject(
+                "--pp-stage-tp-sizes",
+                cfg.pp_stage_tp_sizes,
+                "each of the three pipeline stages requires at least one layer",
+            )
+    elif cfg.pp_size != 1:
         reject(
             "--pipeline-parallel-size",
             cfg.pp_size,
@@ -256,6 +283,73 @@ def _validate_packed_kv(cfg, reject, *, allow_prefill_cp: bool = False) -> None:
                 value,
                 f"with --kv-cache-dtype {cfg.kv_cache_dtype} on flashmla_sparse: {requirement}",
             )
+
+
+def _validate_stage_cp_sizes(cfg, reject) -> None:
+    """Query shards inside a pipeline stage divide its width and run the interleave CP prefill."""
+    cp_sizes = cfg.pp_stage_cp_sizes
+    if not cp_sizes:
+        return
+    widths = cfg.pp_stage_tp_sizes
+    if len(cp_sizes) != len(widths) or any(
+        c < 1 or w % c for c, w in zip(cp_sizes, widths)
+    ):
+        reject(
+            "--pp-stage-cp-sizes",
+            cp_sizes,
+            "give one size per stage, each dividing that stage's --pp-stage-tp-sizes width",
+        )
+    if cp_sizes[0] != 1 or cp_sizes[-1] != 1:
+        reject(
+            "--pp-stage-cp-sizes",
+            cp_sizes,
+            "only the loop stage shards queries; the prelude and coda sizes must be 1",
+        )
+    if cfg.pp_stage_cp_min_tokens < 0:
+        reject(
+            "--pp-stage-cp-min-tokens",
+            cfg.pp_stage_cp_min_tokens,
+            "use a non-negative count",
+        )
+    if max(cp_sizes) > 1 and not (
+        cfg.enable_prefill_cp and cfg.cp_strategy == "interleave"
+    ):
+        reject(
+            "--pp-stage-cp-sizes",
+            cp_sizes,
+            "pass --enable-prefill-cp --cp-strategy interleave",
+        )
+
+
+def _validate_stage_ep_sizes(cfg, reject) -> None:
+    """Expert groups inside a pipeline stage divide its width and run on the standard dispatcher or full-width A2A (megamoe, deepep)."""
+    ep_sizes = cfg.pp_stage_ep_sizes
+    if not ep_sizes:
+        return
+    widths = cfg.pp_stage_tp_sizes
+    if len(ep_sizes) != len(widths) or any(
+        e < 1 or w % e for e, w in zip(ep_sizes, widths)
+    ):
+        reject(
+            "--pp-stage-ep-sizes",
+            ep_sizes,
+            "give one size per stage, each dividing that stage's --pp-stage-tp-sizes width",
+        )
+    if max(ep_sizes) > 1 and cfg.moe_a2a_backend not in ("none", "megamoe", "deepep"):
+        reject(
+            "--moe-a2a-backend",
+            cfg.moe_a2a_backend,
+            "stage expert groups run the standard dispatcher, megamoe or deepep",
+        )
+    if cfg.moe_a2a_backend in ("megamoe", "deepep") and any(
+        e > 1 and e != w for e, w in zip(ep_sizes, widths)
+    ):
+        reject(
+            "--pp-stage-ep-sizes",
+            ep_sizes,
+            f"with --moe-a2a-backend {cfg.moe_a2a_backend} a stage with experts "
+            "sharded needs its expert group to span the whole stage width",
+        )
 
 
 def _validate_prefill_cp(cfg, reject) -> None:

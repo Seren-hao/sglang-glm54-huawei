@@ -298,15 +298,13 @@ def is_graph_dsa_split_op_surface(forward_batch: "ForwardBatch") -> bool:
 
 
 def can_dsa_prefill_cp_interleave(forward_batch: "ForwardBatch"):
-    if not forward_batch.forward_mode.is_context_parallel_extend():
-        return False
-    cp_size = get_parallel().attn_cp_size
-    seq_len = sum(forward_batch.extend_seq_lens_cpu)
+    from sglang.srt.layers.cp.base import get_cp_strategy
+
+    strategy = get_cp_strategy()
     return (
         is_dsa_prefill_cp_interleave()
-        and seq_len > 0
-        and seq_len >= cp_size
-        and cp_size > 1
+        and strategy is not None
+        and strategy.can_apply(0, forward_batch)
     )
 
 

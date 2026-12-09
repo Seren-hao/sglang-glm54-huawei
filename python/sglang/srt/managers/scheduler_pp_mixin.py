@@ -49,7 +49,13 @@ from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.req_time_stats import set_time_batch
-from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel, get_spec
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_parallel,
+    get_spec,
+    stage_first_rank,
+)
 from sglang.srt.sampling.sampling_observer_pp import (
     add_auxiliary_output_to_pp_tensors,
     pop_auxiliary_output_from_pp_tensors,
@@ -1199,11 +1205,13 @@ class SchedulerPPMixin:
             )
             p2p_work = point_to_point_pyobj(
                 data,
-                get_parallel().pp_rank * get_parallel().tp_size + dp_offset,
+                stage_first_rank(get_parallel(), get_parallel().pp_rank) + dp_offset,
                 self.world_group.cpu_group,
-                get_parallel().pp_rank * get_parallel().tp_size + dp_offset,
-                ((get_parallel().pp_rank + 1) % get_parallel().pp_size)
-                * get_parallel().tp_size
+                stage_first_rank(get_parallel(), get_parallel().pp_rank) + dp_offset,
+                stage_first_rank(
+                    get_parallel(),
+                    (get_parallel().pp_rank + 1) % get_parallel().pp_size,
+                )
                 + dp_offset,
                 async_send=async_send,
                 tag=tag,
@@ -1258,12 +1266,14 @@ class SchedulerPPMixin:
             )
             data = point_to_point_pyobj(
                 [],
-                get_parallel().pp_rank * get_parallel().tp_size + dp_offset,
+                stage_first_rank(get_parallel(), get_parallel().pp_rank) + dp_offset,
                 self.world_group.cpu_group,
-                ((get_parallel().pp_rank - 1) % get_parallel().pp_size)
-                * get_parallel().tp_size
+                stage_first_rank(
+                    get_parallel(),
+                    (get_parallel().pp_rank - 1) % get_parallel().pp_size,
+                )
                 + dp_offset,
-                get_parallel().pp_rank * get_parallel().tp_size + dp_offset,
+                stage_first_rank(get_parallel(), get_parallel().pp_rank) + dp_offset,
                 tag=tag,
             )
         else:

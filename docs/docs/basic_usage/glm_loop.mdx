@@ -282,23 +282,26 @@ and dropping `--moe-runner-backend flashinfer_trtllm`, or passing
 MegaMoE in place of the DP gather, the TRTLLM experts and the reduce-scatter:
 one kernel dispatches the tokens, runs both expert GEMMs and combines the
 results, overlapping the NVLink transfers with the GEMMs. It reads the
-block-FP8 experts in their checkpoint layout, which needs sgl-deep-gemm 0.2.9
-built with `docker/patches/deep_gemm/0001-mega-moe-fp8-trtllm-weight-layout.patch`,
+block-FP8 experts in their checkpoint layout, which needs sgl-deep-gemm 0.3.0
+built with the `docker/patches/deep_gemm/` patches (`0001` and `0002`),
 as the source build of `docker/Dockerfile.cu134` does; with the released wheel the
 server stops at startup with `Unsupported MegaMoE weight layout: 'gate_up_concat'`.
+When upgrading from sgl-deep-gemm 0.2.9 to 0.3.0 on an existing host or container,
+point `DG_JIT_CACHE_DIR` to a fresh directory (or clear the old DeepGEMM JIT cache)
+so cached 0.2.9 binaries are not reused.
 `SGLANG_OPT_DEEPGEMM_MEGA_MOE_MXFP8_LAYOUT=1` instead rewrites the experts at
 load into the trtllm-gen MXFP8 layout that `flashinfer_trtllm` MXFP8 runners
 read (same weights), and MegaMoE reads that copy in place; prefill speed and
 accuracy are unchanged. `SGLANG_OPT_DEEPGEMM_MEGA_MOE_BLOCKWISE_128=1` keeps the
 experts in the checkpoint layout with their 128x128 block scales and runs
-MegaMoE's blockwise-128 recipe (1x128 activation scales); it needs a DeepGEMM
-with blockwise-128 MegaMoE (sgl-project/DeepGEMM#150, after 0.2.9). The scales
+MegaMoE's blockwise-128 recipe (1x128 activation scales), which is included in
+sgl-deep-gemm 0.3.0 (sgl-project/DeepGEMM#150). The scales
 take a quarter of the per-32 copy's memory, which goes to the KV cache.
 `SGLANG_USE_EP_FP8_BLOCK_DECODE_MOE=1` needs one of the two: the EP decode MoE
 reads the same copy. With `SGLANG_OPT_DEEPGEMM_MEGA_MOE_BLOCKWISE_128=1`,
 `SGLANG_OPT_MEGA_MOE_FUSED_SHARED_EXPERT=1` also runs the shared expert inside
 MegaMoE from its own block-FP8 weights (no copy; the EP decode MoE still runs it
-beside); it needs DeepGEMM with `docker/patches/deep_gemm_dev/0001`.
+beside), using the same patched sgl-deep-gemm 0.3.0 build (`docker/patches/deep_gemm/0001`).
 MegaMoE serves at most `SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK`
 tokens per rank, 8192 by default, and the server checks at startup that each
 rank's prefill chunk fits: the DEP8 configuration above does, while DEP4
@@ -330,7 +333,7 @@ same top-2048 keys as this encoding (recall within 0.0003). Per-32 K scales
 would also move decode to DeepGEMM's MX paged kernel, which on one B300 is 2-14%
 slower than the current one at up to 8 requests per rank. On one B300 an indexer layer's scoring
 takes 104.7 in place of 133.1 us for an 8192-token prompt and 24.6 in place of
-29.7 ms for a 122880-token one. It needs sgl-deep-gemm 0.2.9 and does not
+29.7 ms for a 122880-token one. It needs sgl-deep-gemm >= 0.2.9 (0.3.0 recommended) and does not
 support `--dcp-size > 1`. Measured with an MXFP8 checkpoint on the DEP8
 configuration above with `--moe-a2a-backend megamoe --moe-runner-backend deep_gemm`
 (replacing `--moe-runner-backend flashinfer_trtllm --moe-a2a-backend none`),
@@ -360,6 +363,69 @@ more KV layers than its physical layer count suggests (106 instead of 78 for
 `26/28/2/24`). Weights are unaffected: the later cycles share them. Start from
 a lower `--mem-fraction-static` than the equivalent non-looped model and raise
 it after measuring.
+
+## Pipeline parallelism with different TP widths
+
+`--pp-stage-tp-sizes` assigns one tensor-parallel group each to the prelude,
+loop and coda, in that order. With `--pp-size 3 --pp-stage-tp-sizes 2 4 2`,
+the four middle GPUs own the loop weights and execute both cycles. Their KV
+banks, saved Top-K indices and damp state stay together. The coda receives
+the hidden states after the final damp blend.
+
+On two four-GPU hosts, the launcher places both TP2 groups on node 0 and the
+TP4 group on node 1. Run the following on each host with its own `NODE_RANK`
+(0 or 1) and the same `MASTER_ADDR` and checkpoint path.
+
+```bash
+python -m sglang.launch_server \
+  --model-path "$CHECKPOINT" --nnodes 2 --node-rank "$NODE_RANK" \
+  --dist-init-addr "$MASTER_ADDR:30158" \
+  --tp-size 2 --pp-size 3 --pp-stage-tp-sizes 2 4 2 \
+  --moe-runner-backend flashinfer_trtllm_mxfp8_decode \
+  --kv-cache-dtype fp8_e4m3 --dsa-prefill-backend trtllm \
+  --dsa-decode-backend trtllm --max-running-requests 1 \
+  --cuda-graph-max-bs-decode 1 --disable-prefill-cuda-graph \
+  --chunked-prefill-size 8192
+```
+
+This configuration uses TP within each stage, a static KV pool, and integrated
+prefill and decode with target-only generation.
+
+### Query parallelism in the loop stage
+
+`--pp-stage-cp-sizes 1 N 1 --enable-prefill-cp --cp-strategy interleave` splits
+the loop stage into `N` query shards during prefill. Shard `r` computes the
+queries at positions `r`, `r + N`, `r + 2N` and so on, through both cycles, and
+the shards all-gather the latent KV and DSA index keys, so every GPU of the
+stage stores the whole prompt's KV. The latent cache is one vector per token
+shared by all heads, so tensor parallelism cannot split it, but query shards
+divide the KV each GPU reads. With `N = 4` on the `2 4 2` layout every GPU of
+the stage runs all heads on a quarter of the queries, which removes the
+attention all-reduce; `N = 2` keeps attention TP2 inside each shard. The stage
+keeps its TP4 MoE, so the shards share their tokens before it. It shards the
+rows it receives from the prelude and gathers them back into sequence order
+before the coda, so the neighbouring stages are unchanged. Decode runs without
+sharding on the same weights.
+
+Only the loop stage shards queries: the prelude and coda sizes must be 1.
+
+`--pp-stage-cp-min-tokens` sets the fewest tokens of a prefill batch that are
+sharded; smaller batches, such as short prompts and the uncached tail of a
+prefix-cache hit, run on the stage unsharded. The sharded path pays a fixed
+launch overhead per batch, so it helps long prefills and costs short ones.
+Larger `--chunked-prefill-size` values lower that per-token overhead. Choose
+the threshold and the chunk size for the workload; a threshold equal to the
+chunk size shards only full chunks, and one above every batch never enables CP.
+Decode is slower than with a single tensor-parallel group.
+
+`--pp-stage-ep-sizes 1 N 1` runs the MoE of a stage as `N` expert shards of
+whole experts in place of expert tensor parallelism. With
+`--moe-a2a-backend none` the stage shares its tokens before the MoE and
+reduce-scatters after it, as the tensor-parallel MoE does. With
+`--moe-a2a-backend megamoe` or `deepep` the experts move with dispatch and
+combine, and the expert group of a stage must span the whole stage width.
+A placement fitted to recorded routing statistics can be passed with
+`--init-expert-location`.
 
 ## Prefill CUDA graphs
 
@@ -598,7 +664,7 @@ standard disaggregation transfer, so a prefill/decode pair needs no
 model-specific flags. The two servers must load the same checkpoint so their
 expanded layouts agree. The following recipe uses two four-GPU NVIDIA GB300
 nodes with attention DP, MegaMoE, FP8 KV and MTP. Use FlashInfer `0.7.6.post1`
-and the patched sgl-deep-gemm 0.2.9 build described above. CUDA graphs stay
+and the patched sgl-deep-gemm 0.3.0 build described above. CUDA graphs stay
 enabled.
 
 On both engine nodes, set the checkpoint path and RDMA devices for that host.
@@ -833,7 +899,8 @@ These are rejected at launch rather than silently mis-served:
 
 | Flag | Why |
 | --- | --- |
-| `--pipeline-parallel-size > 1` | a stage boundary inside the loop region splits the damp blend from the cycle it commits |
+| `--pipeline-parallel-size > 1` without a three-stage `--pp-stage-tp-sizes` layout | the prelude, complete loop and coda each need a stage so the loop can commit its damp blend before sending the result |
+| `--disaggregation-mode` with `--pp-stage-tp-sizes` | KV transfer is not implemented for stages of unequal width yet |
 | `--enable-two-batch-overlap` | two interleaved micro-batches would share one loop pass's Top-K and damp state |
 | `--attn-cp-size > 1` without `--enable-prefill-cp` | context parallelism runs prefill only |
 | `--cp-strategy zigzag` | DSA prefill CP runs the interleave strategy |

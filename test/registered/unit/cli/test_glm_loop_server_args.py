@@ -44,7 +44,13 @@ def make_hf_config(**overrides):
 def make_server_args(**overrides):
     args = SimpleNamespace(
         encoder_only=False,
+        dp_size=1,
         pp_size=1,
+        pp_stage_tp_sizes=None,
+        pp_stage_cp_sizes=None,
+        pp_stage_ep_sizes=None,
+        moe_a2a_backend="none",
+        pp_stage_cp_min_tokens=0,
         enable_two_batch_overlap=False,
         enable_prefill_cp=False,
         attn_cp_size=1,
@@ -293,6 +299,33 @@ class TestGlmLoopServerArgs(CustomTestCase):
         resolved = resolve_and_validate(args, make_hf_config())
         self.assertNotIn("kv_cache_dtype", resolved)
 
+    def test_three_stage_loop_pipeline(self):
+        resolve_and_validate(
+            make_server_args(pp_size=3, pp_stage_tp_sizes=[2, 4, 2]), make_hf_config()
+        )
+
+    def test_query_parallel_loop_stage(self):
+        with override_platform(
+            is_cuda=True,
+            is_npu=False,
+            is_xpu=False,
+            is_hip=False,
+            is_sm90=False,
+            is_sm100=True,
+            device_sm=100,
+        ):
+            validate_glm_loop_server_args(
+                make_server_args(
+                    pp_size=3,
+                    pp_stage_tp_sizes=[2, 4, 2],
+                    pp_stage_cp_sizes=[1, 4, 1],
+                    enable_prefill_cp=True,
+                    attn_cp_size=2,
+                    cp_strategy="interleave",
+                ),
+                make_hf_config(),
+            )
+
     def test_unrelated_model_is_untouched(self):
         """The hook must be inert for every other architecture."""
         other = SimpleNamespace(
@@ -313,6 +346,52 @@ class TestGlmLoopServerArgs(CustomTestCase):
         ):
             for overrides in (
                 dict(pp_size=2),
+                dict(pp_size=2, pp_stage_tp_sizes=[2, 4]),
+                dict(pp_stage_cp_sizes=[1, 2, 1]),
+                dict(pp_stage_ep_sizes=[1, 4, 1]),
+                dict(
+                    pp_size=3,
+                    pp_stage_tp_sizes=[2, 4, 2],
+                    pp_stage_ep_sizes=[1, 3, 1],
+                ),
+                dict(
+                    pp_size=3,
+                    pp_stage_tp_sizes=[2, 4, 2],
+                    pp_stage_ep_sizes=[1, 4, 1],
+                    moe_a2a_backend="mooncake",
+                ),
+                dict(
+                    pp_size=3,
+                    pp_stage_tp_sizes=[2, 4, 2],
+                    pp_stage_cp_sizes=[1, 3, 1],
+                    enable_prefill_cp=True,
+                    cp_strategy="interleave",
+                ),
+                dict(
+                    pp_size=3,
+                    pp_stage_tp_sizes=[2, 4, 2],
+                    pp_stage_cp_sizes=[2, 4, 1],
+                    enable_prefill_cp=True,
+                    cp_strategy="interleave",
+                ),
+                dict(
+                    pp_size=3,
+                    pp_stage_tp_sizes=[2, 4, 2],
+                    pp_stage_cp_sizes=[1, 4, 2],
+                    enable_prefill_cp=True,
+                    cp_strategy="interleave",
+                ),
+                dict(
+                    pp_size=3,
+                    pp_stage_tp_sizes=[2, 4, 2],
+                    pp_stage_ep_sizes=[1, 2, 1],
+                    moe_a2a_backend="deepep",
+                ),
+                dict(
+                    pp_size=3,
+                    pp_stage_tp_sizes=[2, 4, 2],
+                    pp_stage_cp_sizes=[1, 2, 1],
+                ),
                 dict(enable_two_batch_overlap=True),
                 dict(attn_cp_size=8),
                 dict(enable_prefill_cp=True, attn_cp_size=8, cp_strategy="zigzag"),

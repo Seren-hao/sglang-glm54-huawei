@@ -794,6 +794,20 @@ class TestCPZigzagStrategy(CustomTestCase):
             return strategy.can_apply(8, fb), strategy.can_apply(8, fb)
 
 
+class TestCPInterleaveMinTokens(CustomTestCase):
+    def test_batches_below_the_minimum_run_unsharded(self):
+        strategy = InterleaveCPStrategy(cp_size=4, min_tokens=8192)
+
+        def applies(tokens):
+            batch = SimpleNamespace(
+                forward_mode=_ExtendMode(), extend_seq_lens_cpu=[tokens]
+            )
+            return strategy.can_apply(tokens, batch)
+
+        self.assertFalse(applies(8191))
+        self.assertTrue(applies(8192))
+
+
 class TestCPInterleaveStrategy(CustomTestCase):
     def setUp(self):
         init_cp_strategy(

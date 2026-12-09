@@ -343,7 +343,7 @@ def should_fuse_mega_moe_shared_experts(moe: DeepseekV2MoE) -> bool:
         or not is_sm100_supported()
         or mma_type not in ("fp8xfp4", "fp8xfp8")
         or layout not in (None, "gate_up_block8")
-        or moe.experts._mega_moe_blockwise_128
+        or getattr(moe.experts, "_mega_moe_blockwise_128", False)
         or se is None
         or moe.num_fused_shared_experts != 0
         or not moe.shared_experts_is_fp8
@@ -483,7 +483,7 @@ def _mega_moe_buffer(moe: DeepseekV2MoE):
 
 def _mega_moe_blockwise_gran_k(experts) -> Optional[int]:
     """128 for block-FP8 experts on the blockwise-128 recipe; None keeps the MMA type's MX scale group."""
-    return 128 if experts._mega_moe_blockwise_128 else None
+    return 128 if getattr(experts, "_mega_moe_blockwise_128", False) else None
 
 
 _EP_FP8_BLOCK_TOKENS_PER_RANK = 32
@@ -506,7 +506,10 @@ def _ep_fp8_block_experts(experts) -> bool:
 
 
 def _ep_fp8_block_ckpt(experts) -> bool:
-    return experts._mega_moe_blockwise_128 and not _is_mega_moe_localization_enabled()
+    return (
+        getattr(experts, "_mega_moe_blockwise_128", False)
+        and not _is_mega_moe_localization_enabled()
+    )
 
 
 def _attach_ep_fp8_block(module) -> None:
@@ -677,7 +680,7 @@ def _blockwise_shared_weights(module):
     if (
         shared is None
         or module.num_fused_shared_experts > 0
-        or not experts._mega_moe_blockwise_128
+        or not getattr(experts, "_mega_moe_blockwise_128", False)
         or _is_mega_moe_localization_enabled()
         or list(module.shared_experts_weight_block_size or []) != [128, 128]
     ):
@@ -997,7 +1000,7 @@ def _fused_route_bias(moe: DeepseekV2MoE) -> Optional[torch.Tensor]:
         and not moe.is_hash
         and _mega_moe_mma_type(moe.experts) == "fp8xfp8"
         # the fused front quantizes in 32-element groups only
-        and not moe.experts._mega_moe_blockwise_128
+        and not getattr(moe.experts, "_mega_moe_blockwise_128", False)
         and config.aot_gate_numerics
         and config.use_grouped_topk
         and config.num_expert_group == 1
@@ -1502,7 +1505,7 @@ def build_mega_moe_block_fp8_experts_weights(experts, weight_block_size) -> None
         ):
             raise RuntimeError(
                 "SGLANG_OPT_DEEPGEMM_MEGA_MOE_BLOCKWISE_128 needs a DeepGEMM with MegaMoE blockwise-128 "
-                "(sgl-project/DeepGEMM#150, on its dev branch after 0.2.9)"
+                "(sgl-project/DeepGEMM#150, sgl-deep-gemm >= 0.3.0)"
             )
     assert not (use_mxfp8_layout and blockwise_128), (
         "SGLANG_OPT_DEEPGEMM_MEGA_MOE_MXFP8_LAYOUT and SGLANG_OPT_DEEPGEMM_MEGA_MOE_BLOCKWISE_128 are exclusive"

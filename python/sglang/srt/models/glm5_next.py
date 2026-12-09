@@ -33,7 +33,7 @@ from sglang.srt.batch_overlap.two_batch_overlap import (
     model_forward_stages,
 )
 from sglang.srt.configs.glm5_next import Glm5NextConfig, Glm5NextTextConfig
-from sglang.srt.configs.model_config import is_deepseek_dsa
+from sglang.srt.configs.model_config import dsa_layer_skips_topk, is_deepseek_dsa
 from sglang.srt.distributed.utils import divide
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import (
@@ -1657,6 +1657,7 @@ class Glm5NextModel(nn.Module):
             stage_facts=lambda idx: Glm5NextDecoderLayer.stage_facts(
                 config, idx, cp_moe_fp8_transport=self.cp_moe_fp8_transport
             ),
+            layer_range=self.pipeline_layer_range(),
         )
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -1713,6 +1714,12 @@ class Glm5NextModel(nn.Module):
         self.dflash_capture = False
         self.enable_a2a_moe = is_moe_input_scattered_across_dp_ranks()
 
+    def pipeline_layer_range(self):
+        return None
+
+    def receive_pipeline_input(self, proxy, forward_batch):
+        return self.layers[self.start_layer].attn_boundary.from_pp(proxy, forward_batch)
+
     def get_input_embeddings(self) -> torch.Tensor:
         return self.embed_tokens
 
@@ -1757,9 +1764,7 @@ class Glm5NextModel(nn.Module):
             residual_batch.start(forward_batch)
         else:
             assert pp_proxy_tensors is not None
-            hidden_states = self.layers[self.start_layer].attn_boundary.from_pp(
-                pp_proxy_tensors, forward_batch
-            )
+            hidden_states = self.receive_pipeline_input(pp_proxy_tensors, forward_batch)
         device = hidden_states.device
         zero_allocator = BumpAllocator(
             buffer_size=total_num_layers * 2 * (2 if forward_batch.can_run_tbo else 1),
@@ -1793,7 +1798,11 @@ class Glm5NextModel(nn.Module):
             elif self.first_k_dense_replace < normal_start_layer:
                 normal_end_layer = normal_start_layer = 0
         aux_hidden_states = AuxHiddenStateList()
-        topk_indices = None
+        topk_indices = (
+            pp_proxy_tensors.tensors.get("topk_indices")
+            if pp_proxy_tensors is not None
+            else None
+        )
         for i in range(normal_start_layer, normal_end_layer):
             # NOTE: torch dynamo does not support graph break in context manager
             ctx = (
@@ -1842,7 +1851,14 @@ class Glm5NextModel(nn.Module):
             )
 
         if not self.pp_group.is_last_rank:
-            return residual_batch.to_pp(hidden_states, forward_batch)
+            proxy = residual_batch.to_pp(hidden_states, forward_batch)
+            if (
+                topk_indices is not None
+                and is_deepseek_dsa(self.config)
+                and dsa_layer_skips_topk(self.config, self.end_layer)
+            ):
+                proxy.tensors["topk_indices"] = topk_indices
+            return proxy
         else:
             if forward_batch.forward_mode.is_idle():
                 hidden_states = residual_batch.complete_output(
@@ -1913,7 +1929,8 @@ class Glm5NextForConditionalGeneration(nn.Module):
         mxfp8_attn_layers = mxfp8_ffn_layers = mxfp8_q_a_layers = 0
         mxfp8_input_norm_layers = mxfp8_post_norm_layers = 0
         fusion = None
-        for layer in self.model.layers:
+        for layer_id in range(self.start_layer, self.end_layer):
+            layer = self.model.layers[layer_id]
             enable = getattr(layer.self_attn, "enable_q_a_norm_fp8", None)
             if enable is not None and enable(_FP8_INPUT_MIN_ROWS):
                 q_a_layers += 1
@@ -2075,6 +2092,8 @@ class Glm5NextForConditionalGeneration(nn.Module):
         )
 
         self.pp_group = get_parallel().pp_group
+        # Images are embedded on the first pipeline stage only.
+        self.builds_visual = not self.language_only and self.pp_group.is_first_rank
         self.config = text_config
         self.quant_config = quant_config
         self.use_dsa = is_deepseek_dsa(text_config)
@@ -2127,7 +2146,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
 
         self.use_data_parallel = get_mm().mm_enable_dp_encoder
         self.visual = None
-        if not self.language_only:
+        if self.builds_visual:
             self.visual = Glm5NextVisionModel(
                 config.vision_config,
                 quant_config=quant_config,
@@ -2455,6 +2474,9 @@ class Glm5NextForConditionalGeneration(nn.Module):
             if self.is_mrope_enabled
             else forward_batch.positions
         )
+        if not self.pp_group.is_first_rank:
+            # The residual stream arrives from the previous stage, not an embedding.
+            return None, positions, kwargs
         if input_embeds is None or forward_batch.contains_mm_inputs():
             input_embeds = prepare_mm_inputs(
                 forward_batch.input_ids,
@@ -2586,7 +2608,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
             is_visual_weight = "visual" in name
             if getattr(self, "encoder_only", False) and not is_visual_weight:
                 continue
-            if getattr(self, "language_only", False) and is_visual_weight:
+            if is_visual_weight and not self.builds_visual:
                 continue
 
             if "language_model." in name:

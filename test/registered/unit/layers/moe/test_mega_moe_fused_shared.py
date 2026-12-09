@@ -342,8 +342,8 @@ def test_fused_shared_blocks_online_weight_update_before_mutation(monkeypatch):
     )
     monkeypatch.setattr(
         weight_updater,
-        "get_model",
-        lambda: SimpleNamespace(weight_cache_mode="off"),
+        "assert_weight_cache_inactive",
+        lambda op: None,
     )
     ok, msg = updater.update_weights_from_tensor(
         [("moe.shared_experts.gate_up_proj.weight", replacement)],
@@ -470,8 +470,8 @@ def test_precompile_installed_fused_shared_blocks_online_weight_update(monkeypat
     )
     monkeypatch.setattr(
         weight_updater,
-        "get_model",
-        lambda: SimpleNamespace(weight_cache_mode="off"),
+        "assert_weight_cache_inactive",
+        lambda op: None,
     )
     ok, msg = updater.update_weights_from_tensor(
         [("moe.shared_experts.gate_up_proj.weight", replacement)],

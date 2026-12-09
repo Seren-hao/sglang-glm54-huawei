@@ -184,6 +184,7 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                             2, dtype=torch.int32
                         ),
                         moe_dp_real_rows=lambda: None,
+                        forward_mode=None,
                     )
 
                     def run_experts(_experts, x, topk_ids, weights, **kwargs):

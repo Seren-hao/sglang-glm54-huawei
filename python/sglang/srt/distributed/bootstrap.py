@@ -350,6 +350,9 @@ def _init_parallel_groups(
     if is_offset_joiner and not is_scale_joiner:
         world_size = (server_args.elastic_ep_initial_size or tp_size) * pp_size
     rank = rank_offset + tp_size * pp_rank + tp_rank
+    if parallel.pp_stage_tp_sizes:
+        rank = parallel.launch_world_rank
+        world_size = sum(parallel.pp_stage_tp_sizes)
 
     init_distributed_environment(
         backend=backend,

@@ -967,9 +967,12 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
 
         self._full_layers_num = len(kvc.layer_info.full_attention_layer_ids)
         self._swa_layers_num = len(kvc.layer_info.swa_attention_layer_ids)
-        assert self._swa_layers_num > 0, (
-            "Hybrid SWA model must have at least one SWA layer"
-        )
+        # A pipeline stage can own only full-attention layers. Keep the common
+        # token-ID capacities on every stage. The empty SWA sub-pool allocates
+        # no KV buffers and contributes zero bytes to this stage's budget.
+        assert self._swa_layers_num or (
+            self._full_layers_num and get_parallel().pp_size > 1
+        ), "Hybrid SWA model must have at least one SWA layer"
 
         self._swa_full_tokens_ratio = get_schedule().swa_full_tokens_ratio
         self._sliding_window_size = kvc.sliding_window_size
