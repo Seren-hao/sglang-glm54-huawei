@@ -918,14 +918,27 @@ __global__ void __launch_bounds__(kThreads, 1)
   using CtaT = Cta<kSplits, kTileKeys, kStages, kUsePDL>;
   extern __shared__ __align__(1024) uint8_t smem_raw[];
   auto& smem = *reinterpret_cast<typename CtaT::Shared*>(smem_raw);
-  CtaT cta(params, smem);
   const uint32_t tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+  // A padding row zeroes its output and exits before any cluster barrier; the whole cluster takes this branch.
+  // Its slots all point at the reserved slot 0, whose gathers run slower than a real row's.
+  const bool padding_row = params.valid_rows != nullptr && __ldg(params.valid_rows + blockIdx.z) == 0;
+  CtaT cta(params, smem);
   // Tile 0's slots, one group per issuing lane (loaders: the first groups of each warp's share, softmax: the rest).
   int4 tile0 = make_int4(-1, -1, -1, -1);
   if (warp >= kFirstLoaderWarp && lane < CtaT::kGroupsPerLoader - CtaT::kHelperGroups)
     tile0 = cta.tile0_slots((warp - kFirstLoaderWarp) * CtaT::kGroupsPerLoader + lane);
   else if (warp < kSoftmaxThreads / 32 && lane < CtaT::kHelperGroups)
     tile0 = cta.tile0_slots(cta.helper_group(warp, lane));
+
+  if (padding_row) {
+    device::PDLWaitPrimary<kUsePDL>();
+    constexpr int kRowVectors = kHeads * kValueDim * 2 / 16;
+    const int rank = kSplits == 1 ? 0 : static_cast<int>(ptx::cluster_ctarank());
+    uint4* out = reinterpret_cast<uint4*>(params.out + blockIdx.z * params.out_row_stride);
+    for (int i = rank * kRowVectors / kSplits + tid; i < (rank + 1) * kRowVectors / kSplits; i += kThreads)
+      out[i] = make_uint4(0, 0, 0, 0);
+    return;
+  }
 
   // Setup: thread 0 starts the key list's copy and initializes the barriers, the MMA warp allocates TMEM, the
   // loaders fill the key list's tail.

@@ -768,6 +768,9 @@ def forward_fused_h64_decode(
         kv_b = (
             backend.kv_layers.read(layer.layer_id).key().view(-1, backend.kv_cache_dim)
         )
+    else:
+        # The kernel skips padding rows, whose Top-K may read the reserved slot 0.
+        valid_rows = valid_query_rows(forward_batch, num_rows)
     if prep is not None:
         if query.data_ptr() != prep.q.data_ptr():
             raise RuntimeError(

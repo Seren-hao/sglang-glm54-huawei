@@ -109,14 +109,20 @@ def test_every_launch_config_matches_reference(rows, splits, tile_keys, stages, 
 
 
 @pytest.mark.parametrize("rows,splits,tile_keys,stages", CONFIGS)
-def test_masked_keys_and_invalid_rows(rows, splits, tile_keys, stages):
+@pytest.mark.parametrize("dual", [False, True])
+def test_masked_keys_and_invalid_rows(rows, splits, tile_keys, stages, dual):
     _skip_without_oversized_smem(tile_keys, stages)
     gen = torch.Generator(device="cuda").manual_seed(rows + splits)
-    call = _call(rows=rows, dual=True, gen=gen)
+    call = _call(rows=rows, dual=dual, gen=gen)
     call["idx_a"][:, ::7] = -1
     call["idx_a"][0, :1024] = -1
-    call["idx_b"][:, :5] = -1
+    call["valid_rows"] = torch.ones(rows, dtype=torch.bool, device="cuda")
     call["valid_rows"][rows // 2] = False
+    # A padding row's slots, as serving builds them, all point at the reserved slot 0.
+    call["idx_a"][rows // 2] = 0
+    if dual:
+        call["idx_b"][:, :5] = -1
+        call["idx_b"][rows // 2] = 0
     out = sparse_mla_dual_bank_decode_fp8_h64(
         sm_scale=SM_SCALE, splits=splits, tile_keys=tile_keys, stages=stages, **call
     )
