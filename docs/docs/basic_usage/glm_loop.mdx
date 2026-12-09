@@ -356,6 +356,63 @@ gsm8k with the checkpoint's sampling scores 97.5% either way, and RULER2 at 64K
 GLM Loop skips autotuning the fixed TRTLLM MLA tactic, whose synthetic
 profiling buckets can exceed the LSE workspace. MoE autotuning remains enabled.
 
+### Low latency: TP8 with the push-plane all-reduce
+
+For one to a few concurrent requests on one NVLink domain of eight GPUs, run
+the MoE tensor-parallel and turn on the push-plane all-reduce fusion:
+
+```bash
+SGLANG_GLM5_PUSH_AR_FUSION=1 \
+python -m sglang.launch_server \
+  --model-path /path/to/glm-loop-checkpoint \
+  --tp-size 8 \
+  --moe-runner-backend flashinfer_trtllm_mxfp8_decode \
+  --dsa-prefill-backend trtllm --dsa-decode-backend trtllm \
+  --kv-cache-dtype fp8_e4m3 --mem-fraction-static 0.85 \
+  --max-running-requests 8 --cuda-graph-max-bs-decode 8 \
+  --chunked-prefill-size 8192 --disable-prefill-cuda-graph \
+  --enable-fp32-lm-head \
+  --speculative-algorithm EAGLE --speculative-draft-model-path /path/to/glm-loop-checkpoint \
+  --speculative-num-steps 3 --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 4 \
+  --reasoning-parser glm45 --tool-call-parser glm47
+```
+
+Each decode TP boundary then runs as one kernel: o_proj pushes its output
+tiles into the peers' buffers, and one kernel completes the all-reduce, the
+residual add and the RMSNorm. The fusion only applies without a MoE
+all-to-all backend, so it does not combine with `--ep-size 8` and
+`--moe-runner-backend megamoe`. That layout runs an NCCL reduce-scatter and
+all-gather around every MoE layer instead (about 20 us each at one request).
+The push path covers verify batches of up to 28 rows on one node and 64 rows
+across two NVLink-connected trays; larger batches fall back to FlashInfer's
+all-reduce fusion. `--moe-runner-backend flashinfer_trtllm` also works and was
+served 7-10% fewer output tokens per second than
+`flashinfer_trtllm_mxfp8_decode` in the runs below (394.2 on SM107, 277.6 on
+B300).
+
+Measured on the MXFP8 checkpoint with 48 ShareGPT prompts, 512 output tokens,
+one request at a time, greedy, a fresh server per run and each configuration
+run twice. The baseline is the same TP8 launch with
+`--ep-size 8 --moe-runner-backend megamoe`:
+
+| GPUs | Configuration | Output tok/s | Mean TPOT | Accept length | Speedup |
+| --- | --- | --- | --- | --- | --- |
+| 8x SM107 (two 4-GPU trays) | TP8 + EP8 MegaMoE | 229.8 / 229.9 | 3.93 / 3.92 ms | 3.22 | |
+| 8x SM107 (two 4-GPU trays) | TP8 push, `flashinfer_trtllm_mxfp8_decode` | 423.1 / 425.4 | 1.92 / 1.92 ms | 3.23 | +84.6% |
+| 8x B300 | TP8 + EP8 MegaMoE | 163.2 / 164.2 | 5.34 / 5.29 ms | 3.28 | |
+| 8x B300 | TP8 push, `flashinfer_trtllm_mxfp8_decode` | 306.3 / 311.1 | 2.49 / 2.47 ms | 3.23 | +88.6% |
+
+On the same SM107 prompts, DEP8 with MegaMoE served 251.7 tok/s, so the TP8
+push launch is also 68.6% faster than DEP8 for single-request decode. gsm8k
+(sgl-eval, all 1319 problems, the checkpoint's sampling, six concurrent
+requests) scores 97.35% with the TP8 push launch and 97.73% with TP8 + EP8
+MegaMoE on eight B300 GPUs, within the run-to-run spread. Plain TP8 replicates
+the KV cache on every GPU, so for agentic traffic with long shared prefixes
+add the hierarchical cache (below) from about eight concurrent sessions (one
+300-second AgentX run per point on eight B300 GPUs: 6-10% more total throughput
+at 8, 16 and 24 sessions), and use the DEP8 layouts above for high concurrency.
+
 ### Sizing
 
 The KV cache is allocated per effective slot, so a `K = 2` model holds `L`
