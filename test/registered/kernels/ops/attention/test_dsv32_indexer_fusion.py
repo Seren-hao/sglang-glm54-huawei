@@ -448,7 +448,7 @@ def test_wk_weights_tiny_gemm_matches_linear(rows):
 
 
 def test_k_store_pow2_scale():
-    """pow2_scale (SGLANG_DSA_INDEXER_MX_LOGITS): every stored scale is the smallest power of two
+    """pow2_scale (MX indexer logits): every stored scale is the smallest power of two
     >= max(1e-4, amax) / 448, and the fp8 values are the bf16 key quantized by it."""
     _skip_if_unavailable()
     dev = "cuda"

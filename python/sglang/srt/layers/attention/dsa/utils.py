@@ -667,17 +667,39 @@ def use_bf16_indexer_logits() -> bool:
     )
 
 
+def _deep_gemm_supports_mx_mqa_logits() -> bool:
+    try:
+        import deep_gemm
+    except ImportError:
+        return False
+    return hasattr(deep_gemm, "fp8_fp4_mqa_logits") and hasattr(
+        deep_gemm, "get_mqa_logits_metadata"
+    )
+
+
+def _is_dcp_active() -> bool:
+    try:
+        return get_parallel().attn_dcp_size > 1
+    except (RuntimeError, ValueError):
+        return False
+
+
 def use_mx_indexer_logits() -> bool:
+    """Use DeepGEMM's MX MQA logits kernel on Blackwell (SM100/SM103) when DCP
+    is off and neither BF16 nor PyTorch MQA logits was explicitly requested."""
     return (
-        envs.SGLANG_DSA_INDEXER_MX_LOGITS.get()
-        and is_cuda()
+        is_cuda()
         and get_platform().is_sm100
+        and not use_bf16_indexer_logits()
+        and not _use_torch_mqa_logits()
+        and not _is_dcp_active()
+        and _deep_gemm_supports_mx_mqa_logits()
     )
 
 
 def fp8_mqa_logits_mx(q_fp8, kv_fp8, weights, ks, ke, *, alloc_ctx=None):
     """fp8_fp4_mqa_logits on today's indexer inputs: fp8 Q (its scale is in `weights`) gets unit UE8M0 scales, and
-    the K cache's power-of-two fp32 scale (SGLANG_DSA_INDEXER_MX_LOGITS) becomes its exponent byte for all 32-dim groups.
+    the K cache's power-of-two fp32 scale becomes its exponent byte for all 32-dim groups.
     """
     import deep_gemm
 

@@ -1893,9 +1893,6 @@ class Envs:
     # (1x128 activation scales) instead of expanding them to per-32 MX scales; needs DeepGEMM with blockwise-128.
     # Exclusive with _MXFP8_LAYOUT.
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_BLOCKWISE_128 = EnvBool(False)
-    # Block-FP8 shared expert: MegaMoE runs it in-kernel from its block-FP8 weights (needs _BLOCKWISE_128 and a
-    # DeepGEMM whose `gate_up_concat` takes a shared expert); the EP decode MoE still runs it beside.
-    SGLANG_OPT_MEGA_MOE_FUSED_SHARED_EXPERT = EnvBool(False)
 
     # ===================================================================
     # Top-k kernels
@@ -2666,9 +2663,6 @@ class Envs:
     SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION = EnvFloat(0.2)
     # Prefill indexer: bf16 instead of fp32 MQA logits, read by a bf16 top-k.
     SGLANG_DSA_INDEXER_BF16_LOGITS = EnvBool(False)
-    # Prefill indexer: DeepGEMM's MX MQA logits (bf16 logits); index K is stored with power-of-two scales,
-    # which the kernel reads exactly as per-32 UE8M0 scales. Decode reads the same cache unchanged.
-    SGLANG_DSA_INDEXER_MX_LOGITS = EnvBool(False)
     SGLANG_ENABLE_PCG_DSV2_DUAL_STREAM = EnvBool(False)
     SGLANG_DSA_TOPK_BROADCAST = EnvBool(False)
     # DCP8 decode: the indexer's local top-k, candidate exchange, merge and
@@ -2904,13 +2898,6 @@ class Envs:
     # ===================================================================
     # GLM-5
     # ===================================================================
-    # Decode/verify TP boundaries on the CustomAllReduceV2 push plane: the MoE
-    # finalize + shared add + all-reduce + residual + RMSNorm, and the attention
-    # all-reduce + residual + RMSNorm, one kernel each, instead of FlashInfer's
-    # all-reduce fusion. Needs the flashinfer_trtllm block-FP8 MoE runner. On rows the
-    # small-M block-FP8 GEMV serves, the attention o_proj also pushes its output tile by
-    # tile into the plane (fp8_block_gemv_push + all_reduce_residual_norm_prepushed).
-    SGLANG_GLM5_PUSH_AR_FUSION = EnvBool(False)
     # DCP MLA decode: push each peer's head partials straight into its
     # CustomAllReduceV2 push slot and combine by LSE in one kernel, in place of
     # the pack + all-to-all + combine (W_UV-before-reduce path, 128-wide heads).

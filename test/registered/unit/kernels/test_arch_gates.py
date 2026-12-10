@@ -888,7 +888,7 @@ def test_mxfp8_quant_dual_requires_cuda_sm100(fake_arch, arch, expected):
         (True, False, True),
     ],
 )
-def test_dsa_indexer_bf16_and_mx_logits_require_sm100(
+def test_dsa_indexer_bf16_logits_requires_sm100(
     monkeypatch, is_sm100, is_sm90, expected
 ):
     from sglang.srt.environ import envs
@@ -898,10 +898,50 @@ def test_dsa_indexer_bf16_and_mx_logits_require_sm100(
     monkeypatch.setattr(dsa_utils, "is_cuda", lambda: True)
     with (
         envs.SGLANG_DSA_INDEXER_BF16_LOGITS.override(True),
-        envs.SGLANG_DSA_INDEXER_MX_LOGITS.override(True),
         override_platform(is_sm100=is_sm100, is_sm90=is_sm90),
     ):
         assert dsa_utils.use_bf16_indexer_logits() is expected
+        # Explicit BF16 logits override always disables MX logits.
+        assert dsa_utils.use_mx_indexer_logits() is False
+
+
+@pytest.mark.parametrize(
+    "cuda,is_sm100,is_sm90,bf16_override,torch_backend,dcp_size,has_dg_mx,expected",
+    [
+        (True, True, False, False, False, 1, True, True),
+        (True, False, True, False, False, 1, True, False),
+        (False, True, False, False, False, 1, True, False),
+        (True, True, False, True, False, 1, True, False),
+        (True, True, False, False, True, 1, True, False),
+        (True, True, False, False, False, 2, True, False),
+        (True, True, False, False, False, 1, False, False),
+    ],
+)
+def test_dsa_indexer_mx_logits_default_gates(
+    monkeypatch,
+    cuda,
+    is_sm100,
+    is_sm90,
+    bf16_override,
+    torch_backend,
+    dcp_size,
+    has_dg_mx,
+    expected,
+):
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.attention.dsa import utils as dsa_utils
+    from sglang.srt.runtime_context import get_parallel, override_platform
+
+    monkeypatch.setattr(dsa_utils, "is_cuda", lambda: cuda)
+    monkeypatch.setattr(dsa_utils, "_use_torch_mqa_logits", lambda: torch_backend)
+    monkeypatch.setattr(
+        dsa_utils, "_deep_gemm_supports_mx_mqa_logits", lambda: has_dg_mx
+    )
+    with (
+        envs.SGLANG_DSA_INDEXER_BF16_LOGITS.override(bf16_override),
+        override_platform(is_sm100=is_sm100, is_sm90=is_sm90),
+        get_parallel().override(attn_dcp_size=dcp_size),
+    ):
         assert dsa_utils.use_mx_indexer_logits() is expected
 
 

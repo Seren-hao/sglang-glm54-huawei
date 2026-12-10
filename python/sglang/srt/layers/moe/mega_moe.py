@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 import logging
 import os
 from contextlib import contextmanager, nullcontext
@@ -43,7 +44,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
     is_in_tc_piecewise_cuda_graph,
 )
 from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
-from sglang.srt.runtime_context import get_forward
+from sglang.srt.runtime_context import get_context, get_forward, get_lora
 from sglang.srt.utils import get_device_sm, is_hip, is_sm100_supported
 
 if TYPE_CHECKING:
@@ -358,6 +359,65 @@ def should_fuse_mega_moe_shared_experts(moe: DeepseekV2MoE) -> bool:
     return True
 
 
+def _deep_gemm_supports_mega_moe_030() -> bool:
+    """Whether installed sgl-deep-gemm supports the 0.3.0 MegaMoE recipe API."""
+    try:
+        import deep_gemm
+    except ImportError:
+        return False
+    fn = getattr(deep_gemm, "get_symm_buffer_for_mega_moe", None)
+    if fn is None:
+        return False
+    try:
+        return "recipe" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _is_lora_enabled() -> bool:
+    if not get_context().is_config_namespace_published("lora"):
+        return False
+    lora = get_lora()
+    return bool(lora.enable_lora or lora.lora_paths)
+
+
+def should_auto_fuse_mega_moe_shared_experts(moe: DeepseekV2MoE) -> bool:
+    """Auto-enable in-kernel MegaMoE shared experts on Blackwell native MXFP8
+    (`weight_block_size == [1, 32]`) with sgl-deep-gemm >= 0.3.0.
+
+    Strictly excludes Block-128 FP8, Hopper/ROCm, older DeepGEMM (< 0.3.0),
+    LoRA-enabled or LoRA-wrapped shared projections, non-canonical shared
+    layouts, and localized routed weights.
+    """
+    if (
+        _is_lora_enabled()
+        or not should_fuse_mega_moe_shared_experts(moe)
+        or _mega_moe_mma_type(moe.experts) != "fp8xfp8"
+        or list(moe.shared_experts_weight_block_size or []) != [1, 32]
+        or not _deep_gemm_supports_mega_moe_030()
+    ):
+        return False
+    se = moe.shared_experts
+    gu = getattr(se, "gate_up_proj", None)
+    dn = getattr(se, "down_proj", None)
+    if gu is None or dn is None:
+        return False
+    from sglang.srt.lora.layers import BaseLayerWithLoRA
+
+    # In-kernel shared execution bypasses LoRA wrappers and expects plain linear
+    # quantization attributes (weight_scale_inv).
+    if isinstance(gu, BaseLayerWithLoRA) or isinstance(dn, BaseLayerWithLoRA):
+        return False
+    _, n2, k = moe.experts.w13_weight.shape
+    return bool(
+        getattr(gu, "bias", None) is None
+        and getattr(dn, "bias", None) is None
+        and gu.weight.shape[1] == k
+        and gu.weight.shape[0] % n2 == 0
+        and dn.weight.shape == (k, gu.weight.shape[0] // 2)
+    )
+
+
 def forward_mega_moe(
     moe: DeepseekV2MoE,
     hidden_states: torch.Tensor,
@@ -666,70 +726,10 @@ def _run_ep_fp8_block(
     )
 
 
-def _blockwise_shared_weights(module):
-    # The shared expert's own e4m3 tensors ([gate; up] W13, plain W2) with SFs in the routed experts' layout:
-    # ((w13 [2 I, H], sf int32 [2 I, H / 512]), (w2 [H, I], sf int32 [H, I / 512]))
-    from deep_gemm import transform_sf_into_required_layout
-
-    from sglang.srt.layers.quantization.fp8_utils import (
-        block_fp8_scale_to_e8m0_128,
-        inverse_transform_scale_ue8m0,
-    )
-
-    shared, experts = module.shared_experts, module.experts
-    if (
-        shared is None
-        or module.num_fused_shared_experts > 0
-        or not getattr(experts, "_mega_moe_blockwise_128", False)
-        or _is_mega_moe_localization_enabled()
-        or list(module.shared_experts_weight_block_size or []) != [128, 128]
-    ):
-        return None
-
-    def with_sf(linear):
-        w = linear.weight.data
-        n, k = w.shape
-        sf = linear.weight_scale_inv.data
-        if sf.dtype == torch.int32:  # requantized for the DeepGEMM linear runner
-            sf = inverse_transform_scale_ue8m0(sf, mn=n)[:, : k // 128]
-        sf = sf.float().contiguous()
-        # MegaMoE takes UE8M0 SFs: the decode-side linears must use the same power-of-two block scales
-        if w.dtype != torch.float8_e4m3fn or block_fp8_scale_to_e8m0_128(sf) is None:
-            return None
-        sf = transform_sf_into_required_layout(
-            sf.unsqueeze(0),
-            mn=n,
-            k=k,
-            recipe=(128, 128),
-            num_groups=1,
-            disable_ue8m0_cast=False,
-        )
-        return w, sf
-
-    l1, l2 = with_sf(shared.gate_up_proj), with_sf(shared.down_proj)
-    _, n2, k = experts.w13_weight.shape
-    if (
-        l1 is None
-        or l2 is None
-        or l1[0].shape[1] != k
-        or l1[0].shape[0] % n2 != 0
-        or l2[0].shape != (k, l1[0].shape[0] // 2)
-    ):
-        return None
-    return (
-        (
-            l1[0],
-            _transpose_mega_moe_sf_for_utccp(_interleave_mega_moe_gate_up(l1[1]))[0],
-        ),
-        (l2[0], _transpose_mega_moe_sf_for_utccp(l2[1])[0]),
-    )
-
-
 _FUSED_SHARED_WEIGHT_UPDATE_ERROR = (
     "Online weight updates are not supported while MegaMoE fused shared-expert "
     "derived weights are active: captured CUDA graphs and MegaMoE buffers retain "
-    "copied shared weights. Reload the model, or restart with "
-    "SGLANG_OPT_MEGA_MOE_FUSED_SHARED_EXPERT=0 where that env var controls fusion."
+    "copied shared weights. Reload the model instead."
 )
 
 
@@ -758,40 +758,18 @@ def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
             if _ep_fp8_block_experts(module.experts):
                 _attach_ep_fp8_block(module)
             if (
-                envs.SGLANG_OPT_MEGA_MOE_FUSED_SHARED_EXPERT.get()
-                and module.mega_shared_l1_weights is None
+                module.mega_shared_l1_weights is None
+                and should_auto_fuse_mega_moe_shared_experts(module)
             ):
-                shared = _blockwise_shared_weights(module)
-                derived_shared_copy = False
-                if (
-                    shared is None
-                    and should_fuse_mega_moe_shared_experts(module)
-                    and not _is_localized_routed_weights(module.experts)
-                ):
-                    se = module.shared_experts
-                    _, n2, k = module.experts.w13_weight.shape
-                    gu, dn = se.gate_up_proj, se.down_proj
-                    if (
-                        gu.bias is None
-                        and dn.bias is None
-                        and _has_canonical_shared_weight_layout(gu)
-                        and _has_canonical_shared_weight_layout(dn)
-                        and gu.weight.shape[1] == k
-                        and gu.weight.shape[0] % n2 == 0
-                        and dn.weight.shape == (k, gu.weight.shape[0] // 2)
-                    ):
-                        skey = (gu.weight.data_ptr(), dn.weight.data_ptr())
-                        shared = shared_cache.get(skey)
-                        if shared is None:
-                            shared = build_mega_moe_shared_weights(se)
-                            shared_cache[skey] = shared
-                        derived_shared_copy = True
-                if shared is not None:
-                    module.mega_shared_l1_weights, module.mega_shared_l2_weights = (
-                        shared
-                    )
-                    if derived_shared_copy:
-                        _mark_fused_shared_weight_cache_error(module)
+                se = module.shared_experts
+                gu, dn = se.gate_up_proj, se.down_proj
+                skey = (gu.weight.data_ptr(), dn.weight.data_ptr())
+                shared = shared_cache.get(skey)
+                if shared is None:
+                    shared = build_mega_moe_shared_weights(se)
+                    shared_cache[skey] = shared
+                module.mega_shared_l1_weights, module.mega_shared_l2_weights = shared
+                _mark_fused_shared_weight_cache_error(module)
             elif (
                 module.mega_shared_l1_weights is not None
                 and should_fuse_mega_moe_shared_experts(module)
@@ -805,11 +783,11 @@ def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
             # A model-owned MoE block that sizes its own buffer.
             buf = module.mega_moe_buffer()
             buffers[id(buf)] = buf
-    if envs.SGLANG_OPT_MEGA_MOE_FUSED_SHARED_EXPERT.get():
-        num_fused = sum(
-            isinstance(m, DeepseekV2MoE) and m.mega_shared_l1_weights is not None
-            for m in model.modules()
-        )
+    num_fused = sum(
+        isinstance(m, DeepseekV2MoE) and m.mega_shared_l1_weights is not None
+        for m in model.modules()
+    )
+    if num_fused > 0:
         logger.info(f"MegaMoE runs the shared expert in-kernel in {num_fused} layers")
     if buffers:
         logger.info(
@@ -1494,19 +1472,11 @@ def build_mega_moe_block_fp8_experts_weights(experts, weight_block_size) -> None
     assert list(weight_block_size) == [128, 128], weight_block_size
     use_mxfp8_layout = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_MXFP8_LAYOUT.get()
     blockwise_128 = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_BLOCKWISE_128.get()
-    if blockwise_128:
-        import inspect
-
-        import deep_gemm
-
-        if (
-            "recipe"
-            not in inspect.signature(deep_gemm.get_symm_buffer_for_mega_moe).parameters
-        ):
-            raise RuntimeError(
-                "SGLANG_OPT_DEEPGEMM_MEGA_MOE_BLOCKWISE_128 needs a DeepGEMM with MegaMoE blockwise-128 "
-                "(sgl-project/DeepGEMM#150, sgl-deep-gemm >= 0.3.0)"
-            )
+    if blockwise_128 and not _deep_gemm_supports_mega_moe_030():
+        raise RuntimeError(
+            "SGLANG_OPT_DEEPGEMM_MEGA_MOE_BLOCKWISE_128 needs a DeepGEMM with MegaMoE blockwise-128 "
+            "(sgl-project/DeepGEMM#150, sgl-deep-gemm >= 0.3.0)"
+        )
     assert not (use_mxfp8_layout and blockwise_128), (
         "SGLANG_OPT_DEEPGEMM_MEGA_MOE_MXFP8_LAYOUT and SGLANG_OPT_DEEPGEMM_MEGA_MOE_BLOCKWISE_128 are exclusive"
     )

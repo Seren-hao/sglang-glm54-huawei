@@ -54,5 +54,82 @@ def test_plain_max_rows_without_multinode_override_stays_at_max_rows(monkeypatch
     assert fusion._plain_max_rows() == 28
 
 
+@pytest.mark.parametrize(
+    "is_sm100,device_sm,is_cuda,tp_size,attn_tp_size,attn_cp_size,pp_size,"
+    "dp_attn,dense_dp,a2a_none,disable_car,disable_fi_ar,expected",
+    [
+        # Plain Blackwell TP8 (SM100/SM103): default-enabled without env vars.
+        (True, 103, True, 8, 8, 1, 1, False, False, True, False, False, True),
+        (True, 100, True, 8, 8, 1, 1, False, False, True, False, False, True),
+        # Hopper SM90 stays off by default.
+        (False, 90, True, 8, 8, 1, 1, False, False, True, False, False, False),
+        # Non-CUDA (e.g. ROCm) stays off.
+        (False, 90, False, 8, 8, 1, 1, False, False, True, False, False, False),
+        # TP1, DP-attention, CP>1, PP>1, dense-FFN DP, MoE A2A stay off.
+        (True, 103, True, 1, 1, 1, 1, False, False, True, False, False, False),
+        (True, 103, True, 8, 1, 1, 1, True, False, True, False, False, False),
+        (True, 103, True, 8, 8, 8, 1, False, False, True, False, False, False),
+        (True, 103, True, 8, 8, 1, 2, False, False, True, False, False, False),
+        (True, 103, True, 8, 8, 1, 1, False, True, True, False, False, False),
+        (True, 103, True, 8, 8, 1, 1, False, False, False, False, False, False),
+        # Explicit all-reduce disable flags turn it off.
+        (True, 103, True, 8, 8, 1, 1, False, False, True, True, False, False),
+        (True, 103, True, 8, 8, 1, 1, False, False, True, False, True, False),
+    ],
+)
+def test_glm5_uses_push_ar_fusion_default_gates(
+    monkeypatch,
+    is_sm100,
+    device_sm,
+    is_cuda,
+    tp_size,
+    attn_tp_size,
+    attn_cp_size,
+    pp_size,
+    dp_attn,
+    dense_dp,
+    a2a_none,
+    disable_car,
+    disable_fi_ar,
+    expected,
+):
+    from sglang.srt.models import glm5_next
+    from sglang.srt.runtime_context import get_parallel, override_platform
+
+    monkeypatch.setattr(carf, "is_cuda", lambda: is_cuda)
+    monkeypatch.setattr(carf, "is_dp_attention_enabled", lambda: dp_attn)
+    monkeypatch.setattr(carf, "is_dense_ffn_fully_dp", lambda: dense_dp)
+    monkeypatch.setattr(
+        carf,
+        "get_moe_a2a_backend",
+        lambda: SimpleNamespace(is_none=lambda: a2a_none),
+    )
+    monkeypatch.setattr(
+        glm5_next,
+        "get_context",
+        lambda: SimpleNamespace(is_config_namespace_published=lambda n: n == "exec"),
+    )
+    monkeypatch.setattr(
+        glm5_next,
+        "get_exec",
+        lambda: SimpleNamespace(
+            comm=SimpleNamespace(
+                disable_custom_all_reduce=disable_car,
+                enforce_disable_flashinfer_allreduce_fusion=disable_fi_ar,
+            )
+        ),
+    )
+    with (
+        override_platform(is_sm100=is_sm100, device_sm=device_sm),
+        get_parallel().override(
+            tp_size=tp_size,
+            attn_tp_size=attn_tp_size,
+            attn_cp_size=attn_cp_size,
+            pp_size=pp_size,
+        ),
+    ):
+        assert glm5_next._uses_push_ar_fusion() is expected
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

@@ -165,6 +165,7 @@ from sglang.srt.multimodal.mm_utils import (
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
+    get_context,
     get_exec,
     get_forward,
     get_lora,
@@ -417,11 +418,22 @@ _MEGA_MOE_SHARED_EXPERT_SMS = 16
 _PUSH_AR_MULTINODE_TWO_SHOT_MIN_ROWS = 32
 
 
+def _push_ar_comm_disabled() -> bool:
+    if not get_context().is_config_namespace_published("exec"):
+        return False
+    comm = get_exec().comm
+    return bool(
+        comm.disable_custom_all_reduce
+        or comm.enforce_disable_flashinfer_allreduce_fusion
+    )
+
+
 def _uses_push_ar_fusion() -> bool:
-    """Fuse the decode TP boundaries into one push-plane kernel each."""
+    """Fuse the decode TP boundaries into one push-plane kernel each on Blackwell."""
     return (
-        envs.SGLANG_GLM5_PUSH_AR_FUSION.get()
+        get_platform().is_sm100
         and get_parallel().tp_size > 1
+        and not _push_ar_comm_disabled()
         and push_plane_fusion_supported()
     )
 
@@ -1915,6 +1927,9 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 multinode_two_shot_min_tokens=_PUSH_AR_MULTINODE_TWO_SHOT_MIN_ROWS,
             )
         # The weight scales are packed to int32 only once loading is done.
+        from sglang.srt.layers.moe.mega_moe import (
+            should_auto_fuse_mega_moe_shared_experts,
+        )
         from sglang.srt.layers.quantization.mxfp8_input import (
             accepts_mxfp8_swizzled_input,
         )
@@ -1970,10 +1985,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 layer.input_layernorm._attach_mxfp8_g32 = True
                 mxfp8_input_norm_layers += 1
             skip_post_norm_mxfp8 = isinstance(layer.mlp, Glm5NextMoE) and (
-                (
-                    get_moe_a2a_backend().is_megamoe()
-                    and envs.SGLANG_OPT_MEGA_MOE_FUSED_SHARED_EXPERT.get()
-                )
+                should_auto_fuse_mega_moe_shared_experts(layer.mlp)
                 or get_parallel().attn_cp_size > 1
             )
             if (

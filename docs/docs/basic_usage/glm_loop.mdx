@@ -300,10 +300,10 @@ MegaMoE's blockwise-128 recipe (1x128 activation scales), which is included in
 sgl-deep-gemm 0.3.0 (sgl-project/DeepGEMM#150). The scales
 take a quarter of the per-32 copy's memory, which goes to the KV cache.
 `SGLANG_USE_EP_FP8_BLOCK_DECODE_MOE=1` needs one of the two: the EP decode MoE
-reads the same copy. With `SGLANG_OPT_DEEPGEMM_MEGA_MOE_BLOCKWISE_128=1`,
-`SGLANG_OPT_MEGA_MOE_FUSED_SHARED_EXPERT=1` also runs the shared expert inside
-MegaMoE from its own block-FP8 weights (no copy; the EP decode MoE still runs it
-beside), using the same patched sgl-deep-gemm 0.3.0 build (`docker/patches/deep_gemm/0001`).
+reads the same copy. On Blackwell with native MXFP8 checkpoints and patched
+sgl-deep-gemm >= 0.3.0 (`docker/patches/deep_gemm/` `0001` and `0002`), MegaMoE
+automatically runs the shared expert in-kernel without an environment variable
+(Block-128 FP8 and older DeepGEMM builds keep the shared expert outside MegaMoE).
 MegaMoE serves at most `SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK`
 tokens per rank, 8192 by default, and the server checks at startup that each
 rank's prefill chunk fits: the DEP8 configuration above does, while DEP4
@@ -322,8 +322,10 @@ benchmark seed:
 Full gsm8k with the checkpoint's sampling scores 95.5% with MegaMoE and the
 recorded placement.
 
-`SGLANG_DSA_INDEXER_MX_LOGITS=1` (off by default) scores the prefill indexer
-with DeepGEMM's MX kernel, `fp8_fp4_mqa_logits`, in place of `fp8_mqa_logits`.
+On Blackwell (`SM100`/`SM103`), the prefill indexer automatically uses DeepGEMM's
+MX kernel, `fp8_fp4_mqa_logits`, in place of `fp8_mqa_logits` when `--dcp-size`
+is 1 and sgl-deep-gemm >= 0.2.9 (0.3.0 recommended) is installed (switching to
+the exact fused top-k kernel above 384K tokens).
 The MX kernel takes UE8M0 scales (one power-of-two byte per 32 values) and
 writes bf16 logits. The index K cache keeps its layout: the K store rounds each
 token's scale up to a power of two, which the prefill kernel reads as four
@@ -335,15 +337,14 @@ same top-2048 keys as this encoding (recall within 0.0003). Per-32 K scales
 would also move decode to DeepGEMM's MX paged kernel, which on one B300 is 2-14%
 slower than the current one at up to 8 requests per rank. On one B300 an indexer layer's scoring
 takes 104.7 in place of 133.1 us for an 8192-token prompt and 24.6 in place of
-29.7 ms for a 122880-token one. It needs sgl-deep-gemm >= 0.2.9 (0.3.0 recommended) and does not
-support `--dcp-size > 1`. Measured with an MXFP8 checkpoint on the DEP8
+29.7 ms for a 122880-token one. Measured with an MXFP8 checkpoint on the DEP8
 configuration above with `--moe-a2a-backend megamoe --moe-runner-backend deep_gemm`
 (replacing `--moe-runner-backend flashinfer_trtllm --moe-a2a-backend none`),
 `SGLANG_OPT_DEEPGEMM_MEGA_MOE_MXFP8_LAYOUT=1`,
 `SGLANG_USE_EP_FP8_BLOCK_DECODE_MOE=1`, `--cuda-graph-max-bs-decode 8` and
 `SGLANG_SIMULATE_ACC_LEN=2`, 32 requests at a time, two runs each:
 
-| | Default | `SGLANG_DSA_INDEXER_MX_LOGITS=1` |
+| | FP32 logits | MX logits (default on Blackwell) |
 | --- | --- | --- |
 | 122880 in / 2048 out: output throughput | 788 / 787 tok/s | 797 / 797 tok/s |
 | 122880 in / 2048 out: mean time to first token | 34.70 / 34.96 s | 34.03 / 34.05 s |
@@ -361,10 +362,11 @@ profiling buckets can exceed the LSE workspace. MoE autotuning remains enabled.
 ### Low latency: TP8 with the push-plane all-reduce
 
 For one to a few concurrent requests on one NVLink domain of eight GPUs, run
-the MoE tensor-parallel and turn on the push-plane all-reduce fusion:
+the MoE tensor-parallel; on Blackwell (`SM100`/`SM103`), the push-plane
+all-reduce fusion is enabled automatically for plain TP (`tp > 1`, without
+attention DP/CP/PP or MoE all-to-all):
 
 ```bash
-SGLANG_GLM5_PUSH_AR_FUSION=1 \
 python -m sglang.launch_server \
   --model-path /path/to/glm-loop-checkpoint \
   --tp-size 8 \

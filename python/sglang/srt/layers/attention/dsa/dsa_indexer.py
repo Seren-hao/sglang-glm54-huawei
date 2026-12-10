@@ -2884,7 +2884,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         dcp_size, dcp_rank = _index_k_dcp()
         mx_logits = use_mx_indexer_logits()
         assert not (mx_logits and dcp_size > 1), (
-            "SGLANG_DSA_INDEXER_MX_LOGITS does not support DCP index-K writes"
+            "MX indexer logits do not support DCP index-K writes"
         )
         if (
             _is_cuda
