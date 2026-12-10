@@ -152,6 +152,10 @@ _is_xpu = is_xpu()
 
 logger = logging.getLogger(__name__)
 
+# Draft top-1 logits of at least this many entries take the sampler's split-row argmax;
+# below it torch.argmax's GPU time is within the JIT call's extra host time.
+_DRAFT_TOP1_SPLIT_ARGMAX_MIN_LOGITS = 1 << 23
+
 
 def _select_spec_graph_runner_cls(
     *,
@@ -1598,7 +1602,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     ).unsqueeze(-1)
                 # Gated to CUDA: see #26358 — ROCm's argmax tie-break corrupts
                 # MTP draft selection on FP8 logits.
-                elif _is_cuda:
+                elif (
+                    _is_cuda
+                    and draft_logits_output.next_token_logits.numel()
+                    >= _DRAFT_TOP1_SPLIT_ARGMAX_MIN_LOGITS
+                ):
+                    # Same token as torch.argmax for finite logits (ties: lowest index);
+                    # a row with NaN differs (torch.argmax returns the NaN).
                     ret_topk_index = sampling_argmax(
                         draft_logits_output.next_token_logits
                     ).unsqueeze(-1)

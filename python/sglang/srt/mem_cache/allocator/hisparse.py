@@ -40,6 +40,12 @@ class HiSparseAllocatorBase(BaseTokenToKVPoolAllocator):
             self.hisparse_attn_allocator.available_size() * self.compress_ratio,
         )
 
+    def reclaim_for_prealloc(self, tree_cache, demand) -> str | None:
+        # A decode preallocation takes logical rows only (alloc_logical_only)
+        # and the budget prices only the logical pool, so reclaim there. The
+        # device side is priced separately, per request, by the queue.
+        return self.logical_attn_allocator.reclaim_for_prealloc(tree_cache, demand)
+
     def _init_hisparse_device_side(self, kvcache, num_logical_rows: int, mapped_pool):
         paged_allocator_cls = (
             current_platform.get_paged_allocator_cls() or PagedTokenToKVPoolAllocator
@@ -480,9 +486,6 @@ class HiSparseSWATokenToKVPoolAllocator(HiSparseTokenToKVPoolAllocator):
     def window_pool_names(self):
         return self.logical_attn_allocator.window_pool_names()
 
-    def reclaim_for_prealloc(self, tree_cache, demand) -> str | None:
-        return self.logical_attn_allocator.reclaim_for_prealloc(tree_cache, demand)
-
     def evict_to_free_tokens(self, tree_cache, num_tokens: int) -> None:
         self.logical_attn_allocator.evict_to_free_tokens(tree_cache, num_tokens)
 
@@ -658,10 +661,6 @@ class DeepSeekV4HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
 
     def window_pool_names(self):
         return self.logical_attn_allocator.window_pool_names()
-
-    def reclaim_for_prealloc(self, tree_cache, demand) -> str | None:
-        # C4 needs no reclaim here: full_available_size prices it into the budget.
-        return self.logical_attn_allocator.reclaim_for_prealloc(tree_cache, demand)
 
     def free_swa(self, free_indices: torch.Tensor):
         self.logical_attn_allocator.free_swa(free_indices)

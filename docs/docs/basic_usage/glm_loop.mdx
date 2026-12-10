@@ -287,8 +287,10 @@ built with the `docker/patches/deep_gemm/` patches (`0001` and `0002`),
 as the source build of `docker/Dockerfile.cu134` does; with the released wheel the
 server stops at startup with `Unsupported MegaMoE weight layout: 'gate_up_concat'`.
 When upgrading from sgl-deep-gemm 0.2.9 to 0.3.0 on an existing host or container,
-point `DG_JIT_CACHE_DIR` to a fresh directory (or clear the old DeepGEMM JIT cache)
-so cached 0.2.9 binaries are not reused.
+point `SGLANG_DG_CACHE_DIR` to a fresh directory (or clear the old DeepGEMM JIT
+cache under `$SGLANG_CACHE_DIR/deep_gemm`, which defaults to
+`~/.cache/sglang/deep_gemm`) so cached 0.2.9 binaries are not reused; SGLang
+overrides `DG_JIT_CACHE_DIR` from `SGLANG_DG_CACHE_DIR` at startup.
 `SGLANG_OPT_DEEPGEMM_MEGA_MOE_MXFP8_LAYOUT=1` instead rewrites the experts at
 load into the trtllm-gen MXFP8 layout that `flashinfer_trtllm` MXFP8 runners
 read (same weights), and MegaMoE reads that copy in place; prefill speed and
@@ -308,7 +310,7 @@ rank's prefill chunk fits: the DEP8 configuration above does, while DEP4
 (`--attn-dp-size 4`) needs `=16384`. Measured on the DEP8 configuration above
 with `SGLANG_DP_USE_GATHERV=1`, 32768-token prompts and one output token for
 prefill and 1000-token prompts for decode; the placement (see
-[Static expert placement](#static-expert-placement)) was recorded under another
+[Static expert placement](#expert-placement)) was recorded under another
 benchmark seed:
 
 | | MXFP8 experts | MegaMoE | MegaMoE with a recorded placement |
@@ -527,17 +529,16 @@ B300 GPUs, start from the DEP8 configuration above and replace
 
 ```bash
 --enable-prefill-cp --cp-strategy interleave --attn-cp-size 8 \
---cuda-graph-backend-prefill disabled
+--cuda-graph-backend-prefill breakable
 ```
 
-When `--cuda-graph-backend-prefill` is unset and `--disable-prefill-cuda-graph`
-is removed, prefill CP defaults to `breakable` graphs (which currently hit a
-padded-length mismatch in `fused_store_index_k_cache` on short or
-non-bucket-aligned prompts). Pass `--cuda-graph-backend-prefill disabled` (or
-retain `--disable-prefill-cuda-graph` without setting
-`--cuda-graph-backend-prefill`) to keep prefill CP eager; note that
+Supported prefill CP configurations enable `breakable` prefill graphs by default
+when `--cuda-graph-backend-prefill` is unset and `--disable-prefill-cuda-graph`
+is removed. To run prefill CP eagerly instead, pass
+`--cuda-graph-backend-prefill disabled` (or retain
+`--disable-prefill-cuda-graph` without setting `--cuda-graph-backend-prefill`;
 `--disable-prefill-cuda-graph` alone does not override an explicit
-`--cuda-graph-backend-prefill breakable`.
+`--cuda-graph-backend-prefill breakable`).
 
 Time to first token for one request with MTP, the mean of three after every rank
 has served the prompt length:

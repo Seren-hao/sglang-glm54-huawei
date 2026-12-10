@@ -728,12 +728,22 @@ def handle_unified_memory_pool(server_args: Any) -> None:
         # would need its own index vector, which this path does not build.
         assert cfg.speculative_algorithm is None or (
             cfg.disaggregation_transfer_backend == "mooncake"
-            and cfg.speculative_algorithm in ("EAGLE", "EAGLE3")
+            and (
+                cfg.speculative_algorithm in ("EAGLE", "EAGLE3")
+                or (
+                    get_platform().is_cuda
+                    and cfg.speculative_algorithm == "DFLASH"
+                    and cfg.speculative_draft_attention_backend in ("trtllm_mha", "fa4")
+                )
+            )
         ), (
-            "--enable-unified-memory with PD disaggregation supports only "
-            "EAGLE/EAGLE3 speculative decoding with the Mooncake transfer "
-            f"backend; got --speculative-algorithm={cfg.speculative_algorithm!r} "
-            f"with --disaggregation-transfer-backend="
+            "--enable-unified-memory with PD disaggregation supports speculative "
+            "decoding only with the Mooncake transfer backend: EAGLE/EAGLE3, or "
+            "DFLASH on CUDA with --speculative-draft-attention-backend trtllm_mha "
+            "or fa4 (every DFLASH draft layer must also share the target's "
+            "sliding-window sub-pools, which KV pool planning checks); got "
+            f"--speculative-algorithm={cfg.speculative_algorithm!r} with "
+            f"--disaggregation-transfer-backend="
             f"{cfg.disaggregation_transfer_backend!r}."
         )
         # This flag also selects decode's non-blocking metadata readback, which
