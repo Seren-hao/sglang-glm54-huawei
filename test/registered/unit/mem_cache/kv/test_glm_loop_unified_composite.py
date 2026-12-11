@@ -33,9 +33,11 @@ from sglang.srt.mem_cache.kv.decl import (
     INDEX_K_PART,
     KV_PART,
     FullLayerParts,
+    FullLifetime,
     IndexKeyGeometry,
     MLAGeometry,
     MLARowFormat,
+    WindowLifetime,
     kv_layer_decls,
 )
 from sglang.srt.mem_cache.kv.layout.composite import (
@@ -126,8 +128,7 @@ def _draft_placement(
         profile=profile,
         num_runners=num_runners,
         ctx=PlacementContext(
-            host_names=("full", f"window_{_WINDOW}"),
-            target_windows=(_WINDOW,),
+            target_lifetimes=(FullLifetime(), WindowLifetime(window=_WINDOW))
         ),
         store_dtype=store_dtype,
         kv_dtype=kv_dtype,
@@ -389,7 +390,7 @@ class TestGlmLoopUnifiedComposite(CustomTestCase):
             profile=profile,
             num_runners=1,
             ctx=PlacementContext(
-                host_names=("full", f"window_{_WINDOW}"), target_windows=(_WINDOW,)
+                target_lifetimes=(FullLifetime(), WindowLifetime(window=_WINDOW))
             ),
             store_dtype=torch.uint8,
             kv_dtype=torch.float8_e4m3fn,
@@ -430,7 +431,7 @@ class TestGlmLoopUnifiedComposite(CustomTestCase):
             profile=mha_profile,
             num_runners=1,
             ctx=PlacementContext(
-                host_names=("full", f"window_{_WINDOW}"), target_windows=(_WINDOW,)
+                target_lifetimes=(FullLifetime(), WindowLifetime(window=_WINDOW))
             ),
             store_dtype=torch.bfloat16,
         ).placement
