@@ -915,8 +915,8 @@ COMMON=(
 # Prefill node (append --ep-size 8 for TP8 + EP8)
 MOONCAKE_LOCAL_HOSTNAME=PREFILL_HOST SGLANG_HOST_IP=PREFILL_HOST \
 python -m sglang.launch_server "${COMMON[@]}" --tp-size 8 \
-  --disaggregation-mode prefill --port 34020 \
-  --dist-init-addr 127.0.0.1:34030 --disaggregation-bootstrap-port 34023 \
+  --disaggregation-mode prefill --port 30020 \
+  --dist-init-addr 127.0.0.1:30030 --disaggregation-bootstrap-port 30023 \
   --mem-fraction-static 0.85
 
 # Decode node
@@ -924,18 +924,22 @@ MOONCAKE_LOCAL_HOSTNAME=DECODE_HOST SGLANG_HOST_IP=DECODE_HOST \
 python -m sglang.launch_server "${COMMON[@]}" \
   --tp-size 8 --ep-size 8 --attn-dp-size 8 \
   --moe-a2a-backend megamoe --moe-runner-backend deep_gemm \
-  --disaggregation-mode decode --port 34021 \
-  --dist-init-addr 127.0.0.1:34040 \
+  --disaggregation-mode decode --port 30021 \
+  --dist-init-addr 127.0.0.1:30040 \
   --mem-fraction-static 0.86 --cuda-graph-max-bs-decode 32
 
 # Front door
-sgl-router --host 0.0.0.0 --port 34022 --model-id glm-loop \
+sgl-router --host 0.0.0.0 --port 30022 --model-id glm-loop \
   --tokenizer-path /path/to/glm-loop-checkpoint/tokenizer.json \
-  --worker-urls http://PREFILL_HOST:34020 http://DECODE_HOST:34021 \
+  --worker-urls http://PREFILL_HOST:30020 http://DECODE_HOST:30021 \
   --dp-aware --dp-rank-policy round_robin \
   --request-timeout-secs 7200 --stream-idle-timeout-secs 7200 \
   --stale-request-timeout-secs 7200
 ```
+
+Keep these ports below the host's ephemeral range (`net.ipv4.ip_local_port_range`,
+32768-60999 here): the KV transfer sockets bind random ports at startup and can
+take a fixed port inside it first, so the bootstrap server fails to bind.
 
 With `--dp-aware`, the router picks the decode server's DP rank for each
 request, in turn. `--policy round_robin` is rejected with the default chat
