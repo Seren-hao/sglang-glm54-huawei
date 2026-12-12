@@ -274,11 +274,30 @@ else:
     )
 
 
-def _eager_max_seqlen_k(forward_batch, draft_token_num: int, static_width: int) -> int:
+_EAGER_PAGE_TABLE_SYNC_THRESHOLD_BYTES = 128 << 20
+
+
+def _eager_max_seqlen_k(
+    forward_batch,
+    draft_token_num: int,
+    static_width: int,
+    *,
+    allow_device_sync: bool = False,
+) -> int:
     if forward_batch.seq_lens.numel() == 0:
-        return 1 + draft_token_num
+        return min(static_width, 1 + draft_token_num)
     if forward_batch.seq_lens_cpu is not None:
-        return int(forward_batch.seq_lens_cpu.max().item()) + draft_token_num
+        return min(
+            static_width,
+            max(1, int(forward_batch.seq_lens_cpu.max().item()) + draft_token_num),
+        )
+    if allow_device_sync and not (
+        forward_batch.seq_lens.is_cuda and torch.cuda.is_current_stream_capturing()
+    ):
+        return min(
+            static_width,
+            max(1, int(forward_batch.seq_lens.max().item()) + draft_token_num),
+        )
     # Use the static width to avoid rank-divergent D2H syncs.
     # Top-k masks unused columns by cache_seqlens.
     return static_width
@@ -1031,6 +1050,7 @@ class DeepseekSparseAttnBackend(
         else:
             self.attn_dcp_size = get_parallel().attn_dcp_size
             self.attn_dcp_rank = get_parallel().attn_dcp_rank
+        self.attn_dp_size = get_parallel().attn_dp_size
         sharded_dcp_size = self.attn_dcp_size if self.dsa_shards_index_k else 1
         self.real_page_span = self.physical_page_size * sharded_dcp_size
         if self.dsa_shards_index_k and self.dsa_index_kpool > 1:
@@ -1979,6 +1999,36 @@ class DeepseekSparseAttnBackend(
             req_to_token, req_pool_indices, width, v2p, self.runner_ids.page_size
         )
 
+    def _can_drop_wide_page_table(self) -> bool:
+        return (
+            is_cuda()
+            and not _is_hip
+            and self.physical_page_size > 1
+            # kpool's PAGED fused-topk mapping still reads page_table_1.
+            and self.dsa_index_kpool <= 1
+            and self.use_fused_topk
+            and self.dsa_topk_backend.should_use_topk_v2()
+            and self.dsa_index_topk is not None
+            and 0 < self.dsa_index_topk <= 2048
+        )
+
+    def _gather_real_page_table(
+        self, req_to_token: torch.Tensor, req_pool_indices: torch.Tensor, width: int
+    ) -> torch.Tensor:
+        page_size = self.real_page_span
+        if page_size == 1:
+            return self._gather_token_table(req_to_token, req_pool_indices, width)
+        width = min(int(width), req_to_token.shape[1])
+        strided = req_to_token[:, :width:page_size][req_pool_indices]
+        v2p = self._read_v2p()
+        if v2p is not None:
+            from sglang.kernels.ops.memory.virtual_slot import translate_token_ids
+
+            strided = translate_token_ids(
+                loc=strided.contiguous(), v2p=v2p, page_size=self.runner_ids.page_size
+            ).to(torch.int32)
+        return strided // page_size
+
     def _transform_table_1_to_real(self, page_table: torch.Tensor) -> torch.Tensor:
         page_size = self.real_page_span
         if page_size == 1:
@@ -2036,15 +2086,6 @@ class DeepseekSparseAttnBackend(
 
         cache_seqlens_int32 = (forward_batch.seq_lens + draft_token_num).to(torch.int32)
         cu_seqlens_k = compute_cu_seqlens(cache_seqlens_int32)
-        max_seqlen_k = _eager_max_seqlen_k(
-            forward_batch, draft_token_num, self.max_kv_len
-        )
-        # [b, max_seqlen_k]
-        page_table = self._gather_token_table(
-            self.req_to_token_pool.req_to_token,
-            forward_batch.req_pool_indices,
-            max_seqlen_k,
-        )
         reads_translated = (
             self.runner_ids is not None and self.runner_ids.reads_are_translated
         )
@@ -2059,14 +2100,13 @@ class DeepseekSparseAttnBackend(
 
         # Centralized dispatch: decide all strategies for this batch
         self.set_dsa_prefill_impl(forward_batch)
+        is_decode_like = (
+            forward_batch.forward_mode.is_decode_or_idle()
+            or forward_batch.forward_mode.is_target_verify()
+            or forward_batch.forward_mode.is_draft_extend_v2()
+        )
         dsa_impl_for_batch = (
-            self.dsa_decode_impl
-            if (
-                forward_batch.forward_mode.is_decode_or_idle()
-                or forward_batch.forward_mode.is_target_verify()
-                or forward_batch.forward_mode.is_draft_extend_v2()
-            )
-            else self.dsa_prefill_impl
+            self.dsa_decode_impl if is_decode_like else self.dsa_prefill_impl
         )
         use_flashmla_kv = (not self.use_mha) and dsa_impl_for_batch == "flashmla_kv"
         topk_transform_method = self.get_topk_transform_method(
@@ -2091,6 +2131,48 @@ class DeepseekSparseAttnBackend(
             )
         kpool_inputs = _KPoolForwardInputs()
 
+        drop_wide = (
+            is_decode_like
+            and not kv_shard_extend
+            and not use_kpool
+            and topk_transform_method == TopkTransformMethod.PAGED
+            and DeepseekSparseAttnBackend._can_drop_wide_page_table(self)
+        )
+        repeats = (
+            self.speculative_num_draft_tokens
+            if (
+                forward_batch.forward_mode.is_target_verify()
+                or forward_batch.forward_mode.is_draft_extend_v2()
+            )
+            else 1
+        )
+        static_table_bytes = repeats * batch_size * self.max_kv_len * 4
+        allow_device_sync = (
+            is_decode_like
+            and static_table_bytes > _EAGER_PAGE_TABLE_SYNC_THRESHOLD_BYTES
+            and (getattr(self, "attn_dp_size", 1) == 1 or not drop_wide)
+        )
+        max_seqlen_k = _eager_max_seqlen_k(
+            forward_batch,
+            draft_token_num,
+            self.max_kv_len,
+            allow_device_sync=allow_device_sync,
+        )
+        if drop_wide:
+            page_table = None
+            real_page_table = self._gather_real_page_table(
+                self.req_to_token_pool.req_to_token,
+                forward_batch.req_pool_indices,
+                max_seqlen_k,
+            )
+        else:
+            page_table = self._gather_token_table(
+                self.req_to_token_pool.req_to_token,
+                forward_batch.req_pool_indices,
+                max_seqlen_k,
+            )
+            real_page_table = None
+
         if forward_batch.forward_mode.is_decode_or_idle():
             extend_seq_lens_cpu = [1] * batch_size
             max_seqlen_q = 1
@@ -2114,9 +2196,14 @@ class DeepseekSparseAttnBackend(
                 self.speculative_num_draft_tokens * batch_size,
                 self.speculative_num_draft_tokens,
             )
-            page_table = torch.repeat_interleave(
-                page_table, repeats=self.speculative_num_draft_tokens, dim=0
-            )
+            if drop_wide:
+                real_page_table = torch.repeat_interleave(
+                    real_page_table, repeats=self.speculative_num_draft_tokens, dim=0
+                )
+            else:
+                page_table = torch.repeat_interleave(
+                    page_table, repeats=self.speculative_num_draft_tokens, dim=0
+                )
         elif forward_batch.forward_mode.is_draft_extend_v2():
             # Avoid unused host mirrors and their rank-divergent D2H syncs.
             # prepare_for_draft_extend already supplies extend_seq_lens_cpu.
@@ -2146,9 +2233,14 @@ class DeepseekSparseAttnBackend(
             # DRAFT_EXTEND_V2: V2 worker pre-fills draft KV cache with ALL speculated
             # tokens upfront. All requests extend by the same fixed
             # (speculative_num_draft_tokens). Use scalar to avoid GPU sync.
-            page_table = torch.repeat_interleave(
-                page_table, repeats=self.speculative_num_draft_tokens, dim=0
-            )
+            if drop_wide:
+                real_page_table = torch.repeat_interleave(
+                    real_page_table, repeats=self.speculative_num_draft_tokens, dim=0
+                )
+            else:
+                page_table = torch.repeat_interleave(
+                    page_table, repeats=self.speculative_num_draft_tokens, dim=0
+                )
         elif forward_batch.forward_mode.is_extend():
             assert (
                 forward_batch.extend_seq_lens_cpu is not None
@@ -2379,7 +2471,11 @@ class DeepseekSparseAttnBackend(
             dsa_seqlens_expanded=seqlens_expanded,
             dsa_extend_seq_lens_list=extend_seq_lens_cpu,
             **self._prefill_shard_q_bounds(forward_batch, extend_seq_lens_cpu),
-            real_page_table=self._transform_table_1_to_real(page_table),
+            real_page_table=(
+                real_page_table
+                if drop_wide
+                else self._transform_table_1_to_real(page_table)
+            ),
             dsa_max_seqlen_q=1,
             topk_indices_offset=topk_indices_offset,
             dcp_local_kv_rows=(
@@ -2596,17 +2692,7 @@ class DeepseekSparseAttnBackend(
         # `real_page_table`. Excludes HIP (its indexer reads page_table_1) and
         # kpool (its PAGED fused-topk mapping still reads page_table_1).
         # Computed once from stable config; the graph is captured once per process.
-        self.dsa_drop_wide_page_table = (
-            is_cuda()
-            and not _is_hip
-            and self.physical_page_size > 1
-            # kpool's PAGED fused-topk mapping still reads page_table_1.
-            and self.dsa_index_kpool <= 1
-            and self.use_fused_topk
-            and self.dsa_topk_backend.should_use_topk_v2()
-            and self.dsa_index_topk is not None
-            and 0 < self.dsa_index_topk <= 2048
-        )
+        self.dsa_drop_wide_page_table = self._can_drop_wide_page_table()
 
         # rewritten in full before every replay; the init-once metadata below would resume zeroed
         with self._memory_saver_adapter.region(tag=GPU_MEMORY_TYPE_CUDA_GRAPH):

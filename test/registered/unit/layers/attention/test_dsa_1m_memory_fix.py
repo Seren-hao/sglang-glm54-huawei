@@ -29,6 +29,7 @@ from sglang.srt.layers.attention.dsa_backend import (
     DeepseekSparseAttnBackend,
     DeepseekSparseAttnMultiStepBackend,
     DSAMetadata,
+    _eager_max_seqlen_k,
 )
 from sglang.srt.layers.attention.mqa_logits_utils import (
     MQA_LOGITS_CAPTURE_MAX_BYTES,
@@ -1025,6 +1026,294 @@ def test_topk_backend_row_slice_legacy_and_unfused_paths():
     assert out.shape == (2, 4)
     assert torch.equal(captured["pt"], page_table_1[2:4])
     assert torch.equal(captured["cu"], torch.arange(3, dtype=torch.int32))
+
+
+def _make_eager_metadata_stub(
+    *,
+    max_kv_len: int,
+    req_to_token: torch.Tensor,
+    topk_backend: DSATopKBackend = DSATopKBackend.SGL_KERNEL,
+    attn_dp_size: int = 1,
+    spec_draft_tokens: int = 4,
+    device: str = "cpu",
+) -> DeepseekSparseAttnBackend:
+    b = _make_stub_dsa_backend(
+        spec_draft_tokens=spec_draft_tokens,
+        topk_backend=topk_backend,
+        physical_page_size=64,
+        context_len=max_kv_len,
+    )
+    b.device = device
+    b.attn_dp_size = attn_dp_size
+    b.req_to_token = req_to_token
+    b.req_to_token_pool = SimpleNamespace(
+        req_to_token=req_to_token, row_width=max_kv_len
+    )
+    b.runner_ids = None
+    b._kv_shard_pool = None
+    b.use_mha = False
+    b.dsa_prefill_impl = "flashmla_sparse"
+    b.dsa_decode_impl = "flashmla_sparse"
+    b.dsa_shards_index_k = False
+    b.set_dsa_prefill_impl = mock.MagicMock()
+    b.get_topk_transform_method = mock.MagicMock(return_value=TopkTransformMethod.PAGED)
+    b.get_device_int32_arange = lambda n: torch.arange(
+        n, dtype=torch.int32, device=device
+    )
+    b._cal_indexer_k_start_end = mock.MagicMock(return_value=(None, None, None))
+    b._prefill_shard_q_bounds = mock.MagicMock(return_value={})
+    b._build_topk_v2_plan = mock.MagicMock(return_value=None)
+    b._dcp_topk_length_buffer = mock.MagicMock(return_value=None)
+    b._init_kpool_metadata = lambda md, *args, **kwargs: md
+    b.init_kernel_metadata = mock.MagicMock()
+    return b
+
+
+@pytest.mark.parametrize(
+    ("forward_mode", "topk_backend", "attn_dp_size", "seq_lens_cpu_present"),
+    [
+        (ForwardMode.DRAFT_EXTEND_V2, DSATopKBackend.SGL_KERNEL, 1, False),
+        (ForwardMode.TARGET_VERIFY, DSATopKBackend.SGL_KERNEL, 1, False),
+        (ForwardMode.DECODE, DSATopKBackend.SGL_KERNEL, 1, False),
+        (ForwardMode.DRAFT_EXTEND_V2, DSATopKBackend.FLASHINFER, 1, False),
+        (ForwardMode.DRAFT_EXTEND_V2, DSATopKBackend.SGL_KERNEL, 8, False),
+        (ForwardMode.DRAFT_EXTEND_V2, DSATopKBackend.SGL_KERNEL, 1, True),
+    ],
+)
+def test_eager_init_forward_metadata_drops_wide_or_slices_page_table(
+    forward_mode, topk_backend, attn_dp_size, seq_lens_cpu_present
+):
+    bs = 4
+    draft_tokens = 4
+    max_kv_len = 4096
+    req_to_token = (
+        torch.arange(bs * max_kv_len, dtype=torch.int32).view(bs, max_kv_len) * 1
+    )
+    seq_lens = torch.tensor([128, 256, 300, 192], dtype=torch.int32)
+    fb = SimpleNamespace(
+        batch_size=bs,
+        forward_mode=forward_mode,
+        seq_lens=seq_lens,
+        seq_lens_cpu=seq_lens.clone() if seq_lens_cpu_present else None,
+        seq_lens_sum=int(seq_lens.sum().item()),
+        req_pool_indices=torch.tensor([3, 1, 0, 2], dtype=torch.int64),
+        extend_seq_lens=torch.full((bs,), draft_tokens, dtype=torch.int32),
+        extend_seq_lens_cpu=[draft_tokens] * bs,
+        extend_num_tokens=bs * draft_tokens,
+    )
+    backend = _make_eager_metadata_stub(
+        max_kv_len=max_kv_len,
+        req_to_token=req_to_token,
+        topk_backend=topk_backend,
+        attn_dp_size=attn_dp_size,
+        spec_draft_tokens=draft_tokens,
+    )
+    with (
+        envs.SGLANG_OPT_USE_TOPK_V2.override(True),
+        mock.patch(
+            "sglang.srt.layers.attention.dsa_backend._EAGER_PAGE_TABLE_SYNC_THRESHOLD_BYTES",
+            32 << 10,
+        ),
+        mock.patch(
+            "sglang.srt.layers.attention.dsa_backend.is_cuda", return_value=True
+        ),
+        mock.patch("sglang.srt.layers.attention.dsa_backend._is_hip", False),
+        mock.patch(
+            "sglang.srt.layers.attention.dsa_backend.seqlens_expand_triton",
+            side_effect=lambda ext, cache, total, max_ext: cache.repeat_interleave(
+                max_ext
+            ),
+        ),
+        mock.patch(
+            "sglang.srt.layers.attention.dsa_backend.resolve_paged_mqa_logits_metadata_fn",
+            return_value=lambda ctx, bs_, sms: torch.zeros((4, 2), dtype=torch.int32),
+        ),
+        mock.patch(
+            "sglang.srt.layers.attention.dsa_backend.resolve_num_sms", return_value=3
+        ),
+        mock.patch(
+            "sglang.srt.layers.attention.dsa_backend.dsa_loop.window_write_ids",
+            return_value=None,
+        ),
+        mock.patch(
+            "sglang.srt.layers.attention.dsa_backend.pad_dsa_cache_seqlens",
+            side_effect=lambda _fb, seqlens: seqlens,
+        ),
+    ):
+        backend.init_forward_metadata(fb)
+
+    md = backend.forward_metadata
+    repeats = draft_tokens if forward_mode != ForwardMode.DECODE else 1
+    draft_num = draft_tokens if forward_mode == ForwardMode.TARGET_VERIFY else 0
+    if (
+        attn_dp_size > 1
+        and not seq_lens_cpu_present
+        and topk_backend == DSATopKBackend.SGL_KERNEL
+    ):
+        expected_width = max_kv_len
+    else:
+        expected_width = 300 + draft_num
+    expected_pages = (expected_width + 63) // 64
+    ref_pt = req_to_token[fb.req_pool_indices, :expected_width]
+    if repeats > 1:
+        ref_pt = ref_pt.repeat_interleave(repeats, dim=0)
+    ref_real = backend._transform_table_1_to_real(ref_pt)
+
+    assert md.max_seq_len_k == expected_width
+    assert md.real_page_table.shape == (bs * repeats, expected_pages)
+    assert torch.equal(md.real_page_table, ref_real)
+    if topk_backend == DSATopKBackend.SGL_KERNEL:
+        assert md.page_table_1 is None
+    else:
+        assert md.page_table_1 is not None
+        assert md.page_table_1.shape == (bs * repeats, expected_width)
+        assert torch.equal(md.page_table_1, ref_pt)
+
+
+def test_eager_max_seqlen_k_1m_boundary_and_capture_guard():
+    static_1m = 1_048_576
+    fb_at_1m = SimpleNamespace(
+        seq_lens=torch.tensor([static_1m], dtype=torch.int32),
+        seq_lens_cpu=None,
+    )
+    assert (
+        _eager_max_seqlen_k(fb_at_1m, 4, static_1m, allow_device_sync=True) == static_1m
+    )
+
+    fb_short = SimpleNamespace(
+        seq_lens=torch.tensor([1024], dtype=torch.int32),
+        seq_lens_cpu=None,
+    )
+    assert _eager_max_seqlen_k(fb_short, 0, static_1m, allow_device_sync=True) == 1024
+    assert (
+        _eager_max_seqlen_k(fb_short, 0, static_1m, allow_device_sync=False)
+        == static_1m
+    )
+
+    fb_empty = SimpleNamespace(
+        seq_lens=torch.empty((0,), dtype=torch.int32),
+        seq_lens_cpu=None,
+    )
+    assert _eager_max_seqlen_k(fb_empty, 4, static_1m, allow_device_sync=True) == 5
+
+    # Capturing CUDA stream must never sync to host.
+    class _FakeCudaTensor:
+        is_cuda = True
+
+        def numel(self):
+            return 1
+
+        def max(self):
+            raise AssertionError("must not read GPU max during CUDA graph capture")
+
+    fb_cap = SimpleNamespace(seq_lens=_FakeCudaTensor(), seq_lens_cpu=None)
+    with mock.patch("torch.cuda.is_current_stream_capturing", return_value=True):
+        assert (
+            _eager_max_seqlen_k(fb_cap, 0, static_1m, allow_device_sync=True)
+            == static_1m
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_eager_draft_extend_v2_1m_gpu_peak_memory_and_graph_replay():
+    device = "cuda:0"
+    bs = 128
+    draft_tokens = 4
+    max_kv_len = 1_048_576
+    req_to_token = torch.zeros((bs, max_kv_len), dtype=torch.int32, device=device)
+    req_to_token[:, ::64] = (
+        torch.arange(max_kv_len // 64, dtype=torch.int32, device=device) * 64
+    )
+    seq_lens = torch.full((bs,), 1050, dtype=torch.int32, device=device)
+    fb = SimpleNamespace(
+        batch_size=bs,
+        forward_mode=ForwardMode.DRAFT_EXTEND_V2,
+        seq_lens=seq_lens,
+        seq_lens_cpu=None,
+        seq_lens_sum=bs * 1050,
+        req_pool_indices=torch.arange(bs, dtype=torch.int64, device=device),
+        extend_seq_lens=torch.full(
+            (bs,), draft_tokens, dtype=torch.int32, device=device
+        ),
+        extend_seq_lens_cpu=[draft_tokens] * bs,
+        extend_num_tokens=bs * draft_tokens,
+    )
+    backend = _make_eager_metadata_stub(
+        max_kv_len=max_kv_len,
+        req_to_token=req_to_token,
+        topk_backend=DSATopKBackend.SGL_KERNEL,
+        attn_dp_size=1,
+        spec_draft_tokens=draft_tokens,
+        device=device,
+    )
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    mem_before = torch.cuda.memory_allocated()
+    with (
+        envs.SGLANG_OPT_USE_TOPK_V2.override(True),
+        mock.patch(
+            "sglang.srt.layers.attention.dsa_backend.resolve_paged_mqa_logits_metadata_fn",
+            return_value=lambda ctx, bs_, sms: torch.zeros(
+                (sms + 1, 2), dtype=torch.int32, device=device
+            ),
+        ),
+        mock.patch(
+            "sglang.srt.layers.attention.dsa_backend.resolve_num_sms", return_value=132
+        ),
+        mock.patch(
+            "sglang.srt.layers.attention.dsa_backend.dsa_loop.window_write_ids",
+            return_value=None,
+        ),
+        mock.patch(
+            "sglang.srt.layers.attention.dsa_backend.pad_dsa_cache_seqlens",
+            side_effect=lambda _fb, seqlens: seqlens,
+        ),
+    ):
+        backend.init_forward_metadata(fb)
+    torch.cuda.synchronize()
+    peak_delta = torch.cuda.max_memory_allocated() - mem_before
+    md = backend.forward_metadata
+    assert md.page_table_1 is None
+    assert md.max_seq_len_k == 1050
+    assert md.real_page_table.shape == (bs * draft_tokens, (1050 + 63) // 64)
+    # Without the fix, repeat_interleave allocates 2.00 GiB + 512 MiB gather.
+    assert peak_delta < (32 << 20), f"Unexpected peak memory delta: {peak_delta} bytes"
+
+    # 1M boundary with static width (DP>1, zero D2H sync) still drops wide table.
+    backend.attn_dp_size = 8
+    torch.cuda.reset_peak_memory_stats()
+    mem_before_1m = torch.cuda.memory_allocated()
+    with (
+        envs.SGLANG_OPT_USE_TOPK_V2.override(True),
+        mock.patch(
+            "sglang.srt.layers.attention.dsa_backend.resolve_paged_mqa_logits_metadata_fn",
+            return_value=lambda ctx, bs_, sms: torch.zeros(
+                (sms + 1, 2), dtype=torch.int32, device=device
+            ),
+        ),
+        mock.patch(
+            "sglang.srt.layers.attention.dsa_backend.resolve_num_sms", return_value=132
+        ),
+        mock.patch(
+            "sglang.srt.layers.attention.dsa_backend.dsa_loop.window_write_ids",
+            return_value=None,
+        ),
+        mock.patch(
+            "sglang.srt.layers.attention.dsa_backend.pad_dsa_cache_seqlens",
+            side_effect=lambda _fb, seqlens: seqlens,
+        ),
+    ):
+        backend.init_forward_metadata(fb)
+    torch.cuda.synchronize()
+    peak_delta_1m = torch.cuda.max_memory_allocated() - mem_before_1m
+    assert backend.forward_metadata.page_table_1 is None
+    assert backend.forward_metadata.real_page_table.shape == (
+        bs * draft_tokens,
+        max_kv_len // 64,
+    )
+    assert peak_delta_1m < (128 << 20), (
+        f"1M boundary peak delta too high: {peak_delta_1m}"
+    )
 
 
 if __name__ == "__main__":
