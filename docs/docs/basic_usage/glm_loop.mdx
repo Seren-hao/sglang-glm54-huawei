@@ -425,6 +425,65 @@ more KV layers than its physical layer count suggests (106 instead of 78 for
 a lower `--mem-fraction-static` than the equivalent non-looped model and raise
 it after measuring.
 
+### Hopper (H200)
+
+On Hopper (`SM90`), serve the block-FP8 checkpoint (`quant_method: "fp8"`,
+`weight_block_size: [128, 128]`, FP32 scales). MXFP8 checkpoints need the
+SM100/SM103 MXFP8 GEMMs. Both DSA phases run on `flashmla_sparse`, which reads
+the FP8 KV cache's tile-scaled rows; `trtllm`, `prims_ts` and `flashmla_kv` are
+rejected at launch on SM90 (see [Unsupported deployments](#unsupported-deployments)).
+The three layouts below were validated on eight H200 GPUs, with DEP8 MegaMoE on
+the patched sgl-deep-gemm 0.3.0 build described above.
+
+TP8, or TP8 + EP8 with `--ep-size 8` added:
+
+```bash
+python -m sglang.launch_server \
+  --model-path /path/to/glm-loop-checkpoint \
+  --tp-size 8 \
+  --kv-cache-dtype fp8_e4m3 \
+  --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_sparse \
+  --mem-fraction-static 0.90 --cuda-graph-max-bs-decode 64 \
+  --speculative-algorithm EAGLE \
+  --speculative-num-steps 3 --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 4 \
+  --reasoning-parser auto --tool-call-parser auto
+```
+
+DEP8 with MegaMoE:
+
+```bash
+SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC=1 \
+python -m sglang.launch_server \
+  --model-path /path/to/glm-loop-checkpoint \
+  --tp-size 8 --ep-size 8 --attn-dp-size 8 \
+  --moe-a2a-backend megamoe --moe-runner-backend deep_gemm \
+  --kv-cache-dtype fp8_e4m3 \
+  --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_sparse \
+  --dsa-topk-backend flashinfer \
+  --mem-fraction-static 0.86 --cuda-graph-max-bs-decode 32 \
+  --speculative-algorithm EAGLE \
+  --speculative-num-steps 3 --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 4 \
+  --reasoning-parser auto --tool-call-parser auto
+```
+
+gsm8k (sgl-eval, all 1319 problems, the checkpoint's sampling, 128 concurrent
+requests) on eight H200 GPUs, a fresh server per row:
+
+| Layout | KV cache | gsm8k | Stop rate | MTP accept length |
+| --- | --- | --- | --- | --- |
+| TP8 | `fp8_e4m3` | 97.27% | 100% | 3.03 |
+| TP8 + EP8 | `fp8_e4m3` | 97.42% | 100% | 2.72 |
+| DEP8 MegaMoE | `fp8_e4m3` | 97.42% | 100% | 3.08 |
+
+These launches keep the default `--max-running-requests` (48 at TP8, six per
+rank at DEP8), so every decode batch replays a CUDA graph. Raising it above
+`--cuda-graph-max-bs-decode` sends the larger verify batches through the eager
+path; at TP8 with `--mem-fraction-static 0.90` and 128 running requests, that
+path's temporary copy of the full-width page table (2 GiB) runs out of memory,
+so keep the default there.
+
 ## Pipeline parallelism with different TP widths
 
 `--pp-stage-tp-sizes` assigns one tensor-parallel group each to the prelude,
@@ -830,6 +889,67 @@ four-GPU GB300 nodes over RDMA and MTP on both, full gsm8k with the checkpoint's
 sampling scores 95.1% with 99.6% of the requests ending in a stop. With the
 hierarchical cache on the prefill server, a prefix restored from host memory or
 from file storage transfers the same way.
+
+### Two H200 nodes
+
+Two eight-GPU H200 nodes serve one prefill and one decode server: TP8 or
+TP8 + EP8 on the prefill node and DEP8 MegaMoE on the decode node, with MTP on
+both. Use the bf16 KV cache (the default): on Hopper an fp8 KV cache runs on
+`flashmla_sparse`, which rejects `--disaggregation-mode` (see
+[Unsupported deployments](#unsupported-deployments)). Set the RDMA devices to the
+host's InfiniBand NICs, one per GPU:
+
+```bash
+export SGLANG_DP_USE_GATHERV=1 MC_ENABLE_DEST_DEVICE_AFFINITY=1
+COMMON=(
+  --model-path /path/to/glm-loop-checkpoint --served-model-name glm-loop
+  --host 0.0.0.0
+  --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_sparse
+  --speculative-algorithm EAGLE
+  --speculative-num-steps 3 --speculative-eagle-topk 1
+  --speculative-num-draft-tokens 4
+  --reasoning-parser auto --tool-call-parser auto
+  --disaggregation-ib-device mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7
+)
+
+# Prefill node (append --ep-size 8 for TP8 + EP8)
+MOONCAKE_LOCAL_HOSTNAME=PREFILL_HOST SGLANG_HOST_IP=PREFILL_HOST \
+python -m sglang.launch_server "${COMMON[@]}" --tp-size 8 \
+  --disaggregation-mode prefill --port 34020 \
+  --dist-init-addr 127.0.0.1:34030 --disaggregation-bootstrap-port 34023 \
+  --mem-fraction-static 0.85
+
+# Decode node
+MOONCAKE_LOCAL_HOSTNAME=DECODE_HOST SGLANG_HOST_IP=DECODE_HOST \
+python -m sglang.launch_server "${COMMON[@]}" \
+  --tp-size 8 --ep-size 8 --attn-dp-size 8 \
+  --moe-a2a-backend megamoe --moe-runner-backend deep_gemm \
+  --disaggregation-mode decode --port 34021 \
+  --dist-init-addr 127.0.0.1:34040 \
+  --mem-fraction-static 0.86 --cuda-graph-max-bs-decode 32
+
+# Front door
+sgl-router --host 0.0.0.0 --port 34022 --model-id glm-loop \
+  --tokenizer-path /path/to/glm-loop-checkpoint/tokenizer.json \
+  --worker-urls http://PREFILL_HOST:34020 http://DECODE_HOST:34021 \
+  --dp-aware --dp-rank-policy round_robin \
+  --request-timeout-secs 7200 --stream-idle-timeout-secs 7200 \
+  --stale-request-timeout-secs 7200
+```
+
+With `--dp-aware`, the router picks the decode server's DP rank for each
+request, in turn. `--policy round_robin` is rejected with the default chat
+routing, which accepts `power_of_two` (the default), `cache_aware` or
+`session_aware`.
+
+gsm8k through the router (sgl-eval, all 1319 problems, the checkpoint's
+sampling, 128 concurrent requests), with the KV cache moved by Mooncake over
+RDMA on eight 400 Gb/s InfiniBand NICs per node:
+
+| Prefill | Decode | gsm8k | Stop rate | Decode MTP accept length |
+| --- | --- | --- | --- | --- |
+| TP8 | DEP8 MegaMoE | 97.42% | 100% | 3.19 |
+| TP8 + EP8 | DEP8 MegaMoE | 97.50% | 100% | 2.96 |
 
 ## Encoder disaggregation
 
