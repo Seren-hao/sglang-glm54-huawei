@@ -473,17 +473,16 @@ class TestGlmLoopServerArgs(CustomTestCase):
                     make_hf_config(),
                 )
 
-    def test_ascend_dual_bank_rejects_prefill_cp(self):
-        with self.assertRaisesRegex(ValueError, "--enable-prefill-cp"):
-            validate_glm_loop_server_args(
-                make_server_args(
-                    attention_backend="ascend",
-                    enable_prefill_cp=True,
-                    cp_strategy="interleave",
-                    attn_cp_size=2,
-                ),
-                make_hf_config(),
-            )
+    def test_ascend_dual_bank_accepts_interleave_prefill_cp(self):
+        validate_glm_loop_server_args(
+            make_server_args(
+                attention_backend="ascend",
+                enable_prefill_cp=True,
+                cp_strategy="interleave",
+                attn_cp_size=2,
+            ),
+            make_hf_config(),
+        )
 
     def test_prefill_cp_runs_interleave_over_whole_kv_layers(self):
         """Interleave prefill CP shards the query rows and stores every layer

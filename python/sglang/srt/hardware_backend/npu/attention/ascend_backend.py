@@ -2127,6 +2127,7 @@ class AscendAttnBackend(AttentionBackend):
             return table.index_select(0, local_batch_ids)
 
         fm.block_tables = _select_rows(fm.block_tables)
+        fm.block_tables_swa = _select_rows(fm.block_tables_swa)
 
         local_t = int(local_positions.shape[0])
         fm.actual_seq_lengths_q = torch.arange(
@@ -2496,10 +2497,13 @@ class AscendAttnBackend(AttentionBackend):
                 forward_batch, dsa_token_shard_plan, q.device
             )
 
+        # Later LoopLM cycles need both banks even when CP shards the queries.
+        is_loop_later_cycle = getattr(layer, "loop_prefix_layer_id", None) is not None
         if (
             is_prefill
             and is_dsa_enable_prefill_cp()
             and forward_batch.attn_cp_metadata is not None
+            and not is_loop_later_cycle
         ):
             attn_out = self.do_cp_balance_attn(
                 q_nope,
@@ -2537,7 +2541,7 @@ class AscendAttnBackend(AttentionBackend):
             if topk_indices is not None:
                 topk_indices = self._pad_topk_indices(topk_indices, q_nope.shape[0])
             topk_indices = _expand_dsa_sparse_indices(topk_indices)
-            if getattr(layer, "loop_prefix_layer_id", None) is not None:
+            if is_loop_later_cycle:
                 if not dsa_dual_bank.dual_bank_applies(self, layer, forward_batch):
                     raise RuntimeError(
                         "GLM LoopLM later-cycle attention requires a full prefix "

@@ -493,6 +493,60 @@ class TestForwardSparse(CustomTestCase):
         self.assertIs(result, out)
         bal.assert_called_once()
 
+    def test_loop_prefill_cp_uses_rank_local_dual_bank(self):
+        backend = self._backend(dcp_size=1)
+        backend.token_to_kv_pool.layers_mapping = {0: (0, False), 1: (0, True)}
+        metadata = backend.forward_metadata
+        metadata.block_tables_swa = torch.ones_like(metadata.block_tables)
+        metadata.actual_seq_lengths_q = torch.arange(1, 4, dtype=torch.int32)
+        layer = self._layer()
+        layer.layer_id = 1
+        layer.loop_prefix_layer_id = 0
+        layer.loop_window = 2
+        batch = self._fb(
+            attn_cp_metadata=object(),
+            dsa_cp_metadata_prepared=True,
+            dsa_cp_local_positions=torch.tensor([4, 7, 0]),
+        )
+        local_cache_locs = torch.tensor([4, 7, 0])
+        with (
+            patch.object(ab, "get_dsa_token_shard_plan", return_value=None),
+            patch.object(ab, "is_dsa_enable_prefill_cp", return_value=True),
+            patch(
+                "sglang.srt.layers.attention.dsa.utils.is_dsa_enable_prefill_cp",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.layers.attention.dsa.dsa_loop.local_query_rows",
+                return_value=local_cache_locs,
+            ),
+            patch.object(ab.dsa_dual_bank, "_TWO_PASS_ENABLED", False),
+            patch.object(
+                ab.dsa_dual_bank,
+                "_forward_dual_bank_fused",
+                return_value=torch.ones(3, 1, 8),
+            ) as fused,
+            patch.object(AscendAttnBackend, "do_cp_balance_attn") as balanced,
+        ):
+            result = backend.forward_sparse(
+                **self._inputs(),
+                layer=layer,
+                forward_batch=batch,
+                save_kv_cache=False,
+                topk_indices=torch.zeros(3, 4, dtype=torch.int32),
+            )
+
+        balanced.assert_not_called()
+        fused.assert_called_once()
+        args = fused.call_args.kwargs
+        self.assertIs(args["prefix_block_table"], metadata.block_tables)
+        self.assertIs(args["current_block_table"], metadata.block_tables_swa)
+        self.assertIs(args["actual_seq_qlen"], metadata.actual_seq_lengths_q)
+        self.assertEqual(args["actual_seq_lengths_kv"].tolist(), [5, 8, 1])
+        self.assertEqual(args["window_idx"][:2, 0, :2].tolist(), [[3, 4], [6, 7]])
+        torch.testing.assert_close(result[:2], torch.ones(2, 1, 8))
+        torch.testing.assert_close(result[2], torch.zeros(1, 8))
+
     def test_dcp_extend_kv_uses_gathered(self):
         backend = self._backend()
         out = torch.zeros(3, 1, 8)
@@ -1540,37 +1594,43 @@ class TestPrepareDsaCpMetadata(CustomTestCase):
         self.assertIsNone(backend.forward_metadata.actual_seq_lengths_q)
 
     def test_full_path(self):
-        backend = self._backend()
-        positions = torch.tensor([0, 1, 2, 3])
+        backend = self._backend(
+            forward_metadata=_meta(
+                block_tables=torch.tensor([[10, 11], [20, 21]]),
+                block_tables_swa=torch.tensor([[30, 31], [40, 41]]),
+            )
+        )
+        positions = torch.tensor([4, 5, 6, 9, 10])
         fb = _forward_batch(
             dsa_cp_metadata_prepared=False,
-            attn_cp_metadata=SimpleNamespace(total_seq_lens=4),
+            attn_cp_metadata=SimpleNamespace(total_seq_lens=5),
             forward_mode=ForwardMode.EXTEND,
             positions=positions,
-            extend_seq_lens_cpu=[2, 2],
+            extend_seq_lens_cpu=[3, 2],
         )
         strategy = SimpleNamespace(
             cp_size=2,
-            local_q_indices=lambda n, fwd: torch.tensor([0, 2]),
+            local_q_indices=lambda n, fwd: torch.tensor([0, 2, 4]),
         )
         with (
             patch.object(ab, "get_cp_strategy", return_value=strategy),
             patch(
                 "sglang.srt.layers.cp.padding.pad_local_rows",
-                side_effect=lambda x, meta, dim: x,
+                side_effect=lambda x, meta, dim: torch.nn.functional.pad(x, (0, 1)),
             ),
         ):
             backend.prepare_dsa_cp_metadata(fb)
-        self.assertTrue(getattr(fb, "dsa_cp_metadata_prepared"))
-        # local rows for indices [0, 2]
-        self.assertTrue(torch.equal(fb.positions, torch.tensor([0, 2])))
+        self.assertTrue(fb.dsa_cp_metadata_prepared)
+        self.assertEqual(fb.positions.tolist(), [4, 6, 10, 0])
         fm = backend.forward_metadata
-        self.assertIsInstance(fm, ForwardMetadata)
-        self.assertIsNotNone(fm.actual_seq_lengths_q)
-        self.assertIsNotNone(fm.actual_seq_lengths_kv)
-        self.assertEqual(fm.actual_seq_lengths_q.tolist(), [1, 2])
-        # KV lengths = local position + 1
-        self.assertEqual(fm.actual_seq_lengths_kv.tolist(), [1, 3])
+        self.assertEqual(
+            fm.block_tables.tolist(), [[10, 11], [10, 11], [20, 21], [10, 11]]
+        )
+        self.assertEqual(
+            fm.block_tables_swa.tolist(), [[30, 31], [30, 31], [40, 41], [30, 31]]
+        )
+        self.assertEqual(fm.actual_seq_lengths_q.tolist(), [1, 2, 3, 4])
+        self.assertEqual(fm.actual_seq_lengths_kv.tolist(), [5, 7, 11, 1])
 
 
 if __name__ == "__main__":
