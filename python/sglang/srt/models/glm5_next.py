@@ -1938,6 +1938,8 @@ class Glm5NextForConditionalGeneration(nn.Module):
     fall_back_to_pt_during_load = False
 
     def precompile_kernels_after_loading(self) -> None:
+        if self.model is None:
+            return
         if _uses_push_ar_fusion():
             # Decode and verify batches up to 341 rows at hidden 6144.
             register_fused_all_reduce_comm(

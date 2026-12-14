@@ -1093,7 +1093,8 @@ class GlmLoopForConditionalGeneration(Glm5NextForConditionalGeneration):
                 yield name, loaded_weight
 
         result = super().load_weights(remapped(), is_nextn=False)
-        self._check_damp_gates(gate_names)
+        if self.model is not None:
+            self._check_damp_gates(gate_names)
         if self.model is not None:
             # The loader's quantization postprocess runs next.
             self.model.shared_slots.snapshot_sources()
