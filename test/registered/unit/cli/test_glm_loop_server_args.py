@@ -460,6 +460,31 @@ class TestGlmLoopServerArgs(CustomTestCase):
                             make_server_args(**overrides), make_hf_config()
                         )
 
+    def test_ascend_dual_bank_uses_its_own_cache_layout(self):
+        for dtype in ("bfloat16", "fp8_e4m3", "int8"):
+            with self.subTest(dtype=dtype):
+                validate_glm_loop_server_args(
+                    make_server_args(
+                        attention_backend="ascend",
+                        kv_cache_dtype=dtype,
+                        dsa_prefill_backend=None,
+                        dsa_decode_backend=None,
+                    ),
+                    make_hf_config(),
+                )
+
+    def test_ascend_dual_bank_rejects_prefill_cp(self):
+        with self.assertRaisesRegex(ValueError, "--enable-prefill-cp"):
+            validate_glm_loop_server_args(
+                make_server_args(
+                    attention_backend="ascend",
+                    enable_prefill_cp=True,
+                    cp_strategy="interleave",
+                    attn_cp_size=2,
+                ),
+                make_hf_config(),
+            )
+
     def test_prefill_cp_runs_interleave_over_whole_kv_layers(self):
         """Interleave prefill CP shards the query rows and stores every layer
         whole on each rank, which the dual-bank read needs; a layout that keeps

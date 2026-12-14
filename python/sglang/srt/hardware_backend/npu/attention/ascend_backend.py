@@ -33,6 +33,7 @@ from sglang.srt.hardware_backend.npu.attention.ascend_torch_native_backend impor
 from sglang.srt.hardware_backend.npu.attention.dcp_metadata import (
     build_mla_dcp_mtp_mask,
 )
+from sglang.srt.hardware_backend.npu.attention import dsa_dual_bank
 from sglang.srt.hardware_backend.npu.attention.dsa_dcp import (
     forward_dcp_sparse_attention,
 )
@@ -2536,6 +2537,25 @@ class AscendAttnBackend(AttentionBackend):
             if topk_indices is not None:
                 topk_indices = self._pad_topk_indices(topk_indices, q_nope.shape[0])
             topk_indices = _expand_dsa_sparse_indices(topk_indices)
+            if getattr(layer, "loop_prefix_layer_id", None) is not None:
+                if not dsa_dual_bank.dual_bank_applies(self, layer, forward_batch):
+                    raise RuntimeError(
+                        "GLM LoopLM later-cycle attention requires a full prefix "
+                        "bank and a mapped current bank with BF16 or packed KV"
+                    )
+                return dsa_dual_bank.forward_dual_bank_npu(
+                    self,
+                    q_nope=q_nope,
+                    q_pe=q_pe,
+                    k_nope=k_nope,
+                    k_pe=k_pe,
+                    layer=layer,
+                    forward_batch=forward_batch,
+                    topk_indices=topk_indices,
+                    actual_seq_qlen=actual_seq_qlen,
+                    actual_seq_lengths_kv=actual_seq_lengths_kv,
+                    dsa_token_shard_plan=dsa_token_shard_plan,
+                )
             if self.dsa_dcp_target:
                 if self.kv_cache_dtype not in (torch.bfloat16, torch.float16):
                     raise NotImplementedError(

@@ -525,7 +525,11 @@ def forward_dsa_prepare_npu(
             )
         else:
             if m.rotary_emb is not None:
-                if m.layer_id == get_token_to_kv_pool().start_layer:
+                # MRoPE handles its own two-dimensional position ids.
+                if (
+                    positions.ndim == 1
+                    and m.layer_id == get_token_to_kv_pool().start_layer
+                ):
                     m.rotary_emb.sin_cos_cache = (
                         m.rotary_emb.cos_sin_cache.index_select(0, positions)
                     )
@@ -827,10 +831,10 @@ def forward_dsa_core_npu(
     if gate is not None:
         attn_bmm_output = m._apply_gated(attn_bmm_output, gate)
     output, _ = m.o_proj(attn_bmm_output)
-    if not m.next_skip_topk:
-        return output, None
-    else:
+    # Cycle-0 slots publish Top-K for their paired later-cycle slots.
+    if m.next_skip_topk or getattr(m, "loop_return_topk", False):
         return output, topk_indices
+    return output, None
 
 
 def npu_mla_preprocess(

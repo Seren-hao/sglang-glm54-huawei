@@ -266,6 +266,7 @@ class TestForwardSparse(CustomTestCase):
             kv_lora_rank=8,
             kv_cache_dtype=torch.bfloat16,
             dsa_dcp_target=False,
+            use_sliding_window_kv_pool=False,
             dcp_fp8_sparse_attention=MagicMock(),
             speculative_num_draft_tokens=1,
         )
@@ -299,6 +300,7 @@ class TestForwardSparse(CustomTestCase):
             qk_head_dim=8,
             v_head_dim=8,
             head_dim=8,
+            is_cross_attention=False,
             scaling=0.1,
         )
 
@@ -306,6 +308,7 @@ class TestForwardSparse(CustomTestCase):
         attrs = dict(
             forward_mode=ForwardMode.EXTEND,
             out_cache_loc=torch.tensor([0, 1, 2]),
+            out_cache_loc_is_physical=False,
             extend_seq_lens=torch.tensor([1, 2]),
             extend_prefix_lens_cpu=None,
             attn_cp_metadata=None,
@@ -322,6 +325,48 @@ class TestForwardSparse(CustomTestCase):
             q_rope=torch.zeros(3, num_heads, 4),
             k_rope=torch.zeros(3, 1, 4),
         )
+
+    def test_loop_later_cycle_dispatches_bf16_and_packed_kv_to_dual_bank(self):
+        for dtype in (torch.bfloat16, torch.float8_e4m3fn, torch.int8):
+            with self.subTest(dtype=dtype):
+                backend = self._backend(kv_cache_dtype=dtype, dcp_size=1)
+                pool = backend.token_to_kv_pool
+                pool.dsa_kv_cache_store_fp8 = dtype != torch.bfloat16
+                pool.layers_mapping = {0: (0, False), 1: (0, True)}
+                backend.forward_metadata.block_tables_swa = torch.zeros(
+                    1, 4, dtype=torch.int32
+                )
+                layer = self._layer()
+                layer.layer_id = 1
+                layer.loop_prefix_layer_id = 0
+                layer.loop_window = 2
+                batch = self._fb()
+                topk = torch.zeros(3, 4, dtype=torch.int32)
+                out = torch.zeros(3, 1, 8)
+                with (
+                    patch.object(ab, "get_dsa_token_shard_plan", return_value=None),
+                    patch.object(ab, "is_dsa_enable_prefill_cp", return_value=False),
+                    patch(
+                        "sglang.srt.layers.attention.dsa.utils.is_dsa_enable_prefill_cp",
+                        return_value=False,
+                    ),
+                    patch.object(
+                        ab.dsa_dual_bank, "forward_dual_bank_npu", return_value=out
+                    ) as dual_bank,
+                ):
+                    result = backend.forward_sparse(
+                        **self._inputs(),
+                        layer=layer,
+                        forward_batch=batch,
+                        save_kv_cache=False,
+                        topk_indices=topk,
+                    )
+                self.assertIs(result, out)
+                dual_bank.assert_called_once()
+                self.assertIs(dual_bank.call_args.kwargs["layer"], layer)
+                self.assertEqual(
+                    tuple(dual_bank.call_args.kwargs["topk_indices"].shape), (3, 1, 4)
+                )
 
     def test_prefill_bf16_path(self):
         backend = self._backend()

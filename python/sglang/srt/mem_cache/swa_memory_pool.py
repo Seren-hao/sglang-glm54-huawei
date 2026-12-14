@@ -400,6 +400,12 @@ class SWAKVPool(BaseSWAKVPool):
             layer_id_override=layer_id_pool,
         )
 
+    def _transfer_full_attention_id(self, layer_id: int) -> int:
+        layer_id_pool, is_swa_layer = self.layers_mapping[layer_id]
+        if is_swa_layer:
+            raise ValueError(f"Sliding-window layer {layer_id} has no indexer KV")
+        return layer_id_pool
+
     def get_index_k_with_scale_buffer(self, layer_id: int) -> torch.Tensor:
         self._wait_for_layer(layer_id)
         layer_id_pool, is_swa_layer = self.layers_mapping[layer_id]

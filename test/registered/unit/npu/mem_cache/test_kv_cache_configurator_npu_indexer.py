@@ -281,6 +281,49 @@ class TestNPUIndexerLayerLayout(CustomTestCase):
 
 
 class TestNPUIndexerMemorySizing(CustomTestCase):
+    def test_ascend_loop_packs_both_banks_even_with_raw_gpu_dsa_defaults(self):
+        model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(
+                model_type="glm_loop",
+                architectures=["GlmLoopForConditionalGeneration"],
+                index_topk=2048,
+                loop_prelude_layers=1,
+                loop_layers=1,
+                loop_cycles=2,
+                loop_coda_layers=1,
+            ),
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            swa_kv_lora_rank=512,
+            swa_qk_rope_head_dim=64,
+        )
+        kernel = SimpleNamespace(
+            attention_backend="ascend",
+            dsa_prefill_backend="trtllm",
+            dsa_decode_backend="trtllm",
+        )
+        with (
+            patch.object(kcc, "_is_npu", True),
+            patch.object(kcc, "get_exec", return_value=SimpleNamespace(kernel=kernel)),
+            patch.object(
+                kcc, "get_disagg", return_value=SimpleNamespace(disaggregation_mode="null")
+            ),
+        ):
+            for dtype in (torch.float8_e4m3fn, torch.int8):
+                with self.subTest(dtype=dtype):
+                    self.assertEqual(
+                        kcc.calculate_mla_kv_cache_dim(
+                            model_config=model_config, kv_cache_dtype=dtype
+                        ),
+                        656,
+                    )
+                    self.assertEqual(
+                        kcc.calculate_swa_mla_kv_cache_dim(
+                            model_config=model_config, kv_cache_dtype=dtype
+                        ),
+                        656,
+                    )
+
     def test_npu_indexer_cell_size_matches_storage(self):
         from sglang.srt.model_executor import pool_configurator as pc
 

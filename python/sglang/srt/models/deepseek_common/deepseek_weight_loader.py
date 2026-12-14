@@ -24,6 +24,7 @@ import tqdm
 from transformers import PretrainedConfig
 
 from sglang.kernels.arch import current_arch
+from sglang.srt.configs.glm_loop import is_glm_loop_config
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
@@ -850,6 +851,12 @@ class DeepseekV2WeightLoaderMixin:
                     if _is_cuda and is_ue8m0_uint8 and weight_block_size == [1, 32]:
                         # Absorbed MLA reads BF16 weights directly. Preserve the MX
                         # groups instead of requantizing the whole matrix to one scale.
+                        w = block_quant_dequant(
+                            weight, weight_scale, weight_block_size, torch.bfloat16
+                        )
+                    elif _is_npu and is_glm_loop_config(getattr(self, "config", None)):
+                        # Ascend's MLA absorb uses BF16 and cannot split scales
+                        # along head boundaries that fall inside a quant block.
                         w = block_quant_dequant(
                             weight, weight_scale, weight_block_size, torch.bfloat16
                         )

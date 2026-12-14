@@ -4754,6 +4754,15 @@ def calculate_mla_kv_cache_dim(
         if is_glm_loop_config(model_config.hf_config):
             return _glm_loop_fp4_row_width(kv_lora_rank, qk_rope_head_dim)
 
+    # The Ascend DSA backend uses the packed record for FP8 and INT8
+    # regardless of the GPU-specific DSA prefill and decode options.
+    if (
+        _is_npu
+        and get_exec().kernel.attention_backend == "ascend"
+        and kv_cache_dtype in (torch.float8_e4m3fn, torch.int8)
+    ):
+        return fp8_ds_mla_row_width(kv_lora_rank, qk_rope_head_dim)
+
     # TRTLLM and Prims-TS use the raw MLA KV layout. In disaggregated serving
     # only the backend for the local role determines the local pool layout; the
     # inactive role may legitimately have a different default backend.

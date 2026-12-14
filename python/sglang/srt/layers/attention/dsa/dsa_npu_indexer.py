@@ -520,7 +520,8 @@ class DSANPUIndexerMixin:
 
             k_pe = k_pe.unsqueeze(1)
 
-            if layer_id == get_token_to_kv_pool().start_layer:
+            # MRoPE handles its own two-dimensional position ids.
+            if positions.ndim == 1 and layer_id == get_token_to_kv_pool().start_layer:
                 self.rotary_emb.sin_cos_cache = (
                     self.rotary_emb.cos_sin_cache.index_select(0, positions)
                 )

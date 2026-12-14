@@ -236,7 +236,21 @@ def validate_glm_loop_server_args(server_args: ServerArgs, hf_config) -> None:
             cfg.speculative_eagle_topk,
             "the current-cycle window supports a linear draft chain",
         )
-    if cfg.attention_backend not in ("dsa", "ascend"):
+    if cfg.attention_backend == "ascend":
+        if cfg.enable_prefill_cp:
+            reject(
+                "--enable-prefill-cp",
+                True,
+                "Ascend dual-bank attention requires non-sharded prefill",
+            )
+        if cfg.kv_cache_dtype not in ("auto", "bf16", "bfloat16", "fp8_e4m3", "int8"):
+            reject(
+                "--kv-cache-dtype",
+                cfg.kv_cache_dtype,
+                "Ascend dual-bank attention reads BF16 or packed FP8/INT8 KV",
+            )
+        return
+    if cfg.attention_backend != "dsa":
         reject(
             "--attention-backend",
             cfg.attention_backend,

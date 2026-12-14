@@ -364,6 +364,7 @@ class TestLoopDampBlend(CustomTestCase):
             layer.self_attn = _Attention()
             layer.self_attn.loop_force_mla = False
             layer.self_attn.attn_mqa = nn.Module()
+            layer.self_attn.attn_mqa_for_dsa_token_shard = nn.Module()
             layer.self_attn.attn_mqa.loop_force_mla = False
             layers.append(layer)
         model.layers = nn.ModuleList(layers)
@@ -736,6 +737,19 @@ class TestLoopDampBlend(CustomTestCase):
         self.assertFalse(any(forced[:start]))
         self.assertTrue(all(forced[start:coda]))
         self.assertFalse(any(forced[coda:]))
+
+    def test_token_shard_uses_the_same_dual_bank_as_full_head_attention(self):
+        model = self._wired_model()
+        layout = model.loop_layout
+        start = layout.cycle_starts[1]
+        for offset in range(layout.loop_layers):
+            attn = model.layers[start + offset].self_attn
+            token_shard = attn.attn_mqa_for_dsa_token_shard
+            self.assertEqual(
+                token_shard.loop_prefix_layer_id, layout.first_cycle_start + offset
+            )
+            self.assertEqual(token_shard.loop_window, attn.attn_mqa.loop_window)
+            self.assertIs(token_shard.loop_current_bank, attn.attn_mqa.loop_current_bank)
 
     def test_slot_wiring_preserves_checkpoint_gate_names(self):
         """Registering the same gates on layers hides their loader names."""

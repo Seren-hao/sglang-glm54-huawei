@@ -941,9 +941,12 @@ class GlmLoopModel(Glm5NextModel):
             attn.attn_mqa.loop_force_mla = True
             attn.loop_return_topk = cycle == 0
             if cycle > 0:
-                attn.attn_mqa.loop_prefix_layer_id = layout.first_cycle_start + offset
-                attn.attn_mqa.loop_window = self.config.loop_swa_window
-                attn.attn_mqa.loop_current_bank = self.loop_state.current_bank
+                for mqa in (attn.attn_mqa, attn.attn_mqa_for_dsa_token_shard):
+                    if mqa is None:
+                        continue
+                    mqa.loop_prefix_layer_id = layout.first_cycle_start + offset
+                    mqa.loop_window = self.config.loop_swa_window
+                    mqa.loop_current_bank = self.loop_state.current_bank
         if self._uses_index_share():
             self._force_mla_on_every_slot()
 
