@@ -2411,8 +2411,23 @@ class AscendAttnBackend(AttentionBackend):
                     cp_gathered_chunk=(use_cp and not no_prefix),
                 )
             else:
+                # A hybrid SWA pool routes a window layer's write to its own
+                # sub-pool, which is addressed by the full->SWA translation;
+                # a full layer ignores window_locs and writes at the full ids.
+                window_locs = (
+                    window_write_locs(
+                        self.runner_ids, self.forward_metadata.swa_out_cache_loc
+                    )
+                    if self.use_sliding_window_kv_pool
+                    else None
+                )
                 self.token_to_kv_pool.set_kv_buffer(
-                    layer, forward_batch.out_cache_loc, k, k_rope
+                    layer,
+                    KVWriteLoc.for_layer(
+                        forward_batch, layer, window_locs=window_locs
+                    ),
+                    k,
+                    k_rope,
                 )
         q_nope, q_pe = q, q_rope
         k_nope, k_pe = self.token_to_kv_pool.get_kv_buffer(layer.layer_id)

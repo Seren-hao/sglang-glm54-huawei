@@ -784,6 +784,8 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         index_page_size: Optional[int] = None,
         indexer_layer_ids: Optional[Sequence[int]] = None,
         kv_cache_dim: Optional[int] = None,
+        use_dsa: bool = False,
+        override_kv_cache_dim: Optional[int] = None,
         index_kpool: int = 1,
         index_kpool_compress: bool = False,
         tail_extra_slots: int = 0,
@@ -889,8 +891,13 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             for i in self.indexer_layer_ids
         )
         # The capability describes the DSA layout; a pool without an indexer
-        # (dense MLA, ModelSlim KV) never uses the packed record.
-        if index_head_dim is None:
+        # (dense MLA, ModelSlim KV) never uses the packed record, unless the
+        # caller explicitly asks for DSA storage via ``use_dsa``.
+        requested_kv_cache_dim = (
+            kv_cache_dim if override_kv_cache_dim is None else override_kv_cache_dim
+        )
+        self.use_dsa = use_dsa
+        if index_head_dim is None and not use_dsa:
             kv_capability = None
         elif kv_capability is None:
             kv_capability = resolve_npu_kv_capability(dtype)
@@ -906,22 +913,25 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         )
         if self.dsa_kv_cache_store_c8:
             assert dtype.itemsize == 1
-            assert index_head_dim == 128
+            if index_head_dim is not None:
+                assert index_head_dim == 128
             assert kv_lora_rank % self.quant_block_size == 0
-            assert kv_cache_dim == (
+            assert requested_kv_cache_dim == (
                 kv_lora_rank
                 + kv_lora_rank
                 // self.quant_block_size
                 * kv_capability.main_kv_scale_dtype.itemsize
                 + qk_rope_head_dim * 2
-            ), f"packed DSA KV cache needs kv_cache_dim, got {kv_cache_dim}"
+            ), f"packed DSA KV cache needs kv_cache_dim, got {requested_kv_cache_dim}"
             self.store_dtype = dtype
         if modelslim_cache_layout is not None:
             self.store_dtype = modelslim_cache_layout.key_dtype
             self.rope_dtype = modelslim_cache_layout.value_dtype
         else:
             self.rope_dtype = self.store_dtype
-        self.kv_cache_dim = kv_cache_dim if self.dsa_kv_cache_store_c8 else kv_lora_rank
+        self.kv_cache_dim = (
+            requested_kv_cache_dim if self.dsa_kv_cache_store_c8 else kv_lora_rank
+        )
         self.kr_cache_dim = 0 if self.dsa_kv_cache_store_c8 else qk_rope_head_dim
 
         if dtype == torch.int8 and indexer_quant_mode is None:
@@ -1459,10 +1469,13 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         loc_info,
         cache_k: torch.Tensor,
         cache_v: torch.Tensor,
+        layer_id_override: Optional[int] = None,
     ):
         loc, _, _ = unwrap_write_loc(loc_info)
         self._raise_if_native_kv_cache_disabled()
-        layer_id = layer.layer_id
+        # A hybrid full/SWA pool hands the sub-pool its own layer index and a
+        # None layer; a direct call passes the layer.
+        layer_id = layer.layer_id if layer_id_override is None else layer_id_override
         self._set_kv_buffer_npu(layer, layer_id, loc, cache_k, cache_v)
 
     def _set_kv_buffer_npu(

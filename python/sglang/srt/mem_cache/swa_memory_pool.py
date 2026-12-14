@@ -179,8 +179,12 @@ class SWAKVPool(BaseSWAKVPool):
             ):
                 swa.fp8_cast_on_write = True
                 self.fp8_cast_on_write = True
-        if isinstance(self.full_kv_pool, DSATokenToKVPool):
+        if isinstance(self.full_kv_pool, DSATokenToKVPool) or getattr(
+            self.full_kv_pool, "index_head_dim", None
+        ) is not None:
             # The DSA indexer reads this geometry off whichever pool it is handed.
+            # The NPU MLA/DSA pool carries the index-K cache without subclassing
+            # DSATokenToKVPool, so key off the attribute rather than the type.
             self.index_head_dim = self.full_kv_pool.index_head_dim
             self.index_page_size = self.full_kv_pool.index_page_size
         # {layer_id: (index, is_swa_layer)}

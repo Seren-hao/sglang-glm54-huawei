@@ -2108,6 +2108,7 @@ def setup_state_kv_args(
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
     from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
+    from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 
     kv_args.state_types = []
     kv_args.dsa_index_k_token_bytes = None
@@ -2194,6 +2195,20 @@ def setup_state_kv_args(
     kv_args.hidden_kv_layers = total_kv_layers
     if isinstance(owner_view, NPUMLATokenToKVPool):
         owner_view.configure_pd_dcp(kv_args)
+        kv_args.draft_kv_layers = (
+            _token_kv_view(draft_token_to_kv_pool).layer_num
+            if draft_token_to_kv_pool is not None
+            else 0
+        )
+    elif isinstance(owner_view, SWAKVPool):
+        # A hybrid SWA pool registers its full sub-pool as the main KV, and the
+        # DSA indexer rides there too. Slice by that sub-pool's geometry, not
+        # the model's effective layer count (which also numbers window slots).
+        full = owner_view.full_kv_pool
+        kv_args.kv_buf_groups = (
+            3 if getattr(full, "index_head_dim", None) is not None else 2
+        )
+        kv_args.hidden_kv_layers = full.layer_num
         kv_args.draft_kv_layers = (
             _token_kv_view(draft_token_to_kv_pool).layer_num
             if draft_token_to_kv_pool is not None

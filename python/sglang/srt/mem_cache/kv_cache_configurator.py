@@ -2236,7 +2236,25 @@ class KVCacheConfigurator:
             get_exec().kernel.attention_backend == "ascend" and not self.mambaish_config
         ):
             self._reject_registered_kv_cache_dtype(pool="the Ascend KV pool")
-            if self.is_hybrid_swa:
+            if self.is_hybrid_swa and self.use_mla_backend:
+                # MLA + DSA hybrid (e.g. GLM LoopLM): the full side is the NPU
+                # MLA/DSA pool, the window side the NPU MLA pool. The generic
+                # builder owns the DSA index-K geometry and the full->SWA
+                # mapping; NPU supplies its own pool class.
+                from sglang.srt.hardware_backend.npu.memory_pool_npu import (
+                    NPUDSATokenToKVPool,
+                    NPUMLATokenToKVPool,
+                )
+
+                token_to_kv_pool = self._build_hybrid_mla_swa_kv_pool(
+                    full_max_total_num_tokens=sizes.full_max_total_num_tokens,
+                    swa_max_total_num_tokens=sizes.swa_max_total_num_tokens,
+                    max_running_requests=req_to_token_pool.req_to_token.shape[0],
+                    is_dsa_model=is_dsa_model,
+                    mla_pool_class=NPUMLATokenToKVPool,
+                    dsa_pool_class=NPUDSATokenToKVPool,
+                )
+            elif self.is_hybrid_swa:
                 token_to_kv_pool = self._build_ascend_swa_kv_pool(
                     full_max_total_num_tokens=sizes.full_max_total_num_tokens,
                     swa_max_total_num_tokens=sizes.swa_max_total_num_tokens,

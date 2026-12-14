@@ -236,11 +236,11 @@ def validate_glm_loop_server_args(server_args: ServerArgs, hf_config) -> None:
             cfg.speculative_eagle_topk,
             "the current-cycle window supports a linear draft chain",
         )
-    if cfg.attention_backend != "dsa":
+    if cfg.attention_backend not in ("dsa", "ascend"):
         reject(
             "--attention-backend",
             cfg.attention_backend,
-            "the loop slots run DSA sparse attention",
+            "the loop slots run DSA sparse attention (dsa on GPU, ascend on NPU)",
         )
     two_bank_backends = ("flashmla_sparse", "trtllm", "prims_ts")
     for flag, backend, allowed in (
