@@ -1,7 +1,11 @@
 """CPU regressions for NPU DSA indexer pool layer ownership."""
 
 import contextlib
+import json
+import os
+import tempfile
 from itertools import product
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -412,24 +416,101 @@ class TestNPUIndexerInt8Cache(CustomTestCase):
                 max_running_requests=4 if index_kpool > 1 else None,
             )
 
-    def test_int8_mode_supports_hierarchical_cache_in_server_args(self):
+    def test_int8_mode_requires_scale_preserving_hicache_transfers(self):
         from sglang.srt.arg_groups import kv_cache_hook
 
-        args = ServerArgs(
-            model_path="dummy",
-            kv_cache_dtype="int8",
-            indexer_kv_cache_dtype="int8",
-            enable_hierarchical_cache=True,
-        )
-        with (
-            override_platform(is_npu=True),
-            patch.object(
-                kv_cache_hook,
-                "model_config_of",
-                return_value=SimpleNamespace(index_head_dim=128),
-            ),
+        for backend, layout, supported in (
+            ("kernel_ascend", "page_first_kv_split", True),
+            ("kernel_ascend", "layer_first_kv_split", True),
+            ("kernel_ascend", "page_first", False),
+            ("kernel", "page_first_kv_split", False),
+            ("direct", "layer_first_kv_split", False),
         ):
-            kv_cache_hook.handle_indexer_kv_cache_compatibility(args)
+            args = ServerArgs(
+                model_path="dummy",
+                kv_cache_dtype="int8",
+                indexer_kv_cache_dtype="int8",
+                enable_hierarchical_cache=True,
+                hicache_io_backend=backend,
+                hicache_mem_layout=layout,
+            )
+            with (
+                self.subTest(backend=backend, layout=layout),
+                override_platform(is_npu=True),
+                patch.object(
+                    kv_cache_hook,
+                    "model_config_of",
+                    return_value=SimpleNamespace(index_head_dim=128),
+                ),
+            ):
+                if supported:
+                    kv_cache_hook.handle_indexer_kv_cache_compatibility(args)
+                else:
+                    with self.assertRaisesRegex(ValueError, "quantization scales"):
+                        kv_cache_hook.handle_indexer_kv_cache_compatibility(args)
+
+    def test_hicache_rewrites_are_validated_by_full_resolution(self):
+        """Check the final layout after HiCache normalizes the CLI arguments."""
+        from sglang.srt.arg_groups.overrides import resolution_result
+        from sglang.srt.server_args import prepare_server_args
+
+        with (
+            tempfile.TemporaryDirectory() as model_path,
+            patch.dict(os.environ),
+            patch(
+                "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
+                return_value=None,
+            ),
+            override_platform(is_npu=True, is_cuda=False, is_hip=False),
+        ):
+            Path(model_path, "config.json").write_text(
+                json.dumps(
+                    {
+                        "model_type": "deepseek_v3",
+                        "architectures": ["DeepseekV32ForCausalLM"],
+                        "index_head_dim": 128,
+                        "index_topk": 2048,
+                        "num_hidden_layers": 2,
+                    }
+                )
+            )
+            argv = [
+                "--model-path",
+                model_path,
+                "--device",
+                "cpu",
+                "--attention-backend",
+                "torch_native",
+                "--kv-cache-dtype",
+                "bfloat16",
+                "--indexer-kv-cache-dtype",
+                "int8",
+                "--enable-hierarchical-cache",
+                "--hicache-ratio",
+                "2",
+                "--hicache-io-backend",
+                "kernel_ascend",
+                "--hicache-mem-layout",
+                "page_first_kv_split",
+            ]
+            args = prepare_server_args(argv)
+            args.resolve_once()
+            self.assertEqual(
+                resolution_result(args, "hicache_mem_layout"), "page_first_kv_split"
+            )
+            self.assertEqual(
+                resolution_result(args, "hicache_io_backend"), "kernel_ascend"
+            )
+
+            # Decode host receive rewrites the requested split layout to layer_first.
+            args = prepare_server_args(
+                argv + ["--disaggregation-decode-host-receive-threshold", "0.5"]
+            )
+            with self.assertRaisesRegex(ValueError, "quantization scales"):
+                args.resolve_once()
+            self.assertEqual(
+                resolution_result(args, "hicache_mem_layout"), "layer_first"
+            )
 
     def test_int8_mode_supports_hierarchical_cache_in_pool(self):
         pool = self._build_pool(

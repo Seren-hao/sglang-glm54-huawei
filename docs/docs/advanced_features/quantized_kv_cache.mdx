@@ -42,11 +42,17 @@ NPUs without an FP8 KV cache, such as Ascend 910B (A2). Each
 token's MLA KV is stored as one packed record (INT8 latent, BF16 rope,
 per-128-element FP32 scales; 656 bytes per layer for a 512-rank latent instead
 of 1152 in BF16), which the NPU sparse attention kernel reads back directly.
-The DSA indexer K cache stays BF16 by default; add
-`--indexer-kv-cache-dtype int8` to store it as INT8 as well, under that
-recipe's own restrictions (no HiCache). The record is the one `fp8_e4m3`
-stores on arch35, so `int8` supports what that path supports, including a
-speculative draft model, prefill context parallelism and HiCache.
+The INT8 record uses the same layout as `fp8_e4m3` on arch35 and supports
+a speculative draft model, prefill context parallelism and HiCache.
+
+On Ascend DSA models, `--indexer-kv-cache-dtype int8` stores indexer keys
+in INT8 with FP16 scales. To use this option with HiCache L2, set
+`--hicache-io-backend kernel_ascend` and choose `page_first_kv_split` or
+`layer_first_kv_split` for `--hicache-mem-layout`. Both layouts preserve
+the original key and scale dtypes during backup and restore.
+
+HiCache L3 is currently unsupported with `--indexer-kv-cache-dtype int8`.
+
 With `SGLANG_NPU_USE_MLAPO`, MLAProlog writes the record during decode; this
 needs dynamic INT8 QKV-A and Q-B projection weights, so a draft model with BF16
 weights needs `--speculative-draft-kv-cache-dtype bf16`. A draft that is not a

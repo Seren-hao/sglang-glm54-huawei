@@ -309,7 +309,6 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(handle_kv4_compatibility, server_args)
     run_hook(handle_mxfp8_kv_cache_compatibility, server_args)
     run_hook(handle_int8_kv_cache_compatibility, server_args)
-    run_hook(handle_indexer_kv_cache_compatibility, server_args)
     run_hook(handle_platform_kv_cache_dtype_compatibility, server_args)
     run_post_process_pass(server_args, _page_size_default)
     run_hook(handle_amd_specifics, server_args)
@@ -328,6 +327,9 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(handle_prefill_only_disable_kv_cache, server_args)
 
     run_hook(handle_hicache, server_args)
+    # HiCache normalization can rewrite both the layout and the I/O backend.
+    # Validate the indexer recipe against that final transfer configuration.
+    run_hook(handle_indexer_kv_cache_compatibility, server_args)
 
     run_hook(handle_data_parallelism, server_args)
 

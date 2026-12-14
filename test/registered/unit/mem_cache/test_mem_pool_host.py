@@ -35,6 +35,7 @@ from sglang.srt.mem_cache.memory_pool_host import (
 )
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry, base, common
 from sglang.srt.mem_cache.pool_host import mamba as mamba_pool_host
+from sglang.srt.mem_cache.pool_host import mla as mla_pool_host
 from sglang.srt.mem_cache.pool_host.dsa import (
     DSAIndexerPoolHost,
 )
@@ -1507,23 +1508,41 @@ class TestMLAKvSplitMappingLengths(CustomTestCase):
         layout="page_first_kv_split",
         draft_indexer_pools=0,
         draft_index_page_size=None,
+        *,
+        index_dtype=None,
+        scale_dtype=None,
+        device_pages=0,
+        index_layers=(0, 1),
     ):
         layer_num = 3
         kv_dtype = torch.int8 if packed_int8 else torch.bfloat16
-        index_dtype = torch.int8 if packed_int8 else torch.bfloat16
-        scale_dtype = torch.float16 if packed_int8 else torch.float32
-        k_width = 528 if packed_int8 else 640
+        if index_dtype is None:
+            index_dtype = torch.int8 if packed_int8 else torch.bfloat16
+        if scale_dtype is None:
+            scale_dtype = torch.float16 if packed_int8 else torch.float32
+        k_width = 528 if packed_int8 else (640 if packed_fp8 else 512)
         info = MLABufferInfo(
             buffers=MLASplitBuffers(
-                k=torch.empty((0, 1, k_width), dtype=kv_dtype),
-                v=torch.empty((0, 1, 0 if packed_int8 else 64), dtype=kv_dtype),
-                index_k=torch.empty((2, 0, index_page_size, 1, 128), dtype=index_dtype)
+                k=torch.empty(
+                    (layer_num, device_pages, 16, 1, k_width), dtype=kv_dtype
+                ),
+                v=torch.empty(
+                    (layer_num, device_pages, 16, 1, 0 if packed_int8 else 64),
+                    dtype=kv_dtype,
+                ),
+                index_k=torch.empty(
+                    (len(index_layers), device_pages, index_page_size, 1, 128),
+                    dtype=index_dtype,
+                )
                 if indexer
                 else None,
-                index_scales=torch.empty((2, 0, index_page_size, 1), dtype=scale_dtype)
+                index_scales=torch.empty(
+                    (len(index_layers), device_pages, index_page_size, 1),
+                    dtype=scale_dtype,
+                )
                 if indexer
                 else None,
-                index_layer_indices=(0, 1) if indexer else (),
+                index_layer_indices=index_layers if indexer else (),
                 k_width=k_width,
                 v_width=0 if packed_int8 else 64,
                 index_width=128,
@@ -1538,6 +1557,7 @@ class TestMLAKvSplitMappingLengths(CustomTestCase):
             dtype=kv_dtype,
             device=torch.device("cpu"),
             packed_fp8=packed_fp8 or packed_int8,
+            native_buffers=lambda: info.buffers,
         )
         drafts = ()
         if draft_indexer_pools:
@@ -1724,6 +1744,146 @@ class TestMLAKvSplitMappingLengths(CustomTestCase):
                         second_draft.untyped_storage().data_ptr(), storage_ptr
                     )
                     self.assertNotEqual(first_draft.data_ptr(), second_draft.data_ptr())
+
+    def test_quantized_indexer_round_trip_preserves_bytes_and_layer_mapping(self):
+        """A Host hit must restore K AND scales to different device pages.
+
+        Only the external copy kernel is replaced by a CPU page-copy oracle;
+        allocation, dtype selection, layer binding and transfer submission use
+        the real host pool. Nonconsecutive indexer layers catch slot/layer mixes.
+        """
+        for layout in ("page_first_kv_split", "layer_first_kv_split"):
+            for key_dtype, scale_dtype in (
+                (torch.int8, torch.float16),
+                (torch.float8_e4m3fn, torch.float32),
+            ):
+                for index_page_size in (16, 4):
+                    with self.subTest(
+                        layout=layout, key=key_dtype, index_page_size=index_page_size
+                    ):
+                        pool = self._pool(
+                            layout=layout,
+                            index_page_size=index_page_size,
+                            index_dtype=key_dtype,
+                            scale_dtype=scale_dtype,
+                            device_pages=4,
+                            index_layers=(0, 2),
+                        )
+                        self.addCleanup(pool.destroy)
+                        pool._init_npu_transfer_bindings()
+                        native = pool._native_buffers
+                        device_buffers = (
+                            native.k,
+                            native.v,
+                            native.index_k,
+                            native.index_scales,
+                        )
+                        expected = []
+                        for i, buf in enumerate(device_buffers):
+                            values = torch.arange(buf.numel()).remainder(31) + 1 + i
+                            buf.copy_(values.reshape(buf.shape).to(buf.dtype))
+                            expected.append(buf.clone())
+                        self.assertEqual(pool.index_k_buffer.dtype, key_dtype)
+                        self.assertEqual(pool.index_k_scale_buffer.dtype, scale_dtype)
+                        self.assertEqual(
+                            pool.get_mapping_lengths(),
+                            [b.nbytes for b in pool.get_hybrid_pool_buffer()],
+                        )
+
+                        def copy_pages(*, load, device_indices, host_indices, **kw):
+                            page_size = kw["page_size"]
+                            for name in ("k", "v", "index_k", "index_k_scale"):
+                                dev, host = (
+                                    kw.get(f"device_{name}"),
+                                    kw.get(f"host_{name}"),
+                                )
+                                if dev is None or host is None or not dev.numel():
+                                    continue
+                                self.assertEqual(dev.dtype, host.dtype)
+                                for row in range(0, len(device_indices), page_size):
+                                    dp = int(device_indices[row]) // page_size
+                                    hp = int(host_indices[row]) // page_size
+                                    for layer in range(dev.shape[0]):
+                                        d = dev[layer, dp]
+                                        h = (
+                                            host[hp, layer]
+                                            if layout == "page_first_kv_split"
+                                            else host[layer, hp]
+                                        )
+                                        d, h = (
+                                            d.view(torch.uint8).flatten(),
+                                            h.view(torch.uint8).flatten(),
+                                        )
+                                        self.assertEqual(d.numel(), h.numel())
+                                        if load:
+                                            d.copy_(h)
+                                        else:
+                                            h.copy_(d)
+
+                        source = torch.cat((torch.arange(16, 32), torch.arange(48, 64)))
+                        host = torch.cat((torch.arange(64, 80), torch.arange(0, 16)))
+                        target = torch.cat((torch.arange(32, 48), torch.arange(16, 32)))
+                        with contextlib.ExitStack() as stack:
+                            for name, load in (
+                                ("transfer_kv_all_layer_kv_split_lf_pf", False),
+                                ("transfer_kv_all_layer_kv_split", False),
+                                ("transfer_kv_per_layer_kv_split_pf_lf", True),
+                                ("transfer_kv_per_layer_kv_split", True),
+                            ):
+                                stack.enter_context(
+                                    unittest.mock.patch.object(
+                                        mla_pool_host,
+                                        name,
+                                        partial(copy_pages, load=load),
+                                        create=True,
+                                    )
+                                )
+                            pool.backup_from_device_all_layer(
+                                None, host, source, "kernel_ascend"
+                            )
+                            for buf in device_buffers:
+                                buf.zero_()
+                            for layer in (0, 1, 2):
+                                pool.load_to_device_per_layer(
+                                    None, host, target, layer, "kernel_ascend"
+                                )
+                                # Layer 1 has no indexer. It must not load Slot 1
+                                # early; that slot belongs to Layer 2.
+                                for buf, before in zip(
+                                    device_buffers[2:], expected[2:], strict=True
+                                ):
+                                    for slot, owner in enumerate((0, 2)):
+                                        for src, dst in ((1, 2), (3, 1)):
+                                            actual = buf[slot, dst].view(torch.uint8)
+                                            reference = (
+                                                before[slot, src].view(torch.uint8)
+                                                if owner <= layer
+                                                else torch.zeros_like(actual)
+                                            )
+                                            self.assertTrue(
+                                                torch.equal(actual, reference),
+                                                f"layer={layer}, indexer_slot={slot}",
+                                            )
+
+                        for actual, before in zip(
+                            device_buffers, expected, strict=True
+                        ):
+                            for src, dst in ((1, 2), (3, 1)):
+                                self.assertTrue(
+                                    torch.equal(
+                                        actual[:, dst].contiguous().view(torch.uint8),
+                                        before[:, src].contiguous().view(torch.uint8),
+                                    )
+                                )
+                            for untouched in (0, 3):
+                                self.assertEqual(
+                                    torch.count_nonzero(
+                                        actual[:, untouched]
+                                        .contiguous()
+                                        .view(torch.uint8)
+                                    ).item(),
+                                    0,
+                                )
 
     def test_kv_split_books_each_buffer_as_its_own_mapping(self):
         rows = 5 * 16

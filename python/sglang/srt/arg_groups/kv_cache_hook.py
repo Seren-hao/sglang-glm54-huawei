@@ -492,6 +492,20 @@ def handle_indexer_kv_cache_compatibility(server_args: Any) -> None:
             "indexer; this model has none."
         )
 
+    # The NPU split host pool mirrors indexer keys and scales independently,
+    # preserving their dtypes even when the main MLA cache remains BF16.
+    # Other layouts/backends do not carry this pair through the transfer.
+    if cfg.enable_hierarchical_cache and (
+        cfg.hicache_io_backend != "kernel_ascend"
+        or cfg.hicache_mem_layout not in ("page_first_kv_split", "layer_first_kv_split")
+    ):
+        raise ValueError(
+            "--indexer-kv-cache-dtype with --enable-hierarchical-cache requires "
+            "--hicache-io-backend kernel_ascend and --hicache-mem-layout "
+            "page_first_kv_split or layer_first_kv_split to restore both "
+            "indexer keys and quantization scales."
+        )
+
 
 def handle_prefill_only_disable_kv_cache(server_args: Any) -> None:
     """Validate --prefill-only-disable-kv-cache backend constraint.
