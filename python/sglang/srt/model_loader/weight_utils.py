@@ -467,6 +467,13 @@ def _get_quant_config(
         checkpoint_quant_spec.config if checkpoint_quant_spec is not None else None
     )
     if hf_quant_config is not None:
+        if (
+            model_config.quantization == "mxfp8"
+            and checkpoint_quant_spec.declared_method != "mxfp8"
+        ):
+            modelopt_config = model_config._parse_modelopt_quant_config(hf_quant_config)
+            if modelopt_config and modelopt_config["quant_method"] == "mxfp8":
+                hf_quant_config.update(modelopt_config)
         # ModelOpt can put the layer map or KV-cache settings in the sidecar.
         modelopt_mixed_config_incomplete = (
             model_config.quantization == "modelopt_mixed"
@@ -537,6 +544,14 @@ def _get_quant_config(
     # TODO: standardize the handling of online quantization with custom handlenames (mxfp8, quark_mxfp4, etc.)
     if not possible_config_filenames:
         if model_config.quantization == "mxfp8":
+            # ModelOpt can declare the serialized format in a sidecar alone.
+            modelopt_quant_path = os.path.join(hf_folder, "hf_quant_config.json")
+            if os.path.isfile(modelopt_quant_path):
+                with open(modelopt_quant_path) as f:
+                    config = model_config._parse_modelopt_quant_config(json.load(f))
+                if config and config["quant_method"] == "mxfp8":
+                    config["packed_modules_mapping"] = packed_modules_mapping
+                    return quant_cls.from_config(config)
             if not issubclass(quant_cls, Fp8Config):
                 quant_cls = Fp8Config
             return quant_cls(use_mxfp8=True, is_checkpoint_fp8_serialized=False)

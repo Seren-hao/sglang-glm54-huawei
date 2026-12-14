@@ -144,6 +144,8 @@ from sglang.srt.models.deepseek_common.cp_moe_fp8_transport import (
 from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     DeepseekV2WeightLoaderMixin,
     _load_fused_indexer_wk,
+    is_npu_mxfp8_checkpoint,
+    validate_npu_mxfp8_dense_weight,
 )
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.deepseek_v2 import DeepseekV2MLP as Glm5NextMLP
@@ -2673,6 +2675,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
 
         weight_names = []
         pending_indexer_wk = {}
+        validate_mxfp8 = is_npu_mxfp8_checkpoint(qc)
         for name, loaded_weight in weights:
             is_visual_weight = "visual" in name
             if getattr(self, "encoder_only", False) and not is_visual_weight:
@@ -2729,6 +2732,8 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 continue
             if "hc_head" in name:
                 continue
+            if validate_mxfp8:
+                validate_npu_mxfp8_dense_weight(name, loaded_weight)
             if (
                 ".indexer.wk." in name or ".indexer.weights_proj." in name
             ) and _load_fused_indexer_wk(

@@ -67,7 +67,7 @@ def _uses_fused_gmm1(kernel, config: MoeRunnerConfig) -> bool:
     if config.activation == "situ":
         return False
     if isinstance(kernel, NPUMXFP8MoEMethod):
-        return True
+        return config.activation == "silu" and not _has_swiglu_oai_params(config)
     if isinstance(kernel, NPUW4A4MXFP4MoEMethod):
         # Only opt in to plain, bias-free SiLU on the no-A2A path. The fused
         # operator cannot preserve expert bias or custom activation parameters.
@@ -81,6 +81,10 @@ def _uses_fused_gmm1(kernel, config: MoeRunnerConfig) -> bool:
             and getattr(config.layer, "w13_scale_bias", None) is None
         )
     return kernel.use_fused_gmm1
+
+
+def _has_swiglu_oai_params(config: MoeRunnerConfig) -> bool:
+    return config.gemm1_alpha is not None and config.gemm1_clamp_limit is not None
 
 
 def _reshape_received_scale(received_scale: torch.Tensor) -> torch.Tensor:
@@ -238,6 +242,11 @@ class AscendRunnerCore(MoeRunnerCore):
             # for each transport: routing may quantize the input, while BF16
             # dispatcher output is quantized before gmm1 when scales are absent.
             self.activation = None
+        elif isinstance(kernel, NPUMXFP8MoEMethod) and (
+            config.activation == "npu_swiglu_oai"
+            or (config.activation == "silu" and _has_swiglu_oai_params(config))
+        ):
+            self.activation = NPUSwigluOAI(moe_runner_config=config)
         elif (
             isinstance(kernel, (NPUW4A8MXFP4MoEMethod, NPUMXFP8MoEMethod))
             and config.swiglu_limit is not None

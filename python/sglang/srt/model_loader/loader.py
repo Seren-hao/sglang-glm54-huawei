@@ -1227,13 +1227,31 @@ class DefaultModelLoader(BaseModelLoader):
         )
         is_mxfp8 = quant_config is not None and quant_config.get_name() == "mxfp8"
         if is_mxfp8:
-            weights = (
-                (
-                    f"{name}_inv" if name.endswith(".weight_scale") else name,
-                    loaded_weight,
-                )
-                for name, loaded_weight in weights
-            )
+            npu_checkpoint = is_npu() and quant_config.is_checkpoint_fp8_serialized
+
+            def normalize_mxfp8_weight_names(weights):
+                for name, loaded_weight in weights:
+                    module_name, _, param_name = name.rpartition(".")
+                    if (
+                        npu_checkpoint
+                        and module_name.rsplit(".", 1)[-1] == "lm_head"
+                        and (
+                            param_name in ("weight_scale", "weight_scale_inv")
+                            or (
+                                param_name == "weight"
+                                and loaded_weight.dtype == torch.float8_e4m3fn
+                            )
+                        )
+                    ):
+                        raise ValueError(
+                            f"Ascend MXFP8 requires an unquantized lm_head, "
+                            f"but the checkpoint contains {name}."
+                        )
+                    if param_name == "weight_scale" and module_name:
+                        name += "_inv"
+                    yield name, loaded_weight
+
+            weights = normalize_mxfp8_weight_names(weights)
 
         weights = monokernel_weights_iterator(model=model, weights=weights)
         validate = validate_complete and isinstance(
@@ -1279,7 +1297,7 @@ class DefaultModelLoader(BaseModelLoader):
             rebind()
 
     @staticmethod
-    def restore_weights_before_loading(model, target_device):
+    def restore_weights_before_loading(model, target_device, *, full_reload=False):
         """Undo in-place quant packing so fresh weights can be loaded."""
         if QuantizedRLModelLoader.is_reload_scenario(model):
             return
@@ -1288,6 +1306,8 @@ class DefaultModelLoader(BaseModelLoader):
             if isinstance(quant_method, QuantizeMethodBase):
                 with device_loading_context(module, target_device):
                     quant_method.restore_weights_before_loading(module)
+                    if full_reload:
+                        quant_method.invalidate_full_reload_weights(module)
 
 
 class LayeredModelLoader(DefaultModelLoader):

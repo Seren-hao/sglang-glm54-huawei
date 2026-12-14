@@ -4,6 +4,7 @@ import contextlib
 import functools
 import gc
 import logging
+from copy import copy
 from dataclasses import dataclass, field, replace
 from typing import (
     TYPE_CHECKING,
@@ -232,27 +233,23 @@ class WeightUpdater:
             f"avail mem={get_available_gpu_memory(self.device, self.gpu_id, empty_cache=False):.2f} GB"
         )
 
-        original_model_path = self.model_config.model_path
         target_device = torch.device(self.device)
+        new_model_config = copy(self.model_config)
+        new_model_config.model_path = model_path
         # PP stages handle disk updates sequentially, unlike cold startup.
         load_config = LoadConfig(
             load_format=load_format, load_group=get_pp_stage_load_group()
         )
-        self.model_config.model_path = model_path
-        try:
-            # Only support DefaultModelLoader for now
-            loader = get_model_loader(load_config, self.model_config)
-        except Exception:
-            self.model_config.model_path = original_model_path
-            raise
+
+        # Only support DefaultModelLoader for now
+        loader = get_model_loader(load_config, new_model_config)
         if not isinstance(loader, DefaultModelLoader):
-            self.model_config.model_path = original_model_path
             message = f"Failed to get model loader: {loader}."
             return False, message
 
-        def get_weight_iter(active_loader):
+        def get_weight_iter(active_loader, model_config):
             weights = active_loader._get_weights_iterator(
-                DefaultModelLoader.Source.init_new(self.model_config, self.get_model())
+                DefaultModelLoader.Source.init_new(model_config, self.get_model())
             )
             if weight_name_filter is None:
                 return weights
@@ -263,7 +260,9 @@ class WeightUpdater:
             # with this load's other half.
             _discard_pending_weight_halves(model)
             # Expert loaders may copy in parallel; restore before any thread writes.
-            DefaultModelLoader.restore_weights_before_loading(model, target_device)
+            DefaultModelLoader.restore_weights_before_loading(
+                model, target_device, full_reload=weight_name_filter is None
+            )
             if (
                 weight_name_filter is not None
                 and type(active_loader) is DefaultModelLoader
@@ -280,9 +279,8 @@ class WeightUpdater:
 
         with set_default_torch_dtype(self.model_config.dtype):
             try:
-                iter = get_weight_iter(loader)
+                iter = get_weight_iter(loader, new_model_config)
             except Exception as e:
-                self.model_config.model_path = original_model_path
                 message = f"Failed to get weights iterator: {e}."
                 return False, message
             try:
@@ -290,7 +288,6 @@ class WeightUpdater:
             except Exception as e:
                 del iter
                 gc.collect()
-                self.model_config.model_path = original_model_path
                 model = self.get_model()
                 previous_error = model.__dict__.get("_weights_invalid_error")
                 model._weights_invalid_error = str(e)
@@ -310,7 +307,9 @@ class WeightUpdater:
                         model._weights_invalid_error = None
                     elif isinstance(rollback_loader, DefaultModelLoader):
                         model_load_weights(
-                            model, get_weight_iter(rollback_loader), rollback_loader
+                            model,
+                            get_weight_iter(rollback_loader, self.model_config),
+                            rollback_loader,
                         )
                         if weight_name_filter is not None:
                             # a partial restore cannot repair an earlier invalid load
@@ -327,6 +326,7 @@ class WeightUpdater:
                     return False, message
                 return False, f"{message} Rolled back to original weights."
 
+        self.model_config.model_path = model_path
         self.update_model_fields(
             model,
             model_path=model_path,

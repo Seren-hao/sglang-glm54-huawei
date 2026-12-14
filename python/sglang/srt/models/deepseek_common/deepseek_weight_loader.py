@@ -122,6 +122,27 @@ def expert_input_scale_has_destination(
 NVFP4_CKPT_FP8_ATTN_QUANT_MODULES = ["q_b_proj"]
 
 
+def is_npu_mxfp8_checkpoint(quant_config) -> bool:
+    return (
+        _is_npu
+        and quant_config is not None
+        and quant_config.get_name() == "mxfp8"
+        and quant_config.is_checkpoint_fp8_serialized
+    )
+
+
+def validate_npu_mxfp8_dense_weight(name: str, weight: torch.Tensor) -> None:
+    module, _, param = name.rpartition(".")
+    if module.endswith((".mlp.gate", ".indexer.weights_proj")) and (
+        param in ("weight_scale", "weight_scale_inv")
+        or (param == "weight" and weight.dtype == torch.float8_e4m3fn)
+    ):
+        raise ValueError(
+            f"Ascend MXFP8 requires unquantized weights for {module}, "
+            f"but the checkpoint contains {name}."
+        )
+
+
 def _clone_if_runai_streamed_tensor(tensor: torch.Tensor) -> torch.Tensor:
     if getattr(tensor, RUNAI_STREAMER_TENSOR_ATTR, False):
         return tensor.clone().detach()
@@ -380,6 +401,7 @@ class DeepseekV2WeightLoaderMixin:
         pending_halves = self._get_pending_weight_halves()
         pending_qkv_a_proj = pending_halves.qkv_a_proj
         pending_indexer_wk = pending_halves.indexer_wk_weights_proj
+        validate_mxfp8 = is_npu_mxfp8_checkpoint(self.quant_config)
 
         if self.num_fused_shared_experts > 0:
             assert self.num_fused_shared_experts == 1
@@ -477,6 +499,9 @@ class DeepseekV2WeightLoaderMixin:
                     name.rsplit(".indexer.", 1)[0] not in indexer_present_prefixes
                 ):
                     continue
+
+                if validate_mxfp8:
+                    validate_npu_mxfp8_dense_weight(name, loaded_weight)
 
                 # Fusion folds wk + weights_proj into one bf16 wk_weights_proj;
                 # the helper returns True once it has consumed the shard.
@@ -741,6 +766,11 @@ class DeepseekV2WeightLoaderMixin:
         """
         _refresh_indexer_x_projections(self.model, is_nextn)
 
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+                NPUMXFP8LinearMethod,
+            )
+
         if is_nextn:
             layer_ids = [self.config.num_hidden_layers]
         else:
@@ -764,7 +794,17 @@ class DeepseekV2WeightLoaderMixin:
             if not hasattr(self_attn, "kv_b_proj"):
                 continue
 
-            if hasattr(self_attn.kv_b_proj, "qweight"):
+            kv_b_proj = self_attn.kv_b_proj
+            method = getattr(kv_b_proj, "quant_method", None)
+            if (
+                _is_npu
+                and isinstance(method, NPUMXFP8LinearMethod)
+                and method.is_serialized
+            ):
+                # MLA consumes dense BMM weights, including when the linear
+                # has already been laid out for MXFP8 matmul.
+                w = method.dequantize_checkpoint_weight(kv_b_proj, torch.bfloat16)
+            elif hasattr(kv_b_proj, "qweight"):
                 # awq compatible, dequantize the weight if supported
                 awq_dequantize_f = awq_dequantize_func()
                 if awq_dequantize_f is not None:

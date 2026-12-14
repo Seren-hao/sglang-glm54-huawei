@@ -53,6 +53,10 @@ class QuantizeMethodBase(ABC):
         """
         return
 
+    def invalidate_full_reload_weights(self, layer: nn.Module) -> None:
+        """Mark checkpoint parameters that a complete reload must replace."""
+        return
+
 
 class LinearMethodBase(QuantizeMethodBase):
     """Base class for different (maybe quantized) linear methods."""

@@ -49,6 +49,7 @@ from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.linear import LinearBase
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.fp8 import Fp8Config
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecisionConfig
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.models.glm5_next import (
@@ -115,7 +116,13 @@ _WHOLE_LAYER_RE = re.compile(r"^model\.layers\.(\d+)$")
 
 
 def expand_glm_loop_quantization(quant_config, layout: GlmLoopLayout):
-    if not isinstance(quant_config, ModelOptMixedPrecisionConfig):
+    is_modelopt_mixed = isinstance(quant_config, ModelOptMixedPrecisionConfig)
+    is_serialized_mxfp8 = (
+        isinstance(quant_config, Fp8Config)
+        and quant_config.use_mxfp8
+        and quant_config.is_checkpoint_fp8_serialized
+    )
+    if not (is_modelopt_mixed or is_serialized_mxfp8):
         return quant_config
     destinations = {}
     for destination, source in layout.alias_pairs:
@@ -123,6 +130,9 @@ def expand_glm_loop_quantization(quant_config, layout: GlmLoopLayout):
 
     def expanded(entries):
         for name, value in entries:
+            name = name.rstrip(".")
+            if name.startswith(("layers.", "language_model.layers.")):
+                name = f"model.{name}"
             whole_layer = _WHOLE_LAYER_RE.match(normalize_glm_loop_weight_name(name))
             if whole_layer is not None:
                 physical = int(whole_layer.group(1))
@@ -140,6 +150,11 @@ def expand_glm_loop_quantization(quant_config, layout: GlmLoopLayout):
                     yield f"model.layers.{destination}.{match.group(2)}", value
 
     quant_config = copy.copy(quant_config)
+    if is_serialized_mxfp8:
+        quant_config.ignored_layers = list(
+            dict(expanded((name, None) for name in quant_config.ignored_layers))
+        )
+        return quant_config
     quant_config.quantized_layers = dict(
         expanded(quant_config.quantized_layers.items())
     )
