@@ -26,6 +26,7 @@ from typing import Iterable, Tuple
 import torch
 
 from sglang.srt.configs.glm_loop import resolve_glm_loop_layout
+from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.attention.dsa.dsa_loop import PaddedQueryBuffer
 from sglang.srt.layers.layer_boundary import layer_stack
 from sglang.srt.layers.layer_boundary.fusions.custom_all_reduce_fusion import (
@@ -63,7 +64,8 @@ class GlmLoopForConditionalGenerationNextN(Glm5NextForConditionalGenerationNextN
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         serve_block_fp8_experts_as_mxfp8(quant_config)
         super().__init__(config, quant_config=quant_config, prefix=prefix)
-        self.is_mrope_enabled = "mrope_section" in (self.config.rope_scaling or {})
+        _, rope_scaling = get_rope_config(self.config)
+        self.is_mrope_enabled = "mrope_section" in (rope_scaling or {})
         # Like every target slot, the draft never takes the batch-level dense MHA
         # one-shot, which runs a short prefill on other kernels than decode does.
         attn = self.model.decoder.self_attn
@@ -109,7 +111,7 @@ class GlmLoopForConditionalGenerationNextN(Glm5NextForConditionalGenerationNextN
         forward_batch,
         pp_proxy_tensors=None,
     ) -> torch.Tensor:
-        if self.is_mrope_enabled:
+        if self.is_mrope_enabled and forward_batch.mrope_positions is not None:
             # The draft rotates the same axes as the target it verifies for.
             positions = forward_batch.mrope_positions
         try:
