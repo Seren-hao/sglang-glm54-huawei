@@ -680,9 +680,12 @@ def _expand_quantization_exclusions(quant_config: dict, layout: GlmLoopLayout) -
     built are effective slots under SGLang's own prefixes. A physical loop
     layer's exclusion applies to each of its aliases.
     """
-    if quant_config.get("quantized_layers"):
-        # A ModelOpt per-layer map may also arrive from hf_quant_config.json, which
-        # bypasses this config; expand_glm_loop_quantization expands both, once.
+    if (
+        quant_config.get("quantized_layers")
+        or quant_config.get("quant_method") == "modelslim"
+    ):
+        # The loader resolves each per-layer description and its exclusions
+        # together, including when they arrive in a separate JSON file.
         return quant_config
     quant_config = copy.deepcopy(quant_config)
     for field in ("ignored_layers", "modules_to_not_convert", "ignore"):

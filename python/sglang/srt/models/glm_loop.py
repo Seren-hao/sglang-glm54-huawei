@@ -25,6 +25,7 @@ from __future__ import annotations
 import copy
 import logging
 import re
+from contextlib import contextmanager, nullcontext
 from typing import Iterable, Iterator, List, Optional, Tuple, Union
 
 import torch
@@ -50,6 +51,7 @@ from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.linear import LinearBase
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8 import Fp8Config
+from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecisionConfig
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.models.glm5_next import (
@@ -117,12 +119,13 @@ _WHOLE_LAYER_RE = re.compile(r"^model\.layers\.(\d+)$")
 
 def expand_glm_loop_quantization(quant_config, layout: GlmLoopLayout):
     is_modelopt_mixed = isinstance(quant_config, ModelOptMixedPrecisionConfig)
+    is_modelslim = isinstance(quant_config, ModelSlimConfig)
     is_serialized_mxfp8 = (
         isinstance(quant_config, Fp8Config)
         and quant_config.use_mxfp8
         and quant_config.is_checkpoint_fp8_serialized
     )
-    if not (is_modelopt_mixed or is_serialized_mxfp8):
+    if not (is_modelopt_mixed or is_serialized_mxfp8 or is_modelslim):
         return quant_config
     destinations = {}
     for destination, source in layout.alias_pairs:
@@ -130,15 +133,22 @@ def expand_glm_loop_quantization(quant_config, layout: GlmLoopLayout):
 
     def expanded(entries):
         for name, value in entries:
+            original_name = name
             name = name.rstrip(".")
             if name.startswith(("layers.", "language_model.layers.")):
                 name = f"model.{name}"
-            whole_layer = _WHOLE_LAYER_RE.match(normalize_glm_loop_weight_name(name))
+            normalized_name = normalize_glm_loop_weight_name(name)
+            whole_layer = _WHOLE_LAYER_RE.match(normalized_name)
             if whole_layer is not None:
                 physical = int(whole_layer.group(1))
                 for slot, source in enumerate(layout.effective_to_physical):
                     if source == physical:
                         yield f"model.layers.{slot}", value
+                continue
+            if is_modelslim and LAYER_NAME_RE.match(normalized_name) is None:
+                # Vision aliases and global settings are already resolved by
+                # ModelSlim and its checkpoint name mapper.
+                yield original_name, value
                 continue
             name = remap_glm_loop_weight_name(name, layout)
             if name is None:
@@ -150,6 +160,19 @@ def expand_glm_loop_quantization(quant_config, layout: GlmLoopLayout):
                     yield f"model.layers.{destination}.{match.group(2)}", value
 
     quant_config = copy.copy(quant_config)
+    if is_modelslim:
+        description = {}
+        for name, value in expanded(quant_config.quant_description.items()):
+            if name in description and description[name] != value:
+                raise ValueError(f"Conflicting ModelSlim descriptions for {name}")
+            description[name] = value
+        quant_config.quant_description = description
+        quant_config.ignore = list(
+            dict(expanded((name, None) for name in quant_config.ignore))
+        )
+        if "ignore" in quant_config.quant_description:
+            quant_config.quant_description["ignore"] = quant_config.ignore
+        return quant_config
     if is_serialized_mxfp8:
         quant_config.ignored_layers = list(
             dict(expanded((name, None) for name in quant_config.ignored_layers))
@@ -574,6 +597,24 @@ class GlmLoopSharedSlots:
                         dict(vars(src)),
                         dict(vars(src.quant_method)),
                     )
+
+    @contextmanager
+    def release_alias_parameters(self):
+        """Let the loader free an owner's old weights as soon as it repacks them."""
+        pairs = []
+        try:
+            for dst_slot, src_slot in self._alias_pairs:
+                src_layer, dst_layer = self._layers[src_slot], self._layers[dst_slot]
+                for name, dst in dst_layer.named_modules():
+                    if getattr(dst, "quant_method", None) is None or not dst._parameters:
+                        continue
+                    src = src_layer.get_submodule(name) if name else src_layer
+                    pairs.append((dst, src))
+                    dst._parameters = {}
+            yield
+        finally:
+            for dst, src in pairs:
+                dst._parameters = src._parameters.copy()
 
     def rebind(self) -> None:
         if self._source_states is None:
@@ -1068,6 +1109,11 @@ class GlmLoopForConditionalGeneration(Glm5NextForConditionalGeneration):
         self._mla_weight_names = weight_names
         super().post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
 
+    def shared_weight_postprocess_context(self):
+        if isinstance(self.quant_config, ModelSlimConfig) and self.model is not None:
+            return self.model.shared_slots.release_alias_parameters()
+        return nullcontext()
+
     def rebind_shared_parameters(self) -> None:
         """Re-point the later cycles after the loader's quantization postprocess.
 
@@ -1080,7 +1126,11 @@ class GlmLoopForConditionalGeneration(Glm5NextForConditionalGeneration):
         # An encoder-only server builds the vision tower alone.
         if self.model is None:
             return
-        if self.quant_config is not None:
+        # ModelSlim's offline repack preserves the weight values. Keep the MLA
+        # tensors derived from the checkpoint layout before the repack.
+        if self.quant_config is not None and not isinstance(
+            self.quant_config, ModelSlimConfig
+        ):
             super().post_load_weights(
                 is_nextn=False, weight_names=self._mla_weight_names
             )

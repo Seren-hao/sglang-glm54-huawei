@@ -24,7 +24,7 @@ import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -1280,14 +1280,12 @@ class DefaultModelLoader(BaseModelLoader):
     def postprocess_weights(model, target_device):
         if QuantizedRLModelLoader.is_reload_scenario(model):
             return
-        for module, quant_method in _modules_with_quant_method(model):
-            # When quant methods need to process weights after loading
-            # (for repacking, quantizing, etc), they expect parameters
-            # to be on the global target device. This scope is for the
-            # case where cpu offloading is used, where we will move the
-            # parameters onto device for processing and back off after.
-            with device_loading_context(module, target_device):
-                quant_method.process_weights_after_loading(module)
+        weight_context = getattr(model, "shared_weight_postprocess_context", nullcontext)
+        with weight_context():
+            for module, quant_method in _modules_with_quant_method(model):
+                # Repack on the target device even when parameters are offloaded.
+                with device_loading_context(module, target_device):
+                    quant_method.process_weights_after_loading(module)
         finalize_gfx115_weight_padding(model)
         # A model whose modules share one set of Parameters re-points the
         # sharers here: the postprocess above may have replaced the owner's

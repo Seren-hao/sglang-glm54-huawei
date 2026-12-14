@@ -309,11 +309,14 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
         )
 
     def _checkpoint_scale(
-        self, weight: torch.Tensor, scale: torch.Tensor
+        self,
+        weight: torch.Tensor,
+        scale: torch.Tensor,
+        scale_name: str = "weight_scale_inv",
     ) -> torch.Tensor:
         rows, cols = weight.shape
         expected = (rows, (cols + MXFP8_BLOCK_SIZE - 1) // MXFP8_BLOCK_SIZE)
-        name = f"{self.prefix}.weight_scale_inv"
+        name = f"{self.prefix}.{scale_name}"
         if scale.shape != expected:
             raise ValueError(
                 f"Invalid MXFP8 scale shape for {name}: "
@@ -326,7 +329,13 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
         self, layer: torch.nn.Module, out_dtype: torch.dtype
     ) -> torch.Tensor:
         weight = layer.weight.data
-        scale = layer.weight_scale_inv.data
+        # ModelSlim uses weight_scale before packing and weight_scale_inv after.
+        scale_name = (
+            "weight_scale"
+            if not self.is_serialized and hasattr(layer, "weight_scale")
+            else "weight_scale_inv"
+        )
+        scale = getattr(layer, scale_name).data
         if scale.ndim == 3:
             # MLA post-load may also run after the linear's NPU layout transform.
             # Recover checkpoint-layout views without changing the parameters.
@@ -335,13 +344,13 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
             expected = ((groups + 1) // 2, rows, 2)
             if scale.shape != expected:
                 raise ValueError(
-                    f"Invalid MXFP8 scale shape for {self.prefix}.weight_scale_inv: "
+                    f"Invalid MXFP8 scale shape for {self.prefix}.{scale_name}: "
                     f"expected {expected}, got {tuple(scale.shape)}."
                 )
             weight = weight.transpose(0, 1)
             scale = scale.transpose(0, 1).flatten(1)[:, :groups]
         return dequantize_mxfp8_checkpoint_weight(
-            weight, self._checkpoint_scale(weight, scale), out_dtype
+            weight, self._checkpoint_scale(weight, scale, scale_name), out_dtype
         )
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:

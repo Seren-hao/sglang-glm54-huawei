@@ -770,6 +770,9 @@ class DeepseekV2WeightLoaderMixin:
             from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
                 NPUMXFP8LinearMethod,
             )
+            from sglang.srt.layers.quantization.modelslim.schemes import (
+                ModelSlimMXFP8Scheme,
+            )
 
         if is_nextn:
             layer_ids = [self.config.num_hidden_layers]
@@ -796,14 +799,17 @@ class DeepseekV2WeightLoaderMixin:
 
             kv_b_proj = self_attn.kv_b_proj
             method = getattr(kv_b_proj, "quant_method", None)
-            if (
-                _is_npu
-                and isinstance(method, NPUMXFP8LinearMethod)
-                and method.is_serialized
-            ):
+            mxfp8_method = None
+            if _is_npu:
+                scheme = getattr(kv_b_proj, "scheme", None)
+                if isinstance(method, NPUMXFP8LinearMethod) and method.is_serialized:
+                    mxfp8_method = method
+                elif isinstance(scheme, ModelSlimMXFP8Scheme):
+                    mxfp8_method = scheme.kernel
+            if mxfp8_method is not None:
                 # MLA consumes dense BMM weights, including when the linear
                 # has already been laid out for MXFP8 matmul.
-                w = method.dequantize_checkpoint_weight(kv_b_proj, torch.bfloat16)
+                w = mxfp8_method.dequantize_checkpoint_weight(kv_b_proj, torch.bfloat16)
             elif hasattr(kv_b_proj, "qweight"):
                 # awq compatible, dequantize the weight if supported
                 awq_dequantize_f = awq_dequantize_func()
@@ -1002,7 +1008,8 @@ class DeepseekV2WeightLoaderMixin:
                     w_vc = w_vc.contiguous()
                 self_attn.w_vc = bind_or_assign(self_attn.w_vc, w_vc)
                 if (
-                    hasattr(self_attn.kv_b_proj, "weight_scale")
+                    mxfp8_method is None
+                    and hasattr(self_attn.kv_b_proj, "weight_scale")
                     and self_attn.w_scale is None
                 ):
                     self_attn.w_scale = bind_or_assign(
