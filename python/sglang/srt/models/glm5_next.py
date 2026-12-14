@@ -2128,7 +2128,9 @@ class Glm5NextForConditionalGeneration(nn.Module):
     ) -> None:
         super().__init__()
         self.moe_a2a_backend = get_moe_a2a_backend()
-        vision_utils.update_vit_attn_dummy_heads_config(config)
+        language_model_only = getattr(config, "language_model_only", False)
+        if not language_model_only:
+            vision_utils.update_vit_attn_dummy_heads_config(config)
         self.mm_config = config
         text_config = config.text_config
         self.encoder_only = bool(getattr(config, "encoder_only", False))
@@ -2141,7 +2143,10 @@ class Glm5NextForConditionalGeneration(nn.Module):
 
         self.pp_group = get_parallel().pp_group
         # Images are embedded on the first pipeline stage only.
-        self.builds_visual = not self.language_only and self.pp_group.is_first_rank
+        self.builds_visual = (
+            not (self.language_only or language_model_only)
+            and self.pp_group.is_first_rank
+        )
         self.config = text_config
         self.quant_config = quant_config
         self.use_dsa = is_deepseek_dsa(text_config)
@@ -2201,8 +2206,10 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 prefix=add_prefix("visual", prefix),
                 use_data_parallel=self.use_data_parallel,
             )
-        self.is_mrope_enabled = not self.encoder_only and "mrope_section" in (
-            self.config.rope_scaling or {}
+        self.is_mrope_enabled = (
+            not self.encoder_only
+            and not language_model_only
+            and "mrope_section" in (self.config.rope_scaling or {})
         )
 
     def get_input_embeddings(self) -> nn.Embedding:

@@ -524,21 +524,20 @@ class MRotaryEmbedding(RotaryEmbedding):
         self._match_cos_sin_cache_dtype(query)
         if positions.ndim == 2 and self.mrope_section:
             return self.forward_triton(positions, query, key)
-        # 1-D text: the fused CANN op; an all-zero section means plain RoPE.
-        if query.shape[1] > 4096:
+        # The fused text RoPE op takes token rows with flattened heads.
+        query_shape, key_shape = query.shape, key.shape
+        if query_shape[1:].numel() > 4096:
             return self.forward_native(positions, query, key, fused_set_kv_buffer_arg)
-        rotary_mode = "half" if self.is_neox_style else "interleave"
-        mrope_section = [0, 0, 0]
         query_out, key_out = npu_rope_ops.mrope(
             positions,
-            query,
-            key,
+            query.reshape(query_shape[0], -1),
+            key.reshape(key_shape[0], -1),
             self.cos_sin_cache,
             self.head_size,
-            mrope_section=mrope_section,
-            rotary_mode=rotary_mode,
+            mrope_section=[0, 0, 0],
+            rotary_mode="half" if self.is_neox_style else "interleave",
         )
-        return query_out, key_out
+        return query_out.reshape(query_shape), key_out.reshape(key_shape)
 
     def forward_xpu(
         self,
