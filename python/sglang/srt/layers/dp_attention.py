@@ -803,7 +803,7 @@ def _dp_gather_via_all_gather(
     if (
         envs.SGLANG_OPT_ZERO_DP_PAD_MOE.get()
         and not _is_hip
-        and local_tokens.is_cuda
+        and local_tokens.device.type == "cuda"
         and local_tokens.ndim == 2
         and local_tokens.dtype in (torch.bfloat16, torch.float16, torch.float32)
         and forward_batch.num_token_non_padded is not None
@@ -815,7 +815,7 @@ def _dp_gather_via_all_gather(
     if (
         not use_world
         and not _is_hip
-        and local_tokens.is_cuda
+        and local_tokens.device.type == "cuda"
         and envs.SGLANG_OPT_DP_COLLECTIVES.get()
     ):
         group = get_parallel().tp_group
@@ -828,7 +828,7 @@ def _dp_gather_via_all_gather(
         if (
             group.world_size == 8
             and isinstance(comm, CustomAllReduceV2)
-            and local_tokens.is_cuda
+            and local_tokens.device.type == "cuda"
             and local_tokens.device == global_tokens.device
             and local_tokens.ndim == global_tokens.ndim == 2
             and local_tokens.shape[1] == global_tokens.shape[1] == 6144

@@ -65,7 +65,10 @@ class GlmLoopForConditionalGenerationNextN(Glm5NextForConditionalGenerationNextN
         serve_block_fp8_experts_as_mxfp8(quant_config)
         super().__init__(config, quant_config=quant_config, prefix=prefix)
         _, rope_scaling = get_rope_config(self.config)
-        self.is_mrope_enabled = "mrope_section" in (rope_scaling or {})
+        self.is_mrope_enabled = (
+            not getattr(config, "language_model_only", False)
+            and "mrope_section" in (rope_scaling or {})
+        )
         # Like every target slot, the draft never takes the batch-level dense MHA
         # one-shot, which runs a short prefill on other kernels than decode does.
         attn = self.model.decoder.self_attn
@@ -103,6 +106,18 @@ class GlmLoopForConditionalGenerationNextN(Glm5NextForConditionalGenerationNextN
                 [decoder], self.model.shared_head.norm
             )
 
+    def _resolve_positions(self, positions, forward_batch):
+        if self.is_mrope_enabled and forward_batch.mrope_positions is not None:
+            return forward_batch.mrope_positions
+        return positions
+
+    def prepare_cp_inputs(self, forward_batch, **kwargs):
+        input_embeds, positions, model_kwargs = super().prepare_cp_inputs(
+            forward_batch, **kwargs
+        )
+        positions = self._resolve_positions(positions, forward_batch)
+        return input_embeds, positions, model_kwargs
+
     @torch.no_grad()
     def forward(
         self,
@@ -111,9 +126,7 @@ class GlmLoopForConditionalGenerationNextN(Glm5NextForConditionalGenerationNextN
         forward_batch,
         pp_proxy_tensors=None,
     ) -> torch.Tensor:
-        if self.is_mrope_enabled and forward_batch.mrope_positions is not None:
-            # The draft rotates the same axes as the target it verifies for.
-            positions = forward_batch.mrope_positions
+        positions = self._resolve_positions(positions, forward_batch)
         try:
             return super().forward(
                 input_ids, positions, forward_batch, pp_proxy_tensors

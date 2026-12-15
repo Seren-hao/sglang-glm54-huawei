@@ -682,10 +682,11 @@ def _expand_quantization_exclusions(quant_config: dict, layout: GlmLoopLayout) -
     """
     if (
         quant_config.get("quantized_layers")
-        or quant_config.get("quant_method") == "modelslim"
+        or quant_config.get("quant_method") in ("modelslim", "mxfp8")
+        or quant_config.get("quant_algo") == "MXFP8"
     ):
-        # The loader resolves each per-layer description and its exclusions
-        # together, including when they arrive in a separate JSON file.
+        # Model construction maps these checkpoint names to effective slots
+        # after parsing the quantization config, for both inline and sidecar data.
         return quant_config
     quant_config = copy.deepcopy(quant_config)
     for field in ("ignored_layers", "modules_to_not_convert", "ignore"):
