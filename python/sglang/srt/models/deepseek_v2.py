@@ -699,6 +699,10 @@ class MoEGate(nn.Module):
         self.cublas_fp32_logits = _is_cuda and getattr(
             config, "router_logits_cublas_fp32", False
         )
+        self.npu_fp32_logits = (
+            _is_npu
+            and getattr(config, "moe_router_dtype", None) in ("float32", "fp32")
+        )
 
     def forward(
         self,
@@ -733,10 +737,13 @@ class MoEGate(nn.Module):
             )
         elif _use_aiter:
             logits = aiter_dsv3_router_gemm(hidden_states, self.weight)
+        elif self.npu_fp32_logits:
+            # Keep BF16/FP16 operands and write FP32 logits for Top-K.
+            logits = torch.mm(hidden_states, self.weight.t(), out_dtype=torch.float32)
         elif not _is_cuda:
             logits = F.linear(hidden_states, self.weight, None)
         else:
-            # cuBLAS bf16 x bf16 -> fp32 GEMM (torch.mm's out_dtype kwarg is CUDA-only)
+            # cuBLAS BF16 x BF16 -> FP32 GEMM.
             from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
 
             logits = linear_bf16_fp32(hidden_states, self.weight)
