@@ -64,7 +64,7 @@ from sglang.srt.layers.layer_boundary.residual import ResidualUpdate
 from sglang.srt.layers.layer_boundary.residual.add_norm import PLAIN_ADD
 from sglang.srt.layers.moe.utils import sum_post_experts_output
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
 
 
 def tp_reduce_scatter(
@@ -151,6 +151,11 @@ def attn_tp_reduce_scatter(
     local_hidden_states = hidden_states.tensor_split(parallel.attn_tp_size)[
         parallel.attn_tp_rank
     ]
+    if (
+        get_forward().separate_attn_tp_rs_output
+        and hidden_states.dtype == torch.bfloat16
+    ):
+        local_hidden_states = torch.empty_like(local_hidden_states)
     attn_tp_reduce_scatter_tensor(local_hidden_states, hidden_states)
     return local_hidden_states
 

@@ -1149,6 +1149,23 @@ class Glm5NextDecoderLayer(nn.Module):
             config, layer_id, is_nextn=is_nextn
         )
 
+        self._separate_attn_tp_rs_output = (
+            is_npu()
+            and getattr(config, "model_type", None) == "glm_loop_text"
+            and self.is_layer_sparse
+            and moe_quant_config_override is None
+            and get_parallel().moe_ep_size > 1
+            and (
+                quant_config is None
+                or (
+                    quant_config.get_name() == "fp8"
+                    and getattr(quant_config, "is_checkpoint_fp8_serialized", False)
+                    and getattr(quant_config, "weight_block_size", None) == [128, 128]
+                )
+            )
+            and get_moe_a2a_backend().is_ascend_ops()
+        )
+
         if self.is_layer_sparse:
             self.mlp = Glm5NextMoE(
                 config=config,
@@ -1478,35 +1495,41 @@ class Glm5NextDecoderLayer(nn.Module):
             get_attn_tp_context().clear_attn_inputs()
 
             hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-            if (
-                not sp_active
-                and isinstance(self.mlp, Glm5NextMoE)
-                and get_parallel().attn_cp_size > 1
-            ):
-                from sglang.srt.layers.layer_boundary.prepare import (
-                    attn_cp_gather_override,
-                )
+            rs_scope = (
+                get_forward().scoped(separate_attn_tp_rs_output=True)
+                if self._separate_attn_tp_rs_output
+                else nullcontext()
+            )
+            with rs_scope:
+                if (
+                    not sp_active
+                    and isinstance(self.mlp, Glm5NextMoE)
+                    and get_parallel().attn_cp_size > 1
+                ):
+                    from sglang.srt.layers.layer_boundary.prepare import (
+                        attn_cp_gather_override,
+                    )
 
-                with attn_cp_gather_override(
-                    forward_batch, self.mlp.cp_pre_gather_mxfp8
+                    with attn_cp_gather_override(
+                        forward_batch, self.mlp.cp_pre_gather_mxfp8
+                    ):
+                        hidden_states = self.ffn_boundary.prepare(
+                            hidden_states, forward_batch
+                        )
+                elif (
+                    not sp_active
+                    and self.is_layer_sparse
+                    and not self.config.mhc
+                    and not torch.compiler.is_compiling()
+                    and self.mlp.supports_mxfp8_dp_gather
                 ):
                     hidden_states = self.ffn_boundary.prepare(
-                        hidden_states, forward_batch
+                        hidden_states,
+                        forward_batch,
+                        dp_operand_gather=self.mlp.gather_prefill_operand,
                     )
-            elif (
-                not sp_active
-                and self.is_layer_sparse
-                and not self.config.mhc
-                and not torch.compiler.is_compiling()
-                and self.mlp.supports_mxfp8_dp_gather
-            ):
-                hidden_states = self.ffn_boundary.prepare(
-                    hidden_states,
-                    forward_batch,
-                    dp_operand_gather=self.mlp.gather_prefill_operand,
-                )
-            else:
-                hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+                else:
+                    hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
 
         if isinstance(hidden_states, GatheredMxfp8MoEInput):
             with self.ffn_boundary.exit(forward_batch) as ffn_exit:
