@@ -228,9 +228,10 @@ def _sdpa_into(q, k, v, out, *, scale):
     out.copy_(F.scaled_dot_product_attention(q, k, v, scale=scale).transpose(1, 2))
 
 
-def update_vit_attn_dummy_heads_config(config):
-    """Update HF config to ensure vision attention num_attention_heads is divisible by tp_size"""
-    tp_size = get_parallel().attn_tp_size
+def update_vit_attn_dummy_heads_config(config, use_data_parallel: bool = False):
+    """Pad vision heads for the encoder's actual attention TP width."""
+    # A DP encoder is replicated, even when language attention uses TP.
+    tp_size = 1 if use_data_parallel else get_parallel().attn_tp_size
     num_heads = getattr(
         config.vision_config,
         "num_heads",

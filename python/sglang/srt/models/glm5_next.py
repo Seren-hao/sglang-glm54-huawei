@@ -2153,7 +2153,9 @@ class Glm5NextForConditionalGeneration(nn.Module):
         self.moe_a2a_backend = get_moe_a2a_backend()
         language_model_only = getattr(config, "language_model_only", False)
         if not language_model_only:
-            vision_utils.update_vit_attn_dummy_heads_config(config)
+            vision_utils.update_vit_attn_dummy_heads_config(
+                config, use_data_parallel=get_mm().mm_enable_dp_encoder
+            )
         self.mm_config = config
         text_config = config.text_config
         self.encoder_only = bool(getattr(config, "encoder_only", False))
