@@ -600,6 +600,7 @@ async fn pump_applies_load_to_engine_load_table() {
             num_tokens: 0,
             max_total_num_tokens: 0,
             native_cache: None,
+            telemetry: None,
         },
     })
     .await
@@ -923,6 +924,7 @@ async fn remove_worker_clears_engine_load() {
             num_tokens: 0,
             max_total_num_tokens: 0,
             native_cache: None,
+            telemetry: None,
         },
         now,
     );

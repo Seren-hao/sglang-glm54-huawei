@@ -444,7 +444,7 @@ def _uses_dp_add_norm_fusion() -> bool:
     return _is_cuda and is_dp_attention_enabled()
 
 
-@torch.compile
+@torch.compile(disable=is_npu())
 def swiglu_clamped(y: torch.Tensor, limit: Optional[float]):
     gate, up = torch.chunk(y, 2, dim=-1)
     if limit is not None:
