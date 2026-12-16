@@ -294,6 +294,13 @@ def _alias_bootstrap_port_to_api_port(server_args: ServerArgs) -> None:
             cfg.disaggregation_bootstrap_port,
         )
         return
+    # The embedded registry computes readiness and routes using the first
+    # registered TP width for every stage.
+    if len(set(cfg.pp_stage_tp_sizes or ())) > 1:
+        raise ValueError(
+            "The Rust bootstrap registry requires equal pipeline stage widths. "
+            "Set SGLANG_RUST_SERVER=0 for unequal-width PD prefill."
+        )
     default_port = next(
         f.default
         for f in record_fields(type(server_args))

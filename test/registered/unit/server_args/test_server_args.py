@@ -4339,6 +4339,14 @@ class TestUnequalPipelineStages(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "PD prefill"):
             self._args(disaggregation_mode="decode").check_server_args()
 
+    def test_pd_prefill_rejects_uniform_only_rust_registry(self):
+        # The dummy model skips the PD resolution hook during construction.
+        with (
+            envs.SGLANG_RUST_SERVER.override(True),
+            self.assertRaisesRegex(ValueError, "Rust bootstrap registry"),
+        ):
+            handle_pd_disaggregation(self._args(disaggregation_mode="prefill"))
+
     def test_pd_prefill_rejects_draft_probs_verification(self):
         """PP does not relay draft_probs, so verification that reads them fails."""
         for flag in (

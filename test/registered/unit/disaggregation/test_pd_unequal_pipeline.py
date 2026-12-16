@@ -135,6 +135,8 @@ class TestUnequalStageBootstrap(CustomTestCase):
         status, payload = route(server)
         self.assertEqual(status, 200)
         self.assertNotIn("stage_attn_tp_sizes", payload)
+        self.assertNotIn("target_tp_rank_by_pp", payload)
+        self.assertNotIn("target_tp_ranks_by_pp", payload)
 
     def test_decode_without_stage_mapping_is_refused(self):
         """A decode that predates per-stage widths drops the field and maps every
@@ -185,6 +187,24 @@ class TestUnequalStageBootstrap(CustomTestCase):
                 )
         self.assertEqual(server._registered_count, 1)
 
+    def test_invalid_port_does_not_pin_the_stage_width(self):
+        server = bootstrap_server()
+        self.assertEqual(
+            register(
+                server,
+                pp_rank=1,
+                attn_tp_size=2,
+                attn_tp_rank=0,
+                prefill_http_port="bad",
+            ),
+            400,
+        )
+        self.assertEqual(server.stage_attn_tp_sizes, {})
+        self.assertEqual(server._registered_count, 0)
+        self.assertEqual(
+            register(server, pp_rank=1, attn_tp_size=4, attn_tp_rank=0), 200
+        )
+
     def test_rejected_registration_leaves_state_unchanged(self):
         """A registration rejected for its stage width must not store its
         speculative layout, which would then fail the stage's valid ranks."""
@@ -223,6 +243,27 @@ class TestUnequalStageBootstrap(CustomTestCase):
 
 
 class TestStageRankMapping(CustomTestCase):
+    def test_tp2_decode_selects_different_senders_on_the_wider_stage(self):
+        """Decode rank 1 reads TP1 on the outer stages and TP2 on the loop."""
+        server = bootstrap_server()
+        for pp_rank, width in ((1, 4), (0, 2), (2, 2)):
+            for tp_rank in range(width):
+                register(
+                    server, pp_rank=pp_rank, attn_tp_size=width, attn_tp_rank=tp_rank
+                )
+        status, payload = route(server)
+        response = MagicMock(status_code=status)
+        response.json.return_value = payload
+        manager = decode_manager(attn_tp_size=2, engine_rank=1)
+        with patch(
+            "sglang.srt.disaggregation.common.conn.requests.get", return_value=response
+        ):
+            self.assertTrue(manager.try_ensure_parallel_info("prefill:8998"))
+        info = manager.prefill_info_table["prefill:8998"]
+        self.assertEqual(info.target_tp_rank_by_pp, {0: 1, 1: 2, 2: 1})
+        self.assertEqual(info.target_tp_ranks_by_pp, {0: [1], 1: [2, 3], 2: [1]})
+        self.assertEqual(info.required_prefill_response_num, 3)
+
     def test_dep8_decode_rank_pulls_one_sender_per_stage(self):
         for engine_rank in range(8):
             with self.subTest(engine_rank=engine_rank):
@@ -299,6 +340,8 @@ class TestStageRankMapping(CustomTestCase):
         pp_size 0 would map no stage, and int() would truncate 2.9 to 2."""
         for widths, pp_size in (
             ([], 0),
+            ([2, 4, 2], 3.5),
+            ([2], True),
             ([2.9, 4, 2], 3),
             ([2, 4, 2], 2),
             ([0, 4, 2], 3),
@@ -315,16 +358,26 @@ class TestStageRankMapping(CustomTestCase):
         """Discovery returns False for a prefill whose stages this decode cannot
         map, instead of raising out of the scheduling pass shared by every
         prefill."""
-        for decode_tp, widths, pp_size in ((4, [2, 4, 2], 3), (1, [], 0)):
-            with self.subTest(decode_tp=decode_tp, widths=widths):
+        mismatched_wires = [[["dsa", None]], None, None]
+        for decode_tp, widths, pp_size, wires in (
+            (4, [2, 4, 2], 3, None),
+            (1, [], 0, None),
+            (1, [2, 4, 2], 3.5, None),
+            (1, [2, 4, 2], 1, mismatched_wires),
+            (1, [2, 4, 2], 3, mismatched_wires),
+        ):
+            with self.subTest(decode_tp=decode_tp, widths=widths, pp_size=pp_size):
                 payload = dataclasses.asdict(
-                    prefill_info(
-                        attn_tp_size=2, pp_size=pp_size, stage_attn_tp_sizes=widths
-                    )
+                    prefill_info(attn_tp_size=2, stage_attn_tp_sizes=widths)
                 )
+                payload["pp_size"] = pp_size
+                # A state mismatch must also stay local to this peer, whether
+                # or not it advertises the right number of stages.
+                payload["state_wires"] = wires
                 response = MagicMock(status_code=200)
                 response.json.return_value = payload
                 manager = decode_manager(attn_tp_size=decode_tp)
+                manager.kv_args.state_types = []
                 with patch(
                     "sglang.srt.disaggregation.common.conn.requests.get",
                     return_value=response,

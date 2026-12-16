@@ -225,7 +225,10 @@ class PrefillServerInfo:
         self.attn_tp_size = int(self.attn_tp_size)
         self.attn_cp_size = int(self.attn_cp_size)
         self.dp_size = int(self.dp_size)
-        self.pp_size = int(self.pp_size)
+        if self.stage_attn_tp_sizes is None:
+            # Legacy peers may send numeric strings. Stage-aware peers must
+            # report an integer count, checked before reading per-stage state.
+            self.pp_size = int(self.pp_size)
         self.page_size = int(self.page_size) if self.page_size is not None else None
         self.kv_cache_dtype = (
             str(self.kv_cache_dtype) if self.kv_cache_dtype is not None else None
@@ -1981,6 +1984,22 @@ class CommonKVManager(BaseKVManager):
             return False
         info.header_ver, info.transport_ver = versions
 
+        if info.stage_attn_tp_sizes is not None:
+            try:
+                # Validate the stage count before using it to index state wires.
+                self._resolve_stage_rank_mapping(info)
+                self._check_prefill_compatibility(info)
+            except RuntimeError as e:
+                logger.error(f"Prefill server {bootstrap_addr}: {e}")
+                return False
+        else:
+            self._check_prefill_compatibility(info)
+            self._resolve_rank_mapping(info)
+        self.prefill_info_table[bootstrap_addr] = info
+        logger.debug(f"Prefill parallel info for [{bootstrap_addr}]: {info}")
+        return True
+
+    def _check_prefill_compatibility(self, info: PrefillServerInfo) -> None:
         if info.page_size is not None and info.page_size != self.kv_args.page_size:
             raise RuntimeError(
                 f"Page size mismatch: prefill server has page_size={info.page_size}, "
@@ -2114,18 +2133,6 @@ class CommonKVManager(BaseKVManager):
                     "--enable-kv-cache-sharding."
                 )
 
-        if info.stage_attn_tp_sizes is not None:
-            try:
-                self._resolve_stage_rank_mapping(info)
-            except RuntimeError as e:
-                logger.error(f"Prefill server {bootstrap_addr}: {e}")
-                return False
-        else:
-            self._resolve_rank_mapping(info)
-        self.prefill_info_table[bootstrap_addr] = info
-        logger.debug(f"Prefill parallel info for [{bootstrap_addr}]: {info}")
-        return True
-
     def _resolve_rank_mapping(self, info: PrefillServerInfo) -> None:
         """Compute TP/CP/PP rank mapping and store on the PrefillServerInfo object.
         Deterministic for a given (bootstrap_addr, decode engine) pair."""
@@ -2249,7 +2256,8 @@ class CommonKVManager(BaseKVManager):
             )
         widths = info.stage_attn_tp_sizes
         if (
-            info.pp_size <= 0
+            type(info.pp_size) is not int
+            or info.pp_size <= 0
             or not isinstance(widths, list)
             or len(widths) != info.pp_size
             or any(type(w) is not int or w <= 0 for w in widths)
@@ -2318,8 +2326,9 @@ class CommonKVManager(BaseKVManager):
 
     def register_to_bootstrap(self):
         """Register prefill server info to bootstrap server via HTTP PUT."""
-        if self.dist_init_addr:
-            # Multi-node case: bootstrap server's host is dist_init_addr
+        # A single-node prefill can use loopback for distributed rendezvous
+        # while binding its bootstrap listener only to the node's IP.
+        if self.dist_init_addr and get_parallel().nnodes > 1:
             host = NetworkAddress.parse(self.dist_init_addr).resolved().host
         else:
             # Single-node case: bootstrap server's host is the same as http server's host
@@ -4093,11 +4102,16 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         system_dp_size = data["system_dp_size"]
         system_dp_rank = data["system_dp_rank"]
         rank_ip = data["rank_ip"]
-        rank_port = int(data["rank_port"])
-        page_size = int(data["page_size"])
+        try:
+            rank_port = int(data["rank_port"])
+            page_size = int(data["page_size"])
+            prefill_http_port = data.get("prefill_http_port")
+            if prefill_http_port is not None:
+                prefill_http_port = int(prefill_http_port)
+        except (TypeError, ValueError, OverflowError):
+            return web.Response(text="Invalid prefill port or page size", status=400)
         kv_cache_dtype = data["kv_cache_dtype"]
         kv_layout = data.get("kv_layout")
-        prefill_http_port = data.get("prefill_http_port")
         dsv41_spec_layout = data.get("dsv41_spec_layout")
         spec_kv_layout = data.get("spec_kv_layout")
         transfer_backend = data.get("transfer_backend")
@@ -4177,7 +4191,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             self.kv_layout = kv_layout
 
         if self.prefill_http_port is None and prefill_http_port is not None:
-            self.prefill_http_port = int(prefill_http_port)
+            self.prefill_http_port = prefill_http_port
 
         if self.follow_bootstrap_room is None:
             load_balance_method = data.get(
@@ -4285,6 +4299,9 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 decode_allocation_policy=self.decode_allocation_policy,
             )
             payload = dataclasses.asdict(info)
+            # The decode computes its own rank selection for each stage.
+            payload.pop("target_tp_rank_by_pp")
+            payload.pop("target_tp_ranks_by_pp")
             if info.dsv41_spec_layout is None:
                 payload.pop("dsv41_spec_layout")
             if info.spec_kv_layout is None:
