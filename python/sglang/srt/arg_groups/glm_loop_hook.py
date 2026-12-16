@@ -3,17 +3,116 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
+from sglang.srt.arg_groups.cuda_graph_hook import (
+    generate_decode_cuda_graph_batch_sizes,
+)
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
     resolving_view,
 )
 from sglang.srt.arg_groups.overrides import declare_resolution
+from sglang.srt.environ import envs
+from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.runtime_context import get_platform
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
 logger = logging.getLogger(__name__)
+
+_GLM_LOOP_EAGLE_ALGOS = frozenset({"EAGLE", "EAGLE3", "NEXTN"})
+_GLM_LOOP_MAX_AUTO_DECODE_CG_BS = 512
+
+
+def apply_glm_loop_defaults(server_args: ServerArgs, hf_config) -> None:
+    """Apply safe GlmLoop-only runtime defaults while preserving explicit overrides."""
+    from sglang.srt.configs.glm_loop import is_glm_loop_config
+
+    if not is_glm_loop_config(hf_config):
+        return
+    cfg = resolving_view(server_args)
+    if cfg.encoder_only:
+        return
+
+    attn_dp_size = max(1, getattr(cfg, "attn_dp_size", 1) or 1)
+    pp_size = max(1, getattr(cfg, "pp_size", 1) or 1)
+
+    spec_algo = (getattr(cfg, "speculative_algorithm", None) or "").upper()
+    if spec_algo in _GLM_LOOP_EAGLE_ALGOS:
+        spec_updates: dict[str, int] = {}
+        topk = getattr(cfg, "speculative_eagle_topk", None)
+        if topk is None:
+            topk = 1
+            spec_updates["speculative_eagle_topk"] = 1
+        if not getattr(cfg, "speculative_adaptive", False):
+            steps = getattr(cfg, "speculative_num_steps", None)
+            draft_tokens = getattr(cfg, "speculative_num_draft_tokens", None)
+            default_steps, default_draft_tokens = (
+                (5, 6)
+                if getattr(cfg, "moe_a2a_backend", None) == "megamoe"
+                and attn_dp_size > 1
+                else (3, 4)
+            )
+            if steps is None and draft_tokens is None:
+                spec_updates["speculative_num_steps"] = default_steps
+                spec_updates["speculative_num_draft_tokens"] = default_draft_tokens
+            elif steps is not None and draft_tokens is None and topk == 1:
+                spec_updates["speculative_num_draft_tokens"] = steps + 1
+            elif (
+                steps is None
+                and draft_tokens is not None
+                and topk == 1
+                and draft_tokens >= 2
+            ):
+                spec_updates["speculative_num_steps"] = draft_tokens - 1
+        if spec_updates:
+            declare_resolution(server_args, "apply_glm_loop_defaults", **spec_updates)
+
+    if (
+        (
+            cfg.disaggregation_mode == "prefill"
+            and cfg.enable_prefill_cp
+            and not getattr(cfg, "pp_stage_tp_sizes", None)
+        )
+        or cfg.disaggregation_mode == "decode"
+    ) and not envs.SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER.is_set():
+        envs.SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER.set(True)
+        logger.info(
+            "Enabling SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER=1 for "
+            "GlmLoopForConditionalGeneration PD (%s).",
+            cfg.disaggregation_mode,
+        )
+
+    max_running_requests = getattr(cfg, "max_running_requests", None)
+    cg_config = getattr(cfg, "cuda_graph_config", None)
+    locked = getattr(server_args, "_cuda_graph_config_locked", set())
+    if (
+        max_running_requests is not None
+        and max_running_requests > 0
+        and getattr(cfg, "device", "cuda") != "cpu"
+        and cfg.disaggregation_mode != "prefill"
+        and cg_config is not None
+        and cg_config.decode.backend != Backend.DISABLED
+        and (Phase.DECODE, "max_bs") not in locked
+        and (Phase.DECODE, "bs") not in locked
+    ):
+        divisor = attn_dp_size * pp_size
+        required_bs = min(
+            (max_running_requests + divisor - 1) // divisor,
+            _GLM_LOOP_MAX_AUTO_DECODE_CG_BS,
+        )
+        current_bs = cg_config.decode.max_bs or 0
+        if current_bs < required_bs:
+            declare_resolution(
+                server_args,
+                "apply_glm_loop_defaults",
+                cuda_graph_config=with_phase(
+                    cg_config,
+                    Phase.DECODE,
+                    max_bs=required_bs,
+                    bs=generate_decode_cuda_graph_batch_sizes(server_args, required_bs),
+                ),
+            )
 
 
 def apply_glm_loop_autotune_skips(server_args: ServerArgs, hf_config) -> None:

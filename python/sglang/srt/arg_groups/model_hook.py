@@ -318,10 +318,12 @@ def handle_model_specific_adjustments(server_args: Any):
     if model_arch == "GlmLoopForConditionalGeneration":
         from sglang.srt.arg_groups.glm_loop_hook import (
             apply_glm_loop_autotune_skips,
+            apply_glm_loop_defaults,
             validate_glm_loop_server_args,
         )
 
         apply_glm_loop_autotune_skips(server_args, hf_config)
+        apply_glm_loop_defaults(server_args, hf_config)
         validate_glm_loop_server_args(server_args, hf_config)
 
     if model_arch in [
