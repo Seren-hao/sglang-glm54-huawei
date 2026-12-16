@@ -408,26 +408,39 @@ def check_server_args(server_args: Any):
                 "unequal-width pipeline stages require TP-only attention and MoE; "
                 f"got dp, attn_dp, attn_cp, dcp, moe_dp, ep = {sizes}"
             )
-        # TODO(yz-wqf): support PD disaggregation: each prefill stage sends its own
-        # KV slice, so the sender and receiver layouts need a per-stage mapping.
-        allow_pp_spec = (
+        # A PD prefill maps each stage to decode as its own TP group; a decode
+        # server would need the reverse mapping, which is not implemented.
+        if cfg.enable_unified_memory or cfg.disaggregation_mode == "decode":
+            raise ValueError(
+                "unequal-width pipeline stages support integrated serving and PD "
+                "prefill with static KV pools"
+            )
+        # PP does not relay draft_probs, which rejection sampling and block
+        # verification need at the verify step.
+        single_layer_eagle = (
             bool(cfg.speculative_algorithm)
             and cfg.speculative_algorithm.upper() == "EAGLE"
             and not cfg.enable_multi_layer_eagle
             and not cfg.speculative_use_rejection_sampling
             and not cfg.speculative_use_block_verification
-            and envs.SGLANG_ENABLE_PP_SPEC.get()
         )
-        if (
-            (cfg.speculative_algorithm and not allow_pp_spec)
-            or cfg.enable_unified_memory
-            or cfg.disaggregation_mode != "null"
-        ):
+        if cfg.disaggregation_mode == "null":
+            # Integrated serving verifies on the PP pipeline itself.
+            if cfg.speculative_algorithm and not (
+                single_layer_eagle and envs.SGLANG_ENABLE_PP_SPEC.get()
+            ):
+                raise ValueError(
+                    "unequal-width pipeline stages support EAGLE speculative "
+                    "decoding only when SGLANG_ENABLE_PP_SPEC=1 without "
+                    "--speculative-use-rejection-sampling or "
+                    "--speculative-use-block-verification"
+                )
+        elif cfg.speculative_algorithm and not single_layer_eagle:
+            # Only single-layer EAGLE has been validated on a PD prefill.
             raise ValueError(
-                "unequal-width pipeline stages currently support integrated serving "
-                "with static KV pools (and EAGLE speculative decoding only when "
-                "SGLANG_ENABLE_PP_SPEC=1 without --speculative-use-rejection-sampling "
-                "or --speculative-use-block-verification)"
+                "unequal-width pipeline stages on a PD prefill support only "
+                "single-layer EAGLE, without --speculative-use-rejection-sampling "
+                "or --speculative-use-block-verification"
             )
         # TODO(yz-wqf): without loop CP, MegaMoE's local rows reach
         # blend_cycle_output with the wrong count (64 vs 256 on 2/4/2).

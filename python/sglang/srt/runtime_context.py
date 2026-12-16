@@ -106,6 +106,11 @@ def stage_first_rank(parallel, stage):
     return sum(widths[:stage]) if widths else stage * parallel.tp_size
 
 
+def has_unequal_pipeline(parallel) -> bool:
+    """Whether the pipeline stages were given their own TP widths."""
+    return bool(_stage_tp_sizes(parallel))
+
+
 def engine_stage_tp_sizes(parallel) -> tuple[int, ...]:
     """Tensor-parallel width of each pipeline stage, in execution order."""
     widths = _stage_tp_sizes(parallel)

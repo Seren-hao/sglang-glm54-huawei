@@ -4325,6 +4325,37 @@ class TestUnequalPipelineStages(CustomTestCase):
         kwargs.update(overrides)
         return ServerArgs(**kwargs)
 
+    def test_pd_prefill_is_accepted_and_decode_rejected(self):
+        """Only the prefill side maps each stage to decode as its own TP group."""
+        eagle = dict(
+            speculative_algorithm="EAGLE",
+            speculative_num_steps=3,
+            speculative_eagle_topk=1,
+            speculative_num_draft_tokens=4,
+        )
+        for spec in ({}, eagle):
+            with self.subTest(spec=bool(spec)):
+                self._args(disaggregation_mode="prefill", **spec).check_server_args()
+        with self.assertRaisesRegex(ValueError, "PD prefill"):
+            self._args(disaggregation_mode="decode").check_server_args()
+
+    def test_pd_prefill_rejects_draft_probs_verification(self):
+        """PP does not relay draft_probs, so verification that reads them fails."""
+        for flag in (
+            "speculative_use_rejection_sampling",
+            "speculative_use_block_verification",
+        ):
+            with self.subTest(flag=flag):
+                with self.assertRaisesRegex(ValueError, "single-layer EAGLE"):
+                    self._args(
+                        disaggregation_mode="prefill",
+                        speculative_algorithm="EAGLE",
+                        speculative_num_steps=3,
+                        speculative_eagle_topk=1,
+                        speculative_num_draft_tokens=4,
+                        **{flag: True},
+                    ).check_server_args()
+
     def test_megamoe_requires_loop_cp(self):
         """Without loop CP, 2/4/2 MegaMoE crashes in blend_cycle_output (64 vs
         256 rows)."""

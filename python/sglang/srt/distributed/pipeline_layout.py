@@ -157,6 +157,26 @@ class UnequalPipelineGroup:
     def recv_object(self, src, tag=0):
         return self.transport.recv_object(self._source(src), tag=tag)
 
+    def consensus_replicas(self):
+        """(this rank's WORLD rank, the later-stage WORLD ranks whose lane maps to
+        this rank on stage 0): who replicates state to a stage-0 rank."""
+        rank = self.layout.offsets[self.rank_in_group] + self.lane
+        peers = [
+            self.layout.offsets[stage] + lane
+            for stage in range(1, self.world_size)
+            for lane in range(self.layout.widths[stage])
+            if self.layout.source(lane, 0) == rank
+        ]
+        return rank, peers
+
+    def broadcast_object(self, obj=None, src=0):
+        """Each rank receives the object of the stage ``src`` rank on its lane.
+
+        A collective over every rank, so all stages must call it together.
+        """
+        gathered = self.transport.all_gather_object(obj)
+        return gathered[self.layout.source(self.lane, src)]
+
     def graph_capture(self, context):
         return self.transport.graph_capture(context)
 

@@ -50,10 +50,12 @@ from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.req_time_stats import set_time_batch
 from sglang.srt.runtime_context import (
+    engine_world_size,
     get_disagg,
     get_exec,
     get_parallel,
     get_spec,
+    has_unequal_pipeline,
     stage_first_rank,
 )
 from sglang.srt.sampling.sampling_observer_pp import (
@@ -506,7 +508,13 @@ class SchedulerPPMixin:
 
         # All stages or none: results hold their checkpoint frees alike, even
         # when stages have different settings or unsupported layouts.
-        votes = [None] * get_parallel().pp_size
+        parallel = get_parallel()
+        # An unequal pipeline's CPU group spans every rank, not one per stage.
+        votes = [None] * (
+            engine_world_size(parallel)
+            if has_unequal_pipeline(parallel)
+            else parallel.pp_size
+        )
         torch.distributed.all_gather_object(
             votes, self._pp_pd_early_send_enabled(), group=self.pp_group.cpu_group
         )
