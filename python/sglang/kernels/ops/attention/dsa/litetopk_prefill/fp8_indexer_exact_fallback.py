@@ -14,10 +14,10 @@ from .topk_candidates import SUPPORTED_TOPK
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
-# Persistent flat FP32 scratch (512 MiB = 128M floats -> 128 slots/batch at 1M keys,
-# up to 16 zero-sync UMMA batches = 2,048 simultaneous flagged rows on Tensor Cores).
+# Persistent flat FP32 scratch (512 MiB = 128M floats -> 256 slots/batch at <=512K keys,
+# 128 at 1M; up to 64 zero-sync UMMA batches cover all <=8,192 rows on Tensor Cores).
 _FB_LOGITS_ELEMS = 128 * 1024 * 1024
-_MAX_FB_SLOTS = 128
+_MAX_FB_SLOTS = 256
 _FAST_TIE_CAP = 1024
 _FB_LOGITS_SCRATCH: dict[int, torch.Tensor] = {}
 _FB_AUX_SCRATCH: dict[
@@ -77,6 +77,15 @@ def _jit_fp8_indexer_exact_fallback_module(num_heads: int, topk: int) -> Module:
     )
 
 
+def compute_eff_slots(rows: int, num_keys: int, max_slots: Optional[int] = None) -> int:
+    """UMMA fallback slots per zero-sync batch fitting the persistent logits scratch."""
+    if rows <= 0 or num_keys <= 0:
+        return 0
+    if max_slots is None:
+        return min(rows, _MAX_FB_SLOTS, max(1, _FB_LOGITS_ELEMS // num_keys))
+    return min(rows, max(0, int(max_slots)))
+
+
 def fp8_indexer_exact_fallback(
     q_fp8: torch.Tensor,
     weights: torch.Tensor,
@@ -97,10 +106,7 @@ def fp8_indexer_exact_fallback(
     topk = out.shape[1]
     if rows == 0 or num_keys == 0:
         return
-    if max_slots is None:
-        eff_slots = min(rows, _MAX_FB_SLOTS, max(1, _FB_LOGITS_ELEMS // num_keys))
-    else:
-        eff_slots = min(rows, max(0, int(max_slots)))
+    eff_slots = compute_eff_slots(rows, num_keys, max_slots=max_slots)
     fb_logits = _fb_logits_scratch(q_fp8.device, max(1, eff_slots * num_keys))
     g_hist12, g_meta, g_counters, g_ids, g_ties = _fb_aux_scratch(
         q_fp8.device, max(1, eff_slots), topk

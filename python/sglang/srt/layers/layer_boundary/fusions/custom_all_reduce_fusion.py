@@ -97,36 +97,47 @@ def _uses_small_m_mxfp8_oproj_push(o_proj: RowParallelLinear, m: int) -> bool:
     return select_mxfp8_small_m_push_config(m, w.shape[0], w.shape[1]) is not None
 
 
-def oproj_push(
+def _oproj_push_with_keepalive(
     o_proj: RowParallelLinear, x: torch.Tensor | Mxfp8SwizzledInput
-) -> torch.Tensor:
-    """``o_proj(x)`` through a push-fused GEMV/GEMM so the output lands directly in
-    the push plane for the FFN-input boundary."""
+) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
+    """Run ``o_proj(x)`` through a push-fused GEMV/GEMM and return ``(out, keep_alive)``.
+
+    Under PDL overlap with a ``PREFETCH_METADATA`` pre-pushed consumer, the consumer can
+    start writing its newly allocated outputs while lagging producer CTAs are still
+    reading inputs. Callers must keep ``keep_alive`` referenced until after the paired
+    consumer has allocated its outputs and been enqueued on the stream.
+    """
     tp = get_parallel().tp_size
     comm = ar_fusion.get_registered_comm(tp)
     if uses_small_m_block_fp8_gemv(o_proj):
         x2 = x.reshape(-1, x.shape[-1])
-        return fp8_block_gemv_push(
+        out = fp8_block_gemv_push(
             x2,
             o_proj.weight,
             o_proj.weight_scale_inv,
             comm,
             tp,
         )
+        return out, (x, x2)
     if isinstance(x, Mxfp8SwizzledInput):
         q_x, sf_x = x.data, x.scales
+        keep_src: tuple[torch.Tensor, ...] = (q_x, sf_x)
     else:
-        from flashinfer import mxfp8_quantize
+        from sglang.srt.layers.quantization.fp8_utils import flashinfer_mxfp8_quantize
 
         x2 = x.reshape(-1, x.shape[-1])
-        q_x, sf_x = mxfp8_quantize(x2, is_sf_swizzled_layout=True, alignment=32)
+        q_x, sf_x = flashinfer_mxfp8_quantize(
+            x2, is_sf_swizzled_layout=True, alignment=32
+        )
+        keep_src = (x, x2, q_x, sf_x)
+    sf_x_u8 = sf_x.view(torch.uint8).reshape(-1)
     m = q_x.shape[0]
     tok, stages, split_k, min_blocks = select_mxfp8_small_m_push_config(
         m, o_proj.weight.shape[0], o_proj.weight.shape[1]
     )
-    return mxfp8_small_m_gemm_push_sm100(
+    out = mxfp8_small_m_gemm_push_sm100(
         q_x,
-        sf_x,
+        sf_x_u8,
         o_proj.weight,
         o_proj.weight_scale_inv_swizzled,
         comm,
@@ -135,7 +146,18 @@ def oproj_push(
         stages=stages,
         split_k=split_k,
         min_blocks=min_blocks,
+        two_shot=ar_fusion.uses_two_shot(tp, m),
     )
+    return out, (*keep_src, sf_x_u8)
+
+
+def oproj_push(
+    o_proj: RowParallelLinear, x: torch.Tensor | Mxfp8SwizzledInput
+) -> torch.Tensor:
+    """``o_proj(x)`` through a push-fused GEMV/GEMM so the output lands directly in
+    the push plane for the FFN-input boundary."""
+    out, _ = _oproj_push_with_keepalive(o_proj, x)
+    return out
 
 
 def _publish_mxfp8(result):
@@ -208,19 +230,25 @@ class CustomAllReduceFusion:
         self.attn_input_mxfp8: bool = False
         self.ffn_input_mxfp8: bool = False
         self.final_norm_eps: Optional[float] = None
-        # (data_ptr, shape) of an o_proj partial already pushed into the plane;
-        # the paired FFN-input boundary must reduce it with the pre-pushed kernel.
-        self._oproj_pushed: Optional[tuple[int, tuple[int, ...]]] = None
+        # (data_ptr, shape, keep_alive) of an o_proj partial already pushed into the
+        # plane; the paired FFN-input boundary must reduce it with the pre-pushed kernel
+        # while holding keep_alive so allocator reuse cannot overwrite live producer inputs.
+        self._oproj_pushed: Optional[
+            tuple[int, tuple[int, ...], tuple[torch.Tensor, ...]]
+        ] = None
 
-    def _take_oproj_pushed(self, hidden_states: torch.Tensor) -> bool:
+    def _take_oproj_pushed(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[bool, tuple[torch.Tensor, ...]]:
         entry, self._oproj_pushed = self._oproj_pushed, None
         if entry is None:
-            return False
-        if entry != (hidden_states.data_ptr(), tuple(hidden_states.shape)):
+            return False, ()
+        ptr, shape, keep_alive = entry
+        if (ptr, shape) != (hidden_states.data_ptr(), tuple(hidden_states.shape)):
             raise RuntimeError(
                 "o_proj pushed a partial the FFN-input boundary did not receive"
             )
-        return True
+        return True, keep_alive
 
     @contextmanager
     def oproj_push_scope(self, attn: torch.nn.Module, o_proj: RowParallelLinear):
@@ -230,9 +258,31 @@ class CustomAllReduceFusion:
         raises."""
 
         def _push(x: torch.Tensor | Mxfp8SwizzledInput) -> torch.Tensor:
-            out = oproj_push(o_proj, x)
+            actual_m = (
+                int(x.data.shape[0])
+                if isinstance(x, Mxfp8SwizzledInput)
+                else int(x.reshape(-1, x.shape[-1]).shape[0])
+            )
+            tp = get_parallel().tp_size
+            # Re-validate against the actual flattened row count before touching the
+            # push plane so a caller row-count mismatch never pairs a 1-shot producer
+            # with a 2-shot consumer (or an out-of-range push config).
+            if uses_small_m_block_fp8_gemv(o_proj):
+                can_run = can_use_fp8_block_gemv(
+                    actual_m, *o_proj.weight.shape
+                ) and ar_fusion.prepushed_one_shot(tp, actual_m)
+            else:
+                can_run = (
+                    select_mxfp8_small_m_push_config(
+                        actual_m, o_proj.weight.shape[0], o_proj.weight.shape[1]
+                    )
+                    is not None
+                )
+            if not can_run:
+                return o_proj(x)[0]
+            out, keep_alive = _oproj_push_with_keepalive(o_proj, x)
             assert self._oproj_pushed is None
-            self._oproj_pushed = (out.data_ptr(), tuple(out.shape))
+            self._oproj_pushed = (out.data_ptr(), tuple(out.shape), keep_alive)
             return out
 
         attn.o_proj_push = _push
@@ -381,13 +431,14 @@ class CustomAllReduceFusion:
 
     def ffn_input_takes_push(self, plan, forward_batch, o_proj) -> bool:
         """Whether this layer's FFN-input boundary will take the attention output
-        through the push plane at this batch, one-shot, and o_proj(x) can push it."""
+        through the push plane at this batch and o_proj(x) can push it."""
         parallel = get_parallel()
         m = int(forward_batch.input_ids.shape[0])
         can_push_oproj = isinstance(o_proj, RowParallelLinear) and (
             (
                 uses_small_m_block_fp8_gemv(o_proj)
                 and can_use_fp8_block_gemv(m, *o_proj.weight.shape)
+                and ar_fusion.prepushed_one_shot(parallel.tp_size, m)
             )
             or _uses_small_m_mxfp8_oproj_push(o_proj, m)
         )
@@ -398,12 +449,11 @@ class CustomAllReduceFusion:
             and TokenAxis.ATTN_TP not in plan.incoming_residual_rows.sharded
             and _bf16_norm_gamma(plan.norm) is not None
             and self._eligible(plan, forward_batch, m, self._plain_max_rows())
-            and ar_fusion.prepushed_one_shot(parallel.tp_size, m)
             and ar_fusion.get_registered_comm(parallel.tp_size) is not None
         )
 
     def _ffn_input_add_norm(self, plan, hidden_states, residual, forward_batch):
-        pushed = self._take_oproj_pushed(hidden_states)
+        pushed, keep_alive = self._take_oproj_pushed(hidden_states)
         gamma = _bf16_norm_gamma(plan.norm)
         if (
             gamma is None
@@ -420,8 +470,10 @@ class CustomAllReduceFusion:
                 )
             return None
         if pushed:
+            # Keep producer inputs referenced until after the pre-pushed consumer has
+            # allocated all outputs and been enqueued on the stream (PDL overlap safety).
             if self.ffn_input_mxfp8 and hidden_states.shape[0] > 0:
-                return _publish_mxfp8(
+                res = _publish_mxfp8(
                     ar_fusion.all_reduce_residual_norm_prepushed_mxfp8(
                         world_size=get_parallel().tp_size,
                         pushed=hidden_states,
@@ -430,13 +482,16 @@ class CustomAllReduceFusion:
                         eps=plan.norm.variance_epsilon,
                     )
                 )
-            return ar_fusion.all_reduce_residual_norm_prepushed(
-                world_size=get_parallel().tp_size,
-                pushed=hidden_states,
-                residual=residual,
-                norm_weight=gamma,
-                eps=plan.norm.variance_epsilon,
-            )
+            else:
+                res = ar_fusion.all_reduce_residual_norm_prepushed(
+                    world_size=get_parallel().tp_size,
+                    pushed=hidden_states,
+                    residual=residual,
+                    norm_weight=gamma,
+                    eps=plan.norm.variance_epsilon,
+                )
+            del keep_alive
+            return res
         if self.ffn_input_mxfp8 and hidden_states.shape[0] > 0:
             return _publish_mxfp8(
                 ar_fusion.all_reduce_residual_norm_mxfp8(

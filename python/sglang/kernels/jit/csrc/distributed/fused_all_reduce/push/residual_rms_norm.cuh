@@ -45,14 +45,15 @@ void all_reduce_residual_norm(
   Launcher::template launch<ONE_WAVE, Pro, Epi>(comm, shape, pro, epi);
 }
 
-// The partial is already in this epoch's slots (fp8_block_gemv_push, 1-shot); `out` only gives the shape.
+// The partial is already in this epoch's slots (producer-pushed, 1-shot or 2-shot); `out` only gives the shape.
 template <
     uint32_t kWorldSize,
     uint32_t kHiddenSize,
     uint32_t kClusterSize,
     bool kUsePDL,
     bool kFp8G128,
-    bool kMxfp8G32 = false>
+    bool kMxfp8G32 = false,
+    bool kTwoShot = false>
 void all_reduce_residual_norm_prepushed(
     CommunicatorRef comm,
     TensorView out,
@@ -62,13 +63,15 @@ void all_reduce_residual_norm_prepushed(
     float eps,
     Optional<TensorView> quantized,
     Optional<TensorView> scales) {
-  using Launcher = PushLauncher<kWorldSize, kHiddenSize, kClusterSize, kUsePDL, /*kTwoShot=*/false>;
+  using Launcher = PushLauncher<kWorldSize, kHiddenSize, kClusterSize, kUsePDL, kTwoShot>;
   using Pro = Load;
   using Epi = ResidualRMSNorm<kHiddenSize, kFp8G128, kMxfp8G32>;
   CallShape shape;
   const auto pro = Pro::make_params(shape, out, kHiddenSize);
   const auto epi = Epi::make_params(shape, out, residual, residual_out, norm_weight, eps, quantized, scales);
-  if (shape.get_num_tokens() * kClusterSize <= 96) {
+  if constexpr (kTwoShot) {
+    Launcher::template launch<ONE_WAVE | PRE_PUSHED | PREFETCH_METADATA, Pro, Epi>(comm, shape, pro, epi);
+  } else if (shape.get_num_tokens() * kClusterSize <= 96) {
     Launcher::template launch<ONE_WAVE | PRE_PUSHED | TRIGGER_AFTER_PUSH | PREFETCH_METADATA, Pro, Epi>(
         comm, shape, pro, epi);
   } else {

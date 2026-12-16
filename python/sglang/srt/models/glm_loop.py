@@ -56,7 +56,7 @@ from sglang.srt.models.glm5_next import (
     Glm5NextForConditionalGeneration,
     Glm5NextModel,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, get_platform
 
 logger = logging.getLogger(__name__)
 
@@ -1099,6 +1099,135 @@ class GlmLoopForConditionalGeneration(Glm5NextForConditionalGeneration):
             self.model.shared_slots.snapshot_sources()
         return result
 
+    def precompile_kernels_after_loading(self) -> None:
+        super().precompile_kernels_after_loading()
+        if self.model is None or not get_platform().is_sm100 or self.config.mhc:
+            return
+        from sglang.kernels.ops.gemm.fused_a_gemm import (
+            fused_a_gemm_weight_eligible,
+        )
+        from sglang.kernels.ops.layernorm.norm import (
+            RMSNormMode,
+            can_use_dual_rmsnorm_mxfp8_g32,
+            can_use_rmsnorm_mega_g32,
+            precompile_dual_rmsnorm_mxfp8_g32,
+            precompile_rmsnorm,
+            precompile_rmsnorm_mega_g32,
+        )
+        from sglang.srt.layers.layernorm import RMSNorm
+        from sglang.srt.layers.moe.mega_moe import (
+            _is_lora_enabled,
+            is_mega_moe_experts_ready,
+            make_mega_prequant_provider,
+        )
+        from sglang.srt.lora.layers import BaseLayerWithLoRA
+        from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
+        from sglang.srt.utils.log_utils import log_info_on_rank0
+
+        lora_enabled = _is_lora_enabled()
+        can_mega_norm = can_use_rmsnorm_mega_g32(
+            self.config.hidden_size, torch.bfloat16
+        )
+        skip_input_layers = skip_q_layers = mega_prequant_layers = 0
+        for layer_id in range(self.start_layer, self.end_layer):
+            layer = self.model.layers[layer_id]
+            attn = layer.self_attn
+            if (
+                not lora_enabled
+                and not layer.is_linear_attn
+                and getattr(attn, "skip_topk", False)
+                and not getattr(attn, "is_nextn", False)
+                and getattr(attn, "q_lora_rank", None) is not None
+                and getattr(attn, "attn_output_gate", None) is None
+                and not getattr(attn, "is_packed_weight", False)
+            ):
+                qkv_proj = getattr(attn, "fused_qkv_a_proj_with_mqa", None)
+                if (
+                    layer.input_layernorm._attach_mxfp8_g32
+                    and _attn_boundary_passes_norm_directly(layer)
+                    and qkv_proj is not None
+                    and not hasattr(attn, "q_a_proj")
+                    and not isinstance(qkv_proj, BaseLayerWithLoRA)
+                    and not fused_a_gemm_weight_eligible(
+                        qkv_proj, backend=getattr(attn, "fused_a_gemm_backend", None)
+                    )
+                ):
+                    layer.input_layernorm._skip_bf16_out = True
+                    skip_input_layers += 1
+                q_b_proj = getattr(attn, "q_b_proj", None)
+                if (
+                    getattr(attn, "q_a_norm_mxfp8", False)
+                    and q_b_proj is not None
+                    and not isinstance(q_b_proj, BaseLayerWithLoRA)
+                    and getattr(attn, "dcp_size", 1) == 1
+                    and getattr(attn, "q_b_proj_qrep", None) is None
+                    and getattr(attn, "q_b_proj_qrep_weight", None) is None
+                    and not fused_a_gemm_weight_eligible(
+                        q_b_proj, backend=getattr(attn, "fused_a_gemm_backend", None)
+                    )
+                ):
+                    attn._skip_q_bf16_out = True
+                    skip_q_layers += 1
+            if (
+                can_mega_norm
+                and layer.is_layer_sparse
+                and isinstance(layer.mlp, DeepseekV2MoE)
+                and type(layer.post_attention_layernorm) is RMSNorm
+                and not layer.post_attention_layernorm._attach_mxfp8_g32
+                and layer.mlp.moe_a2a_backend.is_megamoe()
+                and is_mega_moe_experts_ready(layer.mlp.experts)
+            ):
+                layer.post_attention_layernorm._mega_prequant_provider = (
+                    make_mega_prequant_provider(layer.mlp)
+                )
+                mega_prequant_layers += 1
+
+        if skip_input_layers or skip_q_layers or mega_prequant_layers:
+            log_info_on_rank0(
+                logger,
+                "GLM LoopLM MXFP8 norm opts: "
+                f"skip_input_bf16={skip_input_layers}, "
+                f"skip_q_bf16={skip_q_layers}, "
+                f"mega_prequant={mega_prequant_layers}",
+            )
+        if skip_input_layers:
+            precompile_rmsnorm(
+                self.config.hidden_size,
+                torch.bfloat16,
+                RMSNormMode.PLAIN,
+                False,
+                mxfp8_g32=True,
+                skip_bf16_out=True,
+            )
+            precompile_rmsnorm(
+                self.config.hidden_size,
+                torch.bfloat16,
+                RMSNormMode.FUSED_ADD,
+                False,
+                mxfp8_g32=True,
+                skip_bf16_out=True,
+            )
+        if skip_q_layers:
+            precompile_rmsnorm(
+                self.config.q_lora_rank,
+                torch.bfloat16,
+                RMSNormMode.PLAIN,
+                False,
+                mxfp8_g32=True,
+                skip_bf16_out=True,
+            )
+            if can_use_dual_rmsnorm_mxfp8_g32(
+                self.config.q_lora_rank, self.config.kv_lora_rank, torch.bfloat16
+            ):
+                precompile_dual_rmsnorm_mxfp8_g32(
+                    self.config.q_lora_rank,
+                    self.config.kv_lora_rank,
+                    torch.bfloat16,
+                    skip_q_out=True,
+                )
+        if mega_prequant_layers:
+            precompile_rmsnorm_mega_g32(self.config.hidden_size)
+
     def _check_damp_gates(self, weight_names: Iterable[str]) -> None:
         if self.loop_layout.cycles <= 1:
             return
@@ -1121,6 +1250,25 @@ class GlmLoopForConditionalGeneration(Glm5NextForConditionalGeneration):
             # A later-cycle slot routes through its cycle-0 slot's experts.
             shared_layers=layout.alias_pairs if layout is not None else (),
         )
+
+
+def _attn_boundary_passes_norm_directly(layer) -> bool:
+    """Whether every entry path on ``layer.attn_boundary`` delivers the norm's
+    returned tensor directly to the QKV projection with no intervening BF16 move
+    or gather."""
+    from sglang.srt.layers.layer_boundary.prepare import reads_quantized
+
+    boundary = layer.__dict__.get("attn_boundary")
+    plan = getattr(boundary, "plan", None)
+    paths = getattr(plan, "paths", None)
+    declaration = getattr(boundary, "declaration", None)
+    if (
+        not paths
+        or getattr(plan, "qkv_latent_func", None) is None
+        or getattr(declaration, "row_transport", None) is not None
+    ):
+        return False
+    return all(reads_quantized(path.entry) for path in paths.values())
 
 
 EntryClass = [GlmLoopForConditionalGeneration]

@@ -152,7 +152,7 @@ def fp8_indexer_candidates(
     ``kv_scale[j] * sum_h weights[r, h] * relu(q_fp8[r, h] . kv_fp8[j])``
     (DeepGEMM ``fp8_mqa_logits`` arithmetic) and keeps every ``(score, j -
     ks[r])`` with ``score >= T[r]``, ``T[r]`` the j'-th largest of a sample
-    of single keys on an odd stride (65, 129 or 257 by span) of the row's
+    of single keys on a prime stride (67, 131 or 257 by span) of the row's
     scores (``j' = ceil((1 + 4 sqrt(2 / j)) j)``,
     ``j = topk * samples / keys``), so the candidates contain the row's exact
     top-``topk``. Rows with at most ``dense_bound`` keys (default ``topk``)

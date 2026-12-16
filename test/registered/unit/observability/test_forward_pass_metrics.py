@@ -20,6 +20,7 @@ import torch
 
 from sglang.srt.disaggregation.decode import SchedulerDisaggregationDecodeMixin
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.environ import envs
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
@@ -49,6 +50,7 @@ from sglang.srt.observability.metrics_collector import (
     DPBalanceStats,
     QueueCount,
     SchedulerMetricsCollector,
+    SchedulerStats,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils.device_timer import DeviceTimer, _TimingInterval, device_timer_ctx
@@ -838,6 +840,7 @@ class TestDPBalanceMetrics(CustomTestCase):
             grammar_manager=[],
             enable_priority_scheduling=False,
             disaggregation_mode=DisaggregationMode.NULL,
+            get_max_running_requests=lambda: 16,
         )
         scheduler.server_args = _publish_server_args(
             self,
@@ -873,6 +876,24 @@ class TestDPBalanceMetrics(CustomTestCase):
             )
         reporter.current_scheduler_metrics_enabled = True
         return reporter, registry, {k: str(v) for k, v in labels.items()}
+
+    def test_realtime_spec_verify_counts_request_rows_between_logs(self):
+        reporter, registry, labels = self._reporter_with_collector(attn_dp_rank=0)
+        reporter.decode_log_interval = 10
+        name = "sglang:realtime_spec_verify_calls_total"
+
+        for step, (algorithm, rows, expected) in enumerate(
+            (
+                (SpeculativeAlgorithm.NONE, 4, None),
+                (SpeculativeAlgorithm.EAGLE, 3, 3),
+                (SpeculativeAlgorithm.EAGLE, 2, 5),
+            ),
+            start=1,
+        ):
+            reporter.forward_ct_decode = step
+            batch = ScheduleBatch(reqs=[object()] * rows, spec_algorithm=algorithm)
+            reporter.report_decode_stats(can_run_cuda_graph=False, running_batch=batch)
+            self.assertEqual(registry.get_sample_value(name, labels), expected)
 
     def test_step_stats_exported_once_per_step(self):
         reporter, registry, labels = self._reporter_with_collector(attn_dp_rank=0)
@@ -960,6 +981,7 @@ class TestIdleMetrics(CustomTestCase):
             request_lists=lambda: {kind: [] for kind in ListKind},
             enable_priority_scheduling=False,
             disaggregation_mode=DisaggregationMode.NULL,
+            get_max_running_requests=lambda: 16,
             pool_stats_observer=types.SimpleNamespace(
                 get_pool_stats=lambda: types.SimpleNamespace(
                     update_scheduler_stats=lambda _: None,
@@ -1128,6 +1150,43 @@ class TestIdleMetrics(CustomTestCase):
         self.assertTrue(math.isnan(self.reporter.stats.fwd_occupancy))
         self.assertEqual(self.reporter._device_timer_window_batch_count, 0)
         self.assertEqual(self.published_occupancies, [])
+
+    def test_fwd_occupancy_gauge_gated_by_device_timer(self):
+        labels = {"model_name": "test", "priority": "", "moe_ep_rank": 0}
+        sample_labels = {key: str(value) for key, value in labels.items()}
+        for enabled in (False, True):
+            registry = prometheus_client.CollectorRegistry()
+            with (
+                envs.SGLANG_ENABLE_METRICS_DEVICE_TIMER.override(enabled),
+                patch.multiple(
+                    prometheus_client,
+                    **{
+                        kind: partial(
+                            getattr(prometheus_client, kind), registry=registry
+                        )
+                        for kind in ("Counter", "Gauge", "Histogram", "Summary")
+                    },
+                ),
+            ):
+                collector = SchedulerMetricsCollector(
+                    labels=labels, server_args=self.scheduler.server_args
+                )
+                collector.log_stats(SchedulerStats())
+                text = prometheus_client.generate_latest(registry).decode("utf-8")
+                if not enabled:
+                    self.assertNotIn("sglang:fwd_occupancy", text)
+                    self.assertIsNone(
+                        registry.get_sample_value("sglang:fwd_occupancy", sample_labels)
+                    )
+                else:
+                    self.assertIn("sglang:fwd_occupancy", text)
+                    self.assertTrue(
+                        math.isnan(
+                            registry.get_sample_value(
+                                "sglang:fwd_occupancy", sample_labels
+                            )
+                        )
+                    )
 
 
 class TestSchedulerTimeAccounting(CustomTestCase):

@@ -984,8 +984,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 maybe_detect_inf(
                     logits_output.next_token_logits, f"draft_forward step {i}"
                 )
-                vocab_shard = getattr(
-                    logits_output, "next_token_logits_vocab_shard", None
+                layout = getattr(logits_output, "next_token_logits_layout", None)
+                vocab_shard = (
+                    layout.vocab
+                    if layout is not None and layout.kind == "vocab"
+                    else None
                 )
                 mrope_updated = False
                 if needs_draft_probs:
@@ -1561,9 +1564,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         # Reorganize the spec info for the next batch
         if not can_run_decode_cuda_graph:
-            draft_logits_output.next_token_logits = (
-                draft_logits_output.next_token_logits[select_index]
-            )
+            if draft_logits_output.next_token_logits is not None:
+                draft_logits_output.next_token_logits = (
+                    draft_logits_output.next_token_logits[select_index]
+                )
             if draft_logits_output.hidden_states is not None:
                 draft_logits_output.hidden_states = draft_logits_output.hidden_states[
                     select_index
@@ -1589,8 +1593,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 sharded_argmax = getattr(
                     draft_logits_output, "next_token_sharded_argmax", None
                 )
-                extend_vocab_shard = getattr(
-                    draft_logits_output, "next_token_logits_vocab_shard", None
+                extend_layout = getattr(
+                    draft_logits_output, "next_token_logits_layout", None
+                )
+                extend_vocab_shard = (
+                    extend_layout.vocab
+                    if extend_layout is not None and extend_layout.kind == "vocab"
+                    else None
                 )
                 if sharded_argmax is not None:
                     ret_topk_index = sharded_argmax

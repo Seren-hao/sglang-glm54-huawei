@@ -26,17 +26,20 @@ template <
     bool kUsePDL,
     uint32_t kWorldSize,
     bool kMulticast,
-    uint32_t kMinBlocks>
+    uint32_t kMinBlocks,
+    bool kTwoShot = false>
 __global__ void __launch_bounds__(base::kThreads, kMinBlocks) mxfp8_small_m_gemm_push_kernel(
     const __grid_constant__ CUtensorMap w_map,
     const __grid_constant__ CUtensorMap x_map,
     const __grid_constant__ Params<kWorldSize> p) {
+  constexpr uint32_t kOutStage = (kSplitK > 1) ? ((kTok == 64u) ? 2u : 1u) : 0u;
+  static_assert(kStages > kOutStage, "kStages must leave a non-overlapping smem.w slot for s_out");
   base::run_mainloop<kTok, kStages, kSplitK, kUsePDL, /*kCheckNBounds=*/false>(
       &w_map,
       &x_map,
       p,
       [&](base::Smem<kTok, kStages>& smem, const float (&acc)[kTok], uint32_t row_in_tile, uint32_t w_tile, uint32_t) {
-        auto* s_out = reinterpret_cast<bf16_t(*)[base::kWRows]>(smem.w[kSplitK > 1 ? 1 : 0]);
+        auto* s_out = reinterpret_cast<bf16_t(*)[base::kWRows]>(smem.w[kOutStage]);
 #pragma unroll
         for (uint32_t j = 0; j < kTok; ++j) {
           if (j < p.num_tokens) {
@@ -55,7 +58,12 @@ __global__ void __launch_bounds__(base::kThreads, kMinBlocks) mxfp8_small_m_gemm
           const uint32_t vid = m_idx * row_vecs + tile_vec_base + v_in_tile;
           device::distributed::VecStorage<bf16_t> vec;
           *reinterpret_cast<uint4*>(&vec) = *reinterpret_cast<const uint4*>(&s_out[m_idx][v_in_tile * 8u]);
-          if constexpr (kMulticast) {
+          if constexpr (kTwoShot) {
+            const uint32_t owner = m_idx % kWorldSize;
+            const auto port = device::distributed::push::PushPort<bf16_t, kWorldSize>{
+                p.ws.workspaces.data(), epoch.slot_offset(p.rank)};
+            port.store(owner, vid, vec);
+          } else if constexpr (kMulticast) {
             const auto port =
                 device::distributed::push::MulticastPushPort<bf16_t>{p.ws.mc_workspace, epoch.slot_offset(p.rank)};
             port.store(vid, vec);
@@ -70,7 +78,14 @@ __global__ void __launch_bounds__(base::kThreads, kMinBlocks) mxfp8_small_m_gemm
 
 }  // namespace device::mxfp8_small_m_gemm_push
 
-template <uint32_t kTok, uint32_t kStages, uint32_t kSplitK, bool kUsePDL, uint32_t kWorldSize, uint32_t kMinBlocks = 1>
+template <
+    uint32_t kTok,
+    uint32_t kStages,
+    uint32_t kSplitK,
+    bool kUsePDL,
+    uint32_t kWorldSize,
+    uint32_t kMinBlocks = 1,
+    bool kTwoShot = false>
 void mxfp8_small_m_gemm_push(
     host::distributed::CommunicatorRef ref,
     tvm::ffi::TensorView out,
@@ -124,23 +139,25 @@ void mxfp8_small_m_gemm_push(
       push.rank,
   };
 
-  if (ws.mc_workspace != nullptr) {
-    base::launch_kernel<
-        kTok,
-        kStages,
-        kSplitK,
-        kUsePDL,
-        mxfp8_small_m_gemm_push_kernel<kTok, kStages, kSplitK, kUsePDL, kWorldSize, true, kMinBlocks>>(
-        dev, num_n_tiles, maps.w_map, maps.x_map, params);
-  } else {
-    base::launch_kernel<
-        kTok,
-        kStages,
-        kSplitK,
-        kUsePDL,
-        mxfp8_small_m_gemm_push_kernel<kTok, kStages, kSplitK, kUsePDL, kWorldSize, false, kMinBlocks>>(
-        dev, num_n_tiles, maps.w_map, maps.x_map, params);
+  if constexpr (!kTwoShot) {
+    if (ws.mc_workspace != nullptr) {
+      base::launch_kernel<
+          kTok,
+          kStages,
+          kSplitK,
+          kUsePDL,
+          mxfp8_small_m_gemm_push_kernel<kTok, kStages, kSplitK, kUsePDL, kWorldSize, true, kMinBlocks, false>>(
+          dev, num_n_tiles, maps.w_map, maps.x_map, params);
+      return;
+    }
   }
+  base::launch_kernel<
+      kTok,
+      kStages,
+      kSplitK,
+      kUsePDL,
+      mxfp8_small_m_gemm_push_kernel<kTok, kStages, kSplitK, kUsePDL, kWorldSize, false, kMinBlocks, kTwoShot>>(
+      dev, num_n_tiles, maps.w_map, maps.x_map, params);
 }
 
 }  // namespace sglang

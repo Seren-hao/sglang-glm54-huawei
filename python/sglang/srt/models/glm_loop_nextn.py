@@ -144,6 +144,117 @@ class GlmLoopForConditionalGenerationNextN(Glm5NextForConditionalGenerationNextN
             orig_to_new_substr=draft_rules,
         )
 
+    def precompile_kernels_after_loading(self) -> None:
+        from sglang.kernels.ops.layernorm.norm import (
+            RMSNormMode,
+            can_use_dual_rmsnorm_mxfp8_g32,
+            can_use_rmsnorm_mxfp8_g32,
+            precompile_dual_rmsnorm_mxfp8_g32,
+            precompile_rmsnorm,
+        )
+        from sglang.srt.layers.layernorm import RMSNorm
+        from sglang.srt.layers.moe.mega_moe import (
+            should_auto_fuse_mega_moe_shared_experts,
+        )
+        from sglang.srt.layers.quantization.mxfp8_input import (
+            accepts_mxfp8_swizzled_input,
+        )
+        from sglang.srt.runtime_context import get_parallel, get_platform
+        from sglang.srt.utils.log_utils import log_info_on_rank0
+
+        if not get_platform().is_sm100 or getattr(self.config, "mhc", False):
+            return
+        decoder = self.model.decoder
+        q_a_enabled = False
+        enable_mx = getattr(decoder.self_attn, "enable_q_a_norm_mxfp8", None)
+        if enable_mx is not None and enable_mx():
+            q_a_enabled = True
+
+        qkv_proj = getattr(decoder.self_attn, "fused_qkv_a_proj_with_mqa", None)
+        qkv_takes_mxfp8 = accepts_mxfp8_swizzled_input(qkv_proj)
+        ffn_proj = getattr(
+            getattr(decoder.mlp, "shared_experts", None), "gate_up_proj", None
+        ) or getattr(decoder.mlp, "gate_up_proj", None)
+        ffn_takes_mxfp8 = accepts_mxfp8_swizzled_input(ffn_proj)
+        fused_shared_decode = getattr(
+            decoder.mlp, "_supports_fused_shared_mxfp8_decode", False
+        )
+        if fused_shared_decode:
+            decoder.mlp._get_fused_shared_mxfp8_weights()
+
+        fusion = getattr(decoder.__dict__.get("attn_boundary"), "fusions", None)
+        if isinstance(fusion, CustomAllReduceFusion):
+            if qkv_takes_mxfp8:
+                fusion.attn_input_mxfp8 = True
+            if ffn_takes_mxfp8 and not fused_shared_decode:
+                fusion.ffn_input_mxfp8 = True
+
+        can_mxfp8_norm = can_use_rmsnorm_mxfp8_g32(
+            self.config.hidden_size, torch.bfloat16
+        )
+        input_norm_enabled = False
+        if (
+            can_mxfp8_norm
+            and type(decoder.input_layernorm) is RMSNorm
+            and qkv_takes_mxfp8
+        ):
+            decoder.input_layernorm._attach_mxfp8_g32 = True
+            input_norm_enabled = True
+
+        skip_post_norm_mxfp8 = isinstance(decoder.mlp, DeepseekV2MoE) and (
+            should_auto_fuse_mega_moe_shared_experts(decoder.mlp)
+            or get_parallel().attn_cp_size > 1
+        )
+        post_norm_enabled = False
+        if (
+            can_mxfp8_norm
+            and type(decoder.post_attention_layernorm) is RMSNorm
+            and ffn_takes_mxfp8
+            and not skip_post_norm_mxfp8
+        ):
+            decoder.post_attention_layernorm._attach_mxfp8_g32 = True
+            post_norm_enabled = True
+
+        if q_a_enabled or input_norm_enabled or post_norm_enabled:
+            log_info_on_rank0(
+                logger,
+                "GLM LoopLM NextN MXFP8 inputs: "
+                f"q_a_norm={int(q_a_enabled)}, "
+                f"input_norm={int(input_norm_enabled)}, "
+                f"post_norm={int(post_norm_enabled)}",
+            )
+        if q_a_enabled:
+            precompile_rmsnorm(
+                self.config.q_lora_rank,
+                torch.bfloat16,
+                RMSNormMode.PLAIN,
+                False,
+                mxfp8_g32=True,
+            )
+            if can_use_dual_rmsnorm_mxfp8_g32(
+                self.config.q_lora_rank, self.config.kv_lora_rank, torch.bfloat16
+            ):
+                precompile_dual_rmsnorm_mxfp8_g32(
+                    self.config.q_lora_rank,
+                    self.config.kv_lora_rank,
+                    torch.bfloat16,
+                )
+        if input_norm_enabled or post_norm_enabled:
+            precompile_rmsnorm(
+                self.config.hidden_size,
+                torch.bfloat16,
+                RMSNormMode.PLAIN,
+                False,
+                mxfp8_g32=True,
+            )
+            precompile_rmsnorm(
+                self.config.hidden_size,
+                torch.bfloat16,
+                RMSNormMode.FUSED_ADD,
+                False,
+                mxfp8_g32=True,
+            )
+
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         # The parent keeps the draft layer at the expanded num_hidden_layers and
         # turns on the q_a/kv_a fusion its fused projection is built for.

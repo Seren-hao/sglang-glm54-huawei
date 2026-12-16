@@ -279,11 +279,10 @@ struct Fp8IndexerImpl {
   static constexpr uint32_t kNumTmemStages = kExactRelu ? 4u : 3u;
   static constexpr uint32_t kNumTmemCols = 512;
   static constexpr uint32_t kSlotsPerTile = 4;  // MMAs (TMEM slots) per KV tile
-  // Threshold samples are single keys on an odd stride: 65 up to 512K keys of span, 129 up to 1M, 257 above (at most
-  // kMaxSampleTiles tiles of 256). Top keys sit in runs, so a block of consecutive keys lands in one or misses it
-  // and makes the threshold noisy.
+  // Threshold samples use prime strides to avoid periodic aliasing on repeated text/logs:
+  // 67 up to 512K keys, 131 up to 1M, 257 above (each fits kMaxSampleTiles tiles of 256).
   static constexpr uint32_t sample_stride(uint32_t m) {
-    return m == 0 ? 65u : m == 1 ? 129u : 257u;
+    return m == 0 ? 67u : m == 1 ? 131u : 257u;
   }
   // Q stage: [lin WG0 16 | Q 256 | lin WG1 16] (each warpgroup's B is kUmmaN contiguous rows), 128 B swizzled rows.
   static constexpr uint32_t kQTmaRows = kBlockQ * kNumHeads;

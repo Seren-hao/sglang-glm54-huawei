@@ -383,6 +383,55 @@ async fn pump_applies_block_stored_to_tree() {
     assert!(m.holds(&id), "tree must hold the worker");
 }
 
+/// Regression: hybrid-SSM (Mamba/KDA) workers under EAGLE/MTP report an
+/// EAGLE-family `speculative_algorithm` but publish unigram blocks. Queries
+/// must hash in the published mode, or no request ever matches the rank that
+/// holds its prefix and cache-aware routing degrades to least-load.
+#[tokio::test]
+async fn pump_learns_unigram_hashing_from_events_despite_eagle_guess() {
+    use crate::state::kv_events::{CacheNamespace, RadixTreePrefixProvider};
+
+    let id = worker_id("http://w1", 3);
+    let h = spawn_pump(std::slice::from_ref(&id));
+    let (tree, tx, pump, oracle) = (h.tree, h.tx, h.pump, h.block_size_oracle);
+    // What discovery sets for a worker whose /server_info says EAGLE.
+    oracle.try_set(4).unwrap();
+    oracle.set_bigram(true);
+
+    let tokens: Vec<u32> = (100..112).collect();
+    let stored = CacheNamespace::NONE.block_hashes(&tokens, 4, false);
+    assert_ne!(CacheNamespace::NONE.block_hashes(&tokens, 4, true), stored);
+    tx.send(WorkerEvent::Batch {
+        worker: id.clone(),
+        seq: 1,
+        batch: batch(vec![KvCacheEvent::BlockStored(BlockStored {
+            parent_block_hash: None,
+            block_hashes: stored,
+            token_ids: tokens.clone(),
+            block_size: 4,
+            lora_id: None,
+            lora_name: None,
+            cache_salt: None,
+            is_bigram: false,
+            medium: None,
+        })]),
+    })
+    .await
+    .unwrap();
+    drop(tx);
+    pump.await.unwrap();
+
+    assert!(!oracle.is_bigram(), "the published unigram mode must win");
+    let provider = RadixTreePrefixProvider::new(tree, oracle);
+    assert_eq!(
+        provider.rank_depths(&tokens, CacheNamespace::NONE, "http://w1"),
+        crate::state::kv_events::prefix_provider::RankDepths {
+            depths: vec![(3, 3)],
+            preferred: None,
+        }
+    );
+}
+
 /// The pump must carry each event's `medium` into the tree. The engine's
 /// write-back sequence for a backed-up block is a host-tagged store
 /// followed by a device-tagged removal; applied tier-blind, the removal
@@ -744,6 +793,7 @@ async fn add_worker_rejects_block_size_mismatch() {
         block_size: 128,
         dp_size: 1,
         is_bigram: false,
+        dp_rank_hosts: Vec::new(),
     };
     index
         .add_worker("http://127.0.0.1:30100", Some(bad_cfg))
@@ -776,6 +826,7 @@ async fn add_worker_seeds_oracle_with_first_block_size() {
         block_size: 64,
         dp_size: 0,
         is_bigram: false,
+        dp_rank_hosts: Vec::new(),
     };
     index.add_worker("http://127.0.0.1:30200", Some(cfg)).await;
     assert_eq!(index.block_size_oracle().get(), Some(64));
@@ -800,6 +851,7 @@ async fn add_worker_seeds_bigram_flag_from_event_config() {
         block_size: 64,
         dp_size: 0,
         is_bigram: true,
+        dp_rank_hosts: Vec::new(),
     };
     index.add_worker("http://127.0.0.1:30300", Some(cfg)).await;
     assert!(
@@ -826,6 +878,7 @@ async fn metadata_only_mode_keeps_the_load_subscriber() {
         block_size: 64,
         dp_size: 2,
         is_bigram: true,
+        dp_rank_hosts: Vec::new(),
     };
 
     index.add_worker("http://127.0.0.1:30400", Some(cfg)).await;
@@ -855,6 +908,7 @@ async fn remove_worker_clears_engine_load() {
         block_size: 64,
         dp_size: 1,
         is_bigram: false,
+        dp_rank_hosts: Vec::new(),
     };
     index.add_worker(url, Some(cfg)).await;
     assert_eq!(index.engine_reported_load().expected_count(), 1);
@@ -907,6 +961,7 @@ async fn remove_worker_clears_every_rank_before_returning() {
         block_size: 64,
         dp_size: 2,
         is_bigram: false,
+        dp_rank_hosts: Vec::new(),
     };
     index.add_worker(url, Some(cfg)).await;
 

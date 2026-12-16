@@ -119,7 +119,8 @@ template <
     uint32_t kOccupancy,
     Prologue PrologueT,
     Epilogue EpilogueT,
-    bool kPrefetchMetadata = false>
+    bool kPrefetchMetadata = false,
+    bool kPrePushed = false>
 AR_PUSH void fused_all_reduce_2shot(const __grid_constant__ PushParams<kWorldSize, PrologueT, EpilogueT> p) {
   using Tile = RowTile<kHiddenSize, kClusterSize>;
   __shared__ typename EpilogueT::template Smem<kClusterSize, Tile::kNumWarps> smem;
@@ -135,11 +136,14 @@ AR_PUSH void fused_all_reduce_2shot(const __grid_constant__ PushParams<kWorldSiz
   const auto epoch = PushEpoch<kWorldSize>{p.ws};
 
   const auto port = PushPort<bf16_t, kWorldSize>{p.ws.workspaces.data(), epoch.slot_offset(p.rank)};
-  auto partial = PrologueT{p.prologue, row, col, vid}.load();
-  if (is_owner) {
-    VecLamport<bf16_t>::clear_pos_zero(partial.data());
-  } else {
-    port.store(owner, vid, partial);
+  VecStorage<bf16_t> partial;
+  if constexpr (!kPrePushed) {
+    partial = PrologueT{p.prologue, row, col, vid}.load();
+    if (is_owner) {
+      VecLamport<bf16_t>::clear_pos_zero(partial.data());
+    } else {
+      port.store(owner, vid, partial);
+    }
   }
   const auto epilogue = EpilogueT{p.epilogue, row, col, vid};
 
@@ -148,7 +152,11 @@ AR_PUSH void fused_all_reduce_2shot(const __grid_constant__ PushParams<kWorldSiz
   const auto poll = PollPort<bf16_t, kWorldSize>{p.ws.workspaces[p.rank] + epoch.slot_offset(), p.ws.slot_bytes};
   VecStorage<bf16_t> x;
   if (is_owner) {
-    x = poll.wait_reduce_except(p.rank, vid, partial);
+    if constexpr (kPrePushed) {
+      x = poll.wait_reduce(vid);
+    } else {
+      x = poll.wait_reduce_except(p.rank, vid, partial);
+    }
     VecLamport<bf16_t>::clear_pos_zero(x.data());
 #pragma unroll
     for (uint32_t i = 1; i < kWorldSize; ++i) {  // rank-rotated order reduces fan-out contention across ranks
@@ -163,7 +171,11 @@ AR_PUSH void fused_all_reduce_2shot(const __grid_constant__ PushParams<kWorldSiz
 
   // restore the empty markers; every thread has read the epoch before the CTA counts itself in
   if (is_owner) {
-    poll.reset_except(p.rank, vid);
+    if constexpr (kPrePushed) {
+      poll.reset(vid);
+    } else {
+      poll.reset_except(p.rank, vid);
+    }
   } else {
     poll.reset(owner, vid);
   }

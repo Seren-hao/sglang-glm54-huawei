@@ -37,6 +37,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
     get_serving,
+    should_use_elastic_mooncake_ep,
 )
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import (
@@ -166,6 +167,12 @@ def init_parallel_runtime(
         server_args=server_args,
         gpu_id=get_device().gpu_id,
     )
+    if device == "cuda":
+        # Collectively allocate the interleave CP MNNVL multicast buffers before
+        # measuring pre_model_load_memory or capturing any CUDA graph.
+        from sglang.srt.layers.cp.cp_mnnvl_comm import initialize_cp_mnnvl_comm
+
+        initialize_cp_mnnvl_comm()
 
     # Pre-warm NCCL/RCCL/HCCL to eliminate cold-start latency in first request
     # Controlled by --pre-warm-nccl flag (default: enabled on AMD GPUs)
@@ -358,6 +365,11 @@ def _init_parallel_groups(
     if parallel.pp_stage_tp_sizes:
         rank = parallel.launch_world_rank
         world_size = sum(parallel.pp_stage_tp_sizes)
+    elastic_mooncake_ep_enabled = should_use_elastic_mooncake_ep(
+        max_ep_size=parallel.max_ep_size,
+        elastic_ep_initial_size=parallel.elastic_ep_initial_size,
+        tp_size=tp_size,
+    )
 
     init_distributed_environment(
         backend=backend,
@@ -369,6 +381,7 @@ def _init_parallel_groups(
         moe_a2a_backend=get_exec().moe.moe_a2a_backend,
         recovered_rank=is_ep_joiner,
         max_world_size=get_parallel().max_ep_size,
+        elastic_mooncake_ep_enabled=elastic_mooncake_ep_enabled,
     )
     initialize_model_parallel(
         enable_symm_mem=get_exec().comm.enable_symm_mem,

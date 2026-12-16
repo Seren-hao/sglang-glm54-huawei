@@ -1365,6 +1365,91 @@ def can_use_dp_reduce_scatter() -> bool:
     return parallel.tp_size == parallel.num_dp_ranks * parallel.attn_tp_size
 
 
+def dp_reduce_scatter_rank_invariant(
+    group: GroupCoordinator,
+    output: torch.Tensor,
+    input: torch.Tensor,
+    sizes: Optional[Sequence[int]] = None,
+) -> None:
+    """Reduce-scatter across ``group`` with destination-rank-invariant summation.
+
+    NCCL ring/tree reduce-scatter accumulates shards in a rank-dependent order,
+    causing 1-ULP BF16 differences across DP ranks that compound across layers.
+    """
+    world_size = group.world_size
+    if world_size == 1:
+        output.copy_(input)
+        return
+    if envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get():
+        if sizes is not None:
+            group.reduce_scatterv(input, output=output, sizes=list(sizes))
+        else:
+            group.reduce_scatter_tensor(output, input)
+        return
+    if input.is_cuda and not _is_hip and envs.SGLANG_OPT_DP_COLLECTIVES.get():
+        from sglang.srt.layers.communication.dp_collective import (
+            try_dp_reduce_scatter,
+        )
+
+        # sp_collective reduces producer ranks in fixed 0..W-1 FP32 order.
+        if try_dp_reduce_scatter(group, output, input, sizes):
+            return
+    src = input.contiguous()
+    if sizes is not None:
+        if len(sizes) != world_size:
+            raise ValueError(
+                f"dp_reduce_scatter_rank_invariant: len(sizes) ({len(sizes)}) != "
+                f"world_size ({world_size})"
+            )
+        total_rows = sum(sizes)
+        if src.shape[0] != total_rows:
+            raise ValueError(
+                f"dp_reduce_scatter_rank_invariant: input rows ({src.shape[0]}) != "
+                f"sum(sizes) ({total_rows})"
+            )
+        local_rows = output.shape[0]
+        if local_rows != sizes[group.rank_in_group]:
+            raise ValueError(
+                f"dp_reduce_scatter_rank_invariant: output rows ({local_rows}) != "
+                f"sizes[{group.rank_in_group}] ({sizes[group.rank_in_group]})"
+            )
+    if sizes is not None and len(set(sizes)) > 1:
+        local_rows = output.shape[0]
+        recv = torch.empty(
+            (world_size * local_rows, *src.shape[1:]),
+            dtype=src.dtype,
+            device=src.device,
+        )
+        torch.distributed.all_to_all_single(
+            recv,
+            src,
+            output_split_sizes=[local_rows] * world_size,
+            input_split_sizes=list(sizes),
+            group=group.device_group,
+        )
+        if local_rows == 0:
+            return
+        recv_view = recv.view(world_size, *output.shape)
+    else:
+        if output.numel() == 0:
+            return
+        if src.numel() != output.numel() * world_size:
+            raise ValueError(
+                f"dp_reduce_scatter_rank_invariant: input numel ({src.numel()}) != "
+                f"output numel ({output.numel()}) * world_size ({world_size})"
+            )
+        recv = torch.empty(
+            (world_size, *output.shape), dtype=src.dtype, device=src.device
+        )
+        group.all_to_all_single(recv.view(-1), src.view(-1))
+        recv_view = recv
+    # Producer-ordered [0..W-1] shards: identical local reduction order per rank.
+    if output.dtype == src.dtype:
+        torch.sum(recv_view, dim=0, out=output)
+    else:
+        output.copy_(torch.sum(recv_view, dim=0))
+
+
 def dp_reduce_scatter_tensor(output: torch.Tensor, input: torch.Tensor):
     _note_dp_gather_in_prefill_graph()
     parallel = get_parallel()
@@ -1382,15 +1467,17 @@ def dp_reduce_scatter_tensor(output: torch.Tensor, input: torch.Tensor):
         # the default reduce-scatter path if per-rank sizes are unavailable.
         sizes = get_dp_global_num_tokens()
         if sizes is not None:
-            get_parallel().tp_group.reduce_scatterv(input, output=output, sizes=sizes)
+            dp_reduce_scatter_rank_invariant(
+                parallel.tp_group, output, input, sizes=sizes
+            )
             return
-    if get_parallel().tp_size == get_parallel().attn_dp_size:
-        get_parallel().tp_group.reduce_scatter_tensor(output, input)
+    if parallel.tp_size == parallel.attn_dp_size:
+        dp_reduce_scatter_rank_invariant(parallel.tp_group, output, input)
     else:
-        scattered_local_tokens = input.tensor_split(get_parallel().tp_size)[
-            get_parallel().tp_rank
-        ]
-        get_parallel().tp_group.reduce_scatter_tensor(scattered_local_tokens, input)
+        scattered_local_tokens = input.tensor_split(parallel.tp_size)[parallel.tp_rank]
+        dp_reduce_scatter_rank_invariant(
+            parallel.tp_group, scattered_local_tokens, input
+        )
         if parallel.attn_cp_size > 1:
             # TP reduce-scatter splits each DP slot over CP x attention TP.
             # Restore both axes: decode (and warmup) holds the full DP slot on
@@ -1768,3 +1855,60 @@ def get_eager_max_batch_size(max_batch_size: int) -> int:
 
     max_batch_size = ceil_align(max_batch_size, get_parallel().attn_tp_size)
     return ceil_align(max_batch_size, get_cp_padding_align_size())
+
+
+def require_uniform_dp_decode_graph(*, moe_a2a_backend=None) -> bool:
+    """Whether DP ranks must agree on decode CUDA graph vs eager execution.
+
+    DeepGEMM MegaMoE persistent collectives bind ``kNumSMs`` differently
+    between decode CUDA graph replay (``reserved_num_sms > 0``) and eager
+    execution (``reserved_num_sms == 0``), so all DP ranks must take the same
+    path even when ``require_mlp_tp_gather`` is False. Other A2A backends
+    (DeepEP, Mooncake, MoRI, etc.) do not share this constraint.
+    """
+    from sglang.srt.layers.moe.utils import MoeA2ABackend, get_moe_a2a_backend
+
+    if moe_a2a_backend is None:
+        moe_a2a_backend = get_moe_a2a_backend()
+    elif not isinstance(moe_a2a_backend, MoeA2ABackend):
+        moe_a2a_backend = MoeA2ABackend(moe_a2a_backend)
+    return moe_a2a_backend.is_megamoe()
+
+
+def dp_ranks_can_run_decode_graph(
+    *,
+    require_mlp_sync: bool,
+    require_mlp_tp_gather: bool,
+    require_uniform_dp_decode_graph: bool,
+    max_bs: int,
+    capture_bs: list[int],
+    disable_padding: bool,
+    dp_num_tokens_cpu: Optional[list[int]],
+) -> bool:
+    """Return whether every DP rank's decode batch fits this runner's graphs.
+
+    Only active when ``require_uniform_dp_decode_graph`` is True (DeepGEMM
+    MegaMoE) alongside ``require_mlp_sync and not require_mlp_tp_gather``.
+    If one rank overflows ``max_bs`` (or misses an unpadded bucket) into eager
+    execution while another replays a decode CUDA graph, DeepGEMM MegaMoE
+    persistent collectives launch with mismatched ``kNumSMs`` across EP ranks
+    and deadlock. Non-MegaMoE backends (DeepEP, Mooncake, MoRI, etc.) keep
+    their independent per-rank graph eligibility.
+    """
+    if not (
+        require_mlp_sync
+        and not require_mlp_tp_gather
+        and require_uniform_dp_decode_graph
+    ):
+        return True
+    if not dp_num_tokens_cpu:
+        # DP-local draft forwards (e.g. DFlash, dense DSpark) run without
+        # cross-DP token counts and key their graphs solely by local batch size.
+        return True
+    max_dp_bs = max(dp_num_tokens_cpu)
+    if max_dp_bs > max_bs:
+        return False
+    if disable_padding:
+        captured = set(capture_bs)
+        return all(bs in captured for bs in dp_num_tokens_cpu)
+    return any(b >= max_dp_bs for b in capture_bs)

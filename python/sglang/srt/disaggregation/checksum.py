@@ -140,7 +140,13 @@ def _state_indices(
         if not rows:
             return window
         return [rows.get(t, window) for t in types]
-    if isinstance(pool, (DSATokenToKVPool, MiniMaxSparseKVPool)):
+    from sglang.srt.mem_cache.static_kv_storage import registers_plain_block_scales
+
+    # Block scales mirror _block_scale_suffix_payload: the pages past the decode
+    # prefix, which both peers pass as start_idx.
+    if isinstance(
+        pool, (DSATokenToKVPool, MiniMaxSparseKVPool)
+    ) or registers_plain_block_scales(pool):
         return _full_page_indices(scheduler, req, seq_len, start_idx)
     return None
 

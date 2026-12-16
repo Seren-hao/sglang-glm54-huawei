@@ -134,6 +134,10 @@ RUST_SERVER_UNSUPPORTED_ARGS = (
     "hf_chat_template_name",
     "enable_custom_logit_processor",
     "enable_return_routed_experts",
+    # The Rust server drops the request fields these act on
+    # (`return_indexer_topk`, `multi_item_delimiter_indices`).
+    "enable_return_indexer_topk",
+    "enable_mis",
     "enable_lora",
     "lora_paths",
     "tokenizer_mode",
@@ -406,13 +410,33 @@ def check_server_args(server_args: Any):
             )
         # TODO(yz-wqf): support PD disaggregation: each prefill stage sends its own
         # KV slice, so the sender and receiver layouts need a per-stage mapping.
+        allow_pp_spec = (
+            bool(cfg.speculative_algorithm)
+            and cfg.speculative_algorithm.upper() == "EAGLE"
+            and not cfg.enable_multi_layer_eagle
+            and not cfg.speculative_use_rejection_sampling
+            and not cfg.speculative_use_block_verification
+            and envs.SGLANG_ENABLE_PP_SPEC.get()
+        )
         if (
-            cfg.speculative_algorithm
+            (cfg.speculative_algorithm and not allow_pp_spec)
             or cfg.enable_unified_memory
             or cfg.disaggregation_mode != "null"
         ):
             raise ValueError(
-                "unequal-width pipeline stages currently support integrated target-only serving with static KV pools"
+                "unequal-width pipeline stages currently support integrated serving "
+                "with static KV pools (and EAGLE speculative decoding only when "
+                "SGLANG_ENABLE_PP_SPEC=1 without --speculative-use-rejection-sampling "
+                "or --speculative-use-block-verification)"
+            )
+        # TODO(yz-wqf): without loop CP, MegaMoE's local rows reach
+        # blend_cycle_output with the wrong count (64 vs 256 on 2/4/2).
+        if cfg.moe_a2a_backend == "megamoe" and not any(
+            size > 1 for size in cfg.pp_stage_cp_sizes or ()
+        ):
+            raise ValueError(
+                "unequal-width pipeline stages with MegaMoE require prefill CP on "
+                "the loop stage (e.g. --pp-stage-cp-sizes 1 4 1)"
             )
     elif not ep_offset_joiner_of(cfg):
         assert (cfg.tp_size * cfg.pp_size) % cfg.nnodes == 0, (
@@ -423,6 +447,15 @@ def check_server_args(server_args: Any):
         "pp_max_micro_batch_size must be a positive integer or None (for auto-compute). "
         f"Got: {cfg.pp_max_micro_batch_size}"
     )
+    if cfg.max_running_requests_cap is not None:
+        assert cfg.max_running_requests_cap >= 1, (
+            "max_running_requests_cap must be a positive integer or None. "
+            f"Got: {cfg.max_running_requests_cap}"
+        )
+        assert cfg.pp_size == 1, (
+            "max_running_requests_cap does not support pipeline parallelism; "
+            "use --pp-max-micro-batch-size instead."
+        )
 
     if cfg.device == "npu":
         from sglang.srt.hardware_backend.npu.compile_backend import (
@@ -560,8 +593,10 @@ def check_server_args(server_args: Any):
             "fcfs",
             "lof",
             "lpm",
+            "shortest-prefill-first",
         ], (
-            f"To use priority scheduling, schedule_policy must be 'fcfs', 'lof' or 'lpm'. '{cfg.schedule_policy}' is not supported."
+            f"To use priority scheduling, schedule_policy must be 'fcfs', 'lof', 'lpm' or 'shortest-prefill-first'. "
+            f"'{cfg.schedule_policy}' is not supported."
         )
         if cfg.enable_unified_memory and not cfg.disable_priority_preemption:
             logger.warning(

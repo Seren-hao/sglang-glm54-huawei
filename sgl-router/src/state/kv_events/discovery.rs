@@ -69,6 +69,22 @@ pub struct EventConfig {
     /// match the worker's stored hashes — otherwise cache-aware routing
     /// silently never matches and degrades to min-load.
     pub is_bigram: bool,
+    /// Optional per-DP-rank hosts for multi-node workers (indexed by
+    /// `dp_rank`). Empty on single-node workers or older `/server_info`
+    /// payloads, in which case every rank uses [`Self::host`].
+    pub dp_rank_hosts: Vec<String>,
+}
+
+impl EventConfig {
+    /// Host the router should dial for `dp_rank`: uses `dp_rank_hosts[dp_rank]`
+    /// when present and non-empty, otherwise falls back to [`Self::host`].
+    pub fn host_for_rank(&self, dp_rank: u32) -> &str {
+        self.dp_rank_hosts
+            .get(dp_rank as usize)
+            .filter(|h| !h.is_empty())
+            .map(String::as_str)
+            .unwrap_or(self.host.as_str())
+    }
 }
 
 /// Default timeout for the `/server_info` introspection request. The
@@ -207,6 +223,11 @@ struct ServerInfoResponse {
 /// blocks over token bigrams. Recognizes the engine's `is_eagle()` set
 /// (`EAGLE`, `EAGLE3`, `FROZEN_KV_MTP`, case-insensitive).
 ///
+/// This is only the initial guess. Hybrid-SSM models (Mamba/KDA layers) keep
+/// unigram keys even under EAGLE/MTP, so the index overrides it with the mode
+/// observed in the worker's `BlockStored` events
+/// ([`super::BlockSizeOracle::observe_bigram`]).
+///
 /// An *unrecognized* value that looks EAGLE-family (contains `EAGLE` or `MTP`)
 /// is logged loudly and treated as non-bigram — it most likely means a new
 /// EAGLE variant the router doesn't know yet, which would otherwise silently
@@ -305,6 +326,7 @@ mod tests {
                 block_size: 64,
                 dp_size: 2,
                 is_bigram: false,
+                dp_rank_hosts: Vec::new(),
             })
         );
     }

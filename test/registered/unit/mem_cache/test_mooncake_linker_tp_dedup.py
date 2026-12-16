@@ -13,7 +13,9 @@ from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
 )
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     MooncakeDirectLinker,
+    _resolve_cp_sharing,
     _storage_sharing,
+    _storage_suffix,
 )
 from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
     LinkerMLADedupBroadcaster,
@@ -253,6 +255,59 @@ class TestStorageSharing(CustomTestCase):
     def test_non_owner_rank_offloads_nothing(self):
         _, offload, _ = _sharing(tp_rank=3, tp_size=8, offload_owner=False)
         self.assertEqual(offload, set())
+
+    def test_full_page_cp_replicated_pools_share_cp0_key_and_single_writer(self):
+        for tp_rank in range(2):
+            for cp_rank in range(4):
+                owner, key_cp = _resolve_cp_sharing(
+                    rank_replicated=True,
+                    tp_rank=tp_rank,
+                    attn_cp_rank=cp_rank,
+                    kv_sharded=False,
+                    dcp_sharded=False,
+                )
+                self.assertEqual(owner, tp_rank == 0 and cp_rank == 0)
+                self.assertEqual(key_cp, 0)
+                self.assertEqual(
+                    _storage_suffix(
+                        rank_replicated=True,
+                        tp_rank=tp_rank,
+                        attn_cp_rank=key_cp,
+                        pp_rank=0,
+                    ),
+                    "cp0_pp0",
+                )
+        # Sharded KV drops the CP rank; DCP and non-replicated pools keep per-CP keys.
+        self.assertEqual(
+            _resolve_cp_sharing(
+                rank_replicated=True,
+                tp_rank=0,
+                attn_cp_rank=2,
+                kv_sharded=True,
+                dcp_sharded=False,
+            ),
+            (True, None),
+        )
+        self.assertEqual(
+            _resolve_cp_sharing(
+                rank_replicated=True,
+                tp_rank=0,
+                attn_cp_rank=2,
+                kv_sharded=False,
+                dcp_sharded=True,
+            ),
+            (True, 2),
+        )
+        self.assertEqual(
+            _resolve_cp_sharing(
+                rank_replicated=False,
+                tp_rank=1,
+                attn_cp_rank=2,
+                kv_sharded=False,
+                dcp_sharded=False,
+            ),
+            (True, 2),
+        )
 
 
 if __name__ == "__main__":

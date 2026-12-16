@@ -309,6 +309,18 @@ class MRotaryEmbedding(RotaryEmbedding):
             return query, key
         return self.forward_native(positions, query, key, fused_set_kv_buffer_arg)
 
+    def _can_use_1d_triton(self, positions: torch.Tensor, num_tokens: int) -> bool:
+        return (
+            bool(self.mrope_section)
+            and len(self.mrope_section) == 3
+            and self.rotary_dim == self.head_size
+            and self.head_size > 0
+            and (self.head_size & (self.head_size - 1)) == 0
+            and positions.ndim == 1
+            and positions.is_contiguous()
+            and positions.shape[0] == num_tokens
+        )
+
     def forward_cuda(
         self,
         positions: torch.Tensor,
@@ -323,12 +335,22 @@ class MRotaryEmbedding(RotaryEmbedding):
         if positions.ndim == 2 and self.mrope_section:
             return self.forward_triton(positions, query, key)
         if (
-            _is_hip
-            and self.mrope_section
+            (_is_hip or _is_cuda)
             and fused_set_kv_buffer_arg is None
-            and positions.is_contiguous()
-            and query.ndim == 2
-            and key.ndim == 2
+            and self._can_use_1d_triton(positions, query.shape[0])
+            and query.ndim == key.ndim
+            and key.shape[0] == query.shape[0]
+            and query.stride(-1) == 1
+            and key.stride(-1) == 1
+            and (
+                (query.ndim == 2 and query.is_contiguous() and key.is_contiguous())
+                or (
+                    _is_cuda
+                    and query.ndim == 3
+                    and query.shape[-1] == self.head_size
+                    and key.shape[-1] == self.head_size
+                )
+            )
         ):
             # Text positions are M-RoPE positions with equal rows: the fused kernel
             # then rotates every frequency by the token's position, as the native
@@ -403,7 +425,24 @@ class MRotaryEmbedding(RotaryEmbedding):
         would run the Triton kernel this rotates without its contiguous copies,
         bit for bit; elsewhere it runs ``forward`` and copies.
         """
-        if _is_cuda and positions.ndim == 2 and self.mrope_section and query.numel():
+        use_triton_2d = (
+            _is_cuda and positions.ndim == 2 and self.mrope_section and query.numel()
+        )
+        use_triton_1d = (
+            _is_cuda
+            and query.numel()
+            and self._can_use_1d_triton(positions, query.shape[0])
+            and key.shape[0] == query.shape[0]
+            and query.ndim == key.ndim == query_out.ndim == 3
+            and query.shape[-1] == self.head_size
+            and key.shape[-1] == self.head_size
+            and query_out.shape == query.shape
+            and {t.stride(-1) for t in (query, key, query_out)} == {1}
+        )
+        if use_triton_2d or use_triton_1d:
+            pos_2d = (
+                positions.unsqueeze(0).expand(3, -1) if use_triton_1d else positions
+            )
             self._match_cos_sin_cache_dtype(query)
             key_out = torch.empty(key.shape, dtype=key.dtype, device=key.device)
             triton_mrope_fused_into(
@@ -412,7 +451,7 @@ class MRotaryEmbedding(RotaryEmbedding):
                 query_out,
                 key_out,
                 self.cos_sin_cache,
-                positions,
+                pos_2d,
                 self.mrope_section,
                 self.rotary_dim,
                 self.mrope_interleaved,
@@ -433,9 +472,26 @@ class MRotaryEmbedding(RotaryEmbedding):
         """Rotate a single ``[tokens, heads, head_size]`` tensor (q_pe or k_pe alone)
         via ``triton_mrope_fused_into`` with bit-exact parity to joint ``forward``."""
         assert self.mrope_section
+        if x.shape[0] == 0:
+            return torch.empty(x.shape, dtype=x.dtype, device=x.device)
         self._match_cos_sin_cache_dtype(x)
+        empty = torch.empty(
+            (x.shape[0], 0, self.head_size), dtype=x.dtype, device=x.device
+        )
+        if (
+            self.rotary_dim != self.head_size
+            or x.ndim != 3
+            or x.shape[-1] != self.head_size
+            or x.stride(-1) != 1
+            or (
+                positions.ndim == 1
+                and not self._can_use_1d_triton(positions, x.shape[0])
+            )
+        ):
+            return self.forward_native(positions, x, empty)[0]
+        if positions.ndim == 1:
+            positions = positions.unsqueeze(0).expand(3, -1)
         x_out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
-        empty = torch.empty((x.shape[0], 0, x.shape[2]), dtype=x.dtype, device=x.device)
         triton_mrope_fused_into(
             x,
             empty,

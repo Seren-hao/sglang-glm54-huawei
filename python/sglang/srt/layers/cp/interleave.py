@@ -43,6 +43,13 @@ from sglang.srt.layers.cp.base import (
     CPAttentionBackendKind,
     get_cp_strategy,
 )
+from sglang.srt.layers.cp.cp_mnnvl_comm import (
+    CP_MNNVL_CHANNEL_INDEXER,
+    CP_MNNVL_CHANNEL_KV,
+    CP_MNNVL_CHANNEL_PRIMARY,
+    try_cp_mnnvl_all_gather_interleave,
+    try_cp_mnnvl_all_gather_rank_major,
+)
 from sglang.srt.layers.cp.padding import pad_local_rows
 from sglang.srt.layers.dp_attention import (
     attn_cp_all_gather_into_tensor,
@@ -61,13 +68,13 @@ def attn_cp_interleave_gather(hidden_states: torch.Tensor):
     shard when dense FFNs run over TP, and is not a CP collective's output size.
     """
     parallel = get_parallel()
-    with use_symmetric_memory(
-        parallel.attn_cp_group, disabled=not is_allocation_symmetric()
-    ):
+    cp_group = parallel.attn_cp_group
+    with use_symmetric_memory(cp_group, disabled=not is_allocation_symmetric()):
         gathered = hidden_states.new_empty(
             (hidden_states.shape[0] * parallel.attn_cp_size, *hidden_states.shape[1:])
         )
-    attn_cp_all_gather_into_tensor(gathered, hidden_states.contiguous())
+    if not try_cp_mnnvl_all_gather_rank_major(cp_group, hidden_states, gathered):
+        attn_cp_all_gather_into_tensor(gathered, hidden_states.contiguous())
     return gathered
 
 
@@ -210,7 +217,6 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         per_rank_actual_token = [
             base_len + (rank < extra) for rank in range(self.cp_size)
         ]
-
         return InterleaveContextParallelMetadata(
             per_rank_actual_token=per_rank_actual_token,
             max_rank_len=[max(per_rank_actual_token)] * self.cp_size,
@@ -295,11 +301,24 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         return self._gather_interleaved_tensor(x, forward_batch)
 
     def gather_kv_cache(
-        self, x: Any, forward_batch, stream: Optional[Any] = None
+        self,
+        x: Any,
+        forward_batch,
+        stream: Optional[Any] = None,
+        *,
+        mnnvl_channel: int = CP_MNNVL_CHANNEL_PRIMARY,
     ) -> Any:
-        return self._gather_interleaved_tensor(x, forward_batch)
+        return self._gather_interleaved_tensor(
+            x, forward_batch, mnnvl_channel=mnnvl_channel
+        )
 
-    def _gather_interleaved_tensor(self, x: Any, forward_batch) -> Any:
+    def _gather_interleaved_tensor(
+        self,
+        x: Any,
+        forward_batch,
+        *,
+        mnnvl_channel: int = CP_MNNVL_CHANNEL_PRIMARY,
+    ) -> Any:
         metadata = getattr(forward_batch, "attn_cp_metadata", None)
         if metadata is None:
             raise RuntimeError("Interleave CP gather requires attn_cp_metadata.")
@@ -334,21 +353,33 @@ class InterleaveCPStrategy(ContextParallelStrategy):
             padded_x = x.new_zeros((physical_rank_len, *x.shape[1:]))
             padded_x[:local_logical_len] = x[:local_logical_len]
 
-        with use_symmetric_memory(
-            get_parallel().attn_cp_group, disabled=not is_allocation_symmetric()
-        ):
+        actual = metadata.per_rank_actual_token
+        equal_lengths = (
+            metadata.gather_index is None
+            and total_tokens == self.cp_size * physical_rank_len
+            and all(int(n) == physical_rank_len for n in actual)
+        )
+        cp_group = get_parallel().attn_cp_group
+        if equal_lengths:
+            fused = try_cp_mnnvl_all_gather_interleave(
+                cp_group, padded_x, channel=mnnvl_channel
+            )
+            if fused is not None:
+                return fused
+
+        with use_symmetric_memory(cp_group, disabled=not is_allocation_symmetric()):
             gathered = x.new_empty((self.cp_size * physical_rank_len, *x.shape[1:]))
-        attn_cp_all_gather_into_tensor(gathered, padded_x.contiguous())
+        if not try_cp_mnnvl_all_gather_rank_major(
+            cp_group, padded_x, gathered, channel=mnnvl_channel
+        ):
+            attn_cp_all_gather_into_tensor(gathered, padded_x.contiguous())
 
         if metadata.gather_index is not None:
             return gathered.index_select(0, metadata.gather_index)
 
         # Equal per-rank lengths: one interleave copy restores the original
         # token order; cheaper than the index_select fallback below.
-        actual = metadata.per_rank_actual_token
-        if total_tokens == self.cp_size * physical_rank_len and all(
-            int(n) == physical_rank_len for n in actual
-        ):
+        if equal_lengths:
             if _use_interleave_rows(gathered):
                 from sglang.kernels.ops.memory.interleave_rows import interleave_rows
 
@@ -369,8 +400,10 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         return [CPAttentionBackendKind.DSA]
 
     def materialize_full_indexer_k_cache(self, key: Any, forward_batch) -> Any:
-        return self.gather_kv_cache(
-            key.contiguous(), forward_batch, torch.cuda.current_stream()
+        return self._gather_interleaved_tensor(
+            key.contiguous(),
+            forward_batch,
+            mnnvl_channel=CP_MNNVL_CHANNEL_INDEXER,
         )
 
     def run_attention(
@@ -483,11 +516,18 @@ class DSAInterleaveCPIndexerOverlap:
         self._kv_local_ref = None
 
     def can_early_kv_gather(self, *, defer_materialization: bool) -> bool:
-        """Whether an eager interleave-CP skip-topk layer can launch the KV all-gather
-        as soon as local k_nope/k_pe are ready (overlapping with local MLA Q-prep)."""
-        from sglang.srt.model_executor.runner import get_is_capture_mode
-        from sglang.srt.model_executor.runner_utils.prefill_graph import (
-            is_in_prefill_graph_scope,
+        """Whether an interleave-CP skip-topk layer can launch the KV all-gather
+        as soon as local k_nope/k_pe are ready (overlapping with local MLA Q-prep).
+
+        Disabled under CUDA graph capture / breakable / piecewise graphs: side-stream
+        allocations with record_stream inside capture bloat the graph pool across
+        buckets; prepare_qkv still packs local KV to raw FP8 on the current stream
+        before the CP gather."""
+        from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+            is_in_tc_piecewise_cuda_graph,
+        )
+        from sglang.srt.model_executor.runner_utils.capture_mode import (
+            get_is_capture_mode,
         )
         from sglang.srt.utils import is_cuda
 
@@ -497,7 +537,7 @@ class DSAInterleaveCPIndexerOverlap:
             and is_interleave_extend(self.forward_batch)
             and not get_is_capture_mode()
             and not is_in_breakable_cuda_graph()
-            and not is_in_prefill_graph_scope()
+            and not is_in_tc_piecewise_cuda_graph()
         )
 
     def start_kv_gather(self, k_nope: torch.Tensor, k_pe: torch.Tensor) -> None:
@@ -513,12 +553,18 @@ class DSAInterleaveCPIndexerOverlap:
             if kv_local.dtype == torch.float8_e4m3fn:
                 kv_full = (
                     get_cp_strategy()
-                    .gather_kv_cache(kv_local.view(torch.uint8), self.forward_batch)
+                    .gather_kv_cache(
+                        kv_local.view(torch.uint8),
+                        self.forward_batch,
+                        mnnvl_channel=CP_MNNVL_CHANNEL_KV,
+                    )
                     .view(kv_local.dtype)
                 )
             else:
                 kv_full = get_cp_strategy().gather_kv_cache(
-                    kv_local, self.forward_batch
+                    kv_local,
+                    self.forward_batch,
+                    mnnvl_channel=CP_MNNVL_CHANNEL_KV,
                 )
         self._kv_local_ref = kv_local
         self._kv_pending = kv_full
@@ -658,6 +704,35 @@ class DSAInterleaveCPIndexerOverlap:
         if self._kv is not None:
             k_nope = self._kv[..., : attention.kv_lora_rank].unsqueeze(1)
             k_pe = self._kv[..., attention.kv_lora_rank :].unsqueeze(1)
+        elif (
+            not defer_materialization
+            and attention.save_kv_cache
+            and self._uses_raw_fp8_kv()
+            and k_nope.dtype != torch.float8_e4m3fn
+            and is_interleave_extend(self.forward_batch)
+        ):
+            # Pack local KV to raw FP8 before the CP all-gather so 24K/32K
+            # stay inside the 24 MiB MNNVL channel and skip redundant full-seq
+            # BF16->FP8 casts on every rank.
+            kv_local = self._pack_local_kv(k_nope, k_pe)
+            if kv_local.dtype == torch.float8_e4m3fn:
+                kv_full = (
+                    get_cp_strategy()
+                    .gather_kv_cache(
+                        kv_local.view(torch.uint8),
+                        self.forward_batch,
+                        mnnvl_channel=CP_MNNVL_CHANNEL_KV,
+                    )
+                    .view(kv_local.dtype)
+                )
+            else:
+                kv_full = get_cp_strategy().gather_kv_cache(
+                    kv_local,
+                    self.forward_batch,
+                    mnnvl_channel=CP_MNNVL_CHANNEL_KV,
+                )
+            k_nope = kv_full[..., : attention.kv_lora_rank].unsqueeze(1)
+            k_pe = kv_full[..., attention.kv_lora_rank :].unsqueeze(1)
         else:
             k_nope, k_pe = prepare_kv_for_attention(
                 attention,
@@ -713,10 +788,16 @@ def run_indexer_with_kv_gather(
             if kv_local.dtype == torch.float8_e4m3fn:
                 return (
                     get_cp_strategy()
-                    .gather_kv_cache(kv_local.view(torch.uint8), forward_batch)
+                    .gather_kv_cache(
+                        kv_local.view(torch.uint8),
+                        forward_batch,
+                        mnnvl_channel=CP_MNNVL_CHANNEL_KV,
+                    )
                     .view(kv_local.dtype)
                 )
-            return get_cp_strategy().gather_kv_cache(kv_local, forward_batch)
+            return get_cp_strategy().gather_kv_cache(
+                kv_local, forward_batch, mnnvl_channel=CP_MNNVL_CHANNEL_KV
+            )
 
     try:
         kv_full = gather_kv()

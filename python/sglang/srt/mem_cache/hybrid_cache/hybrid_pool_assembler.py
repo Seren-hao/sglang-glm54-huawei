@@ -212,7 +212,11 @@ def build_kv_host_pool(
     host_pool = kv_host_pool_cls(
         host_input,
         get_memory().hicache_ratio,
-        get_memory().hicache_size if host_size is None else host_size,
+        (
+            get_memory().hicache_size
+            if host_size is None or (host_size == 0 and kv_pool.layer_num == 0)
+            else host_size
+        ),
         page_size,
         get_memory().hicache_mem_layout,
         allocator_type=_get_allocator_type(),
@@ -1836,9 +1840,16 @@ def build_unified_host_stack(
 
     def build_host(name, drafts):
         layout = storage.host_layout(name)
+        view = storage.view(name)
+        resolved_size = (
+            memory.hicache_size
+            if host_sizes[name] is None
+            or (host_sizes[name] == 0 and getattr(view, "layer_num", None) == 0)
+            else host_sizes[name]
+        )
         options = HostPoolOptions(
             ratio=memory.hicache_ratio,
-            size=memory.hicache_size if host_sizes[name] is None else host_sizes[name],
+            size=resolved_size,
             page_size=page_size,
             layout=memory.hicache_mem_layout,
             allocator_type=_get_allocator_type(),

@@ -232,9 +232,19 @@ from sglang.srt.model_executor.forward_context import (
     get_token_to_kv_pool,
 )
 from sglang.srt.model_executor.runner import get_is_capture_mode
+from sglang.srt.model_executor.runner_utils import capture_mode as _capture_mode_mod
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+
+
+def _is_real_capture_mode() -> bool:
+    """True only during real graph capture, not BCG eager replay breaks."""
+    return _capture_mode_mod.is_capture_mode or (
+        (_is_cuda or _is_hip)
+        and torch.cuda.is_available()
+        and torch.cuda.is_current_stream_capturing()
+    )
 
 
 DUAL_STREAM_TOKEN_THRESHOLD = 1024 if _is_cuda else 0
@@ -372,6 +382,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     _hist_topk = None
     fp4_index_k = False
     rocm_nope_prologue = None
+    # gfx950 prefill top-k without the logits matrix (filter_topk_usable)
+    _filter_topk = False
     # One measured budget per device for the process lifetime.
     _mqa_logits_budget_bytes: Dict[int, int] = {}
 
@@ -772,8 +784,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             and max_seq_len >= (393216 if mx_logits else 196608)
             and isinstance(metadata, DSAIndexerMetadata)
             and not metadata.force_unfused_topk
-            and not get_is_capture_mode()
-            and not torch.cuda.is_current_stream_capturing()
+            and not _is_real_capture_mode()
         )
 
     def _init_flashindexer_gate(self) -> None:
@@ -964,17 +975,17 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         return self.wk_weights_proj(x)[0]
 
     def _apply_ssmax_to_head_gates(
-        self, weights_raw: torch.Tensor, positions: torch.Tensor
+        self,
+        weights_raw: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
     ) -> torch.Tensor:
         # SSMax scales each query head by log(pos + 1) * s + b. The factor must be
         # positive (checked at load): relu(c * q.k) = c * relu(q.k) moves it onto the gate.
         if self.ssmax_scaling_s is None:
             return weights_raw
-        factor = (
-            torch.log1p(positions.to(torch.float32)).unsqueeze(-1)
-            * self.ssmax_scaling_s
-            + self.ssmax_scaling_b
-        )
+        log1p_pos = forward_batch.get_ssmax_log1p_positions(positions)
+        factor = log1p_pos.unsqueeze(-1) * self.ssmax_scaling_s + self.ssmax_scaling_b
         return (weights_raw.to(torch.float32) * factor).to(weights_raw.dtype)
 
     def _fused_k_weights(
@@ -1347,7 +1358,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             self._update_rope_guarded(query[..., : self.rope_head_dim], q_rope)
             self._update_rope_guarded(key[..., : self.rope_head_dim], k_rope)
         if weights_raw is not None:
-            weights_raw = self._apply_ssmax_to_head_gates(weights_raw, positions)
+            weights_raw = self._apply_ssmax_to_head_gates(
+                weights_raw, positions, forward_batch
+            )
 
         if enable_dual_stream:
             current_stream = torch.cuda.current_stream()
@@ -1517,7 +1530,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             if num_tokens is not None:
                 key = key[:num_tokens]
                 weights_raw = weights_raw[:num_tokens]
-            weights_raw = self._apply_ssmax_to_head_gates(weights_raw, positions)
+            weights_raw = self._apply_ssmax_to_head_gates(
+                weights_raw, positions, forward_batch
+            )
             self._fused_k_prepare_and_store(
                 key,
                 positions,
@@ -1545,7 +1560,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if num_tokens is not None:
             key = key[:num_tokens]
             weights_raw = weights_raw[:num_tokens]
-        weights_raw = self._apply_ssmax_to_head_gates(weights_raw, positions)
+        weights_raw = self._apply_ssmax_to_head_gates(
+            weights_raw, positions, forward_batch
+        )
 
         # Issued after the main GEMM so the join stays on the main lane at graph replay.
         with torch.cuda.stream(self.alt_stream):
@@ -2241,15 +2258,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         # Graph capture cannot sync the host; use the static guard and do not
         # cache it, so the first eager prefill still measures the real budget.
-        # gfx950 breakable-graph replay keeps the capture mode on while this runs eagerly.
-        if (
-            torch.cuda.is_current_stream_capturing()
-            if _is_gfx95_supported
-            else (
-                get_is_capture_mode()
-                or (_is_cuda and torch.cuda.is_current_stream_capturing())
-            )
-        ):
+        # Breakable-graph replay keeps get_is_capture_mode() on while eager
+        # breaks run outside stream capture, so gate on real capture only.
+        if _is_real_capture_mode():
             return mqa_logits_static_budget_bytes(device_index=device_index)
 
         budget_bytes = mqa_logits_budget_bytes(
@@ -2445,6 +2456,23 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         elem_bytes = (
             MQA_LOGITS_BF16_BYTES_PER_ELEM if bf16_logits else MQA_LOGITS_BYTES_PER_ELEM
         )
+        # Unfused or legacy sgl-kernel top-k casts bf16 logits to fp32 (score.float()),
+        # keeping both bf16 and fp32 live at once; bound chunking by the 4B fp32 copy.
+        bf16_topk_casts_fp32 = (
+            bf16_logits
+            and metadata.topk_backend.is_sgl_kernel()
+            and (
+                metadata.force_unfused_topk
+                or not envs.SGLANG_DSA_FUSE_TOPK.get()
+                or not metadata.topk_backend.should_use_topk_v2()
+            )
+        )
+        budget_elem_bytes = (
+            elem_bytes + MQA_LOGITS_BYTES_PER_ELEM
+            if bf16_topk_casts_fp32
+            else elem_bytes
+        )
+        budget_scale = 2 if (bf16_logits and not bf16_topk_casts_fp32) else 1
         use_cuda_scratch = _is_cuda and not _is_hip and not _is_xpu
         scratch_cap_bytes = 0
 
@@ -2453,8 +2481,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             budget = self._get_mqa_logits_budget_bytes(device_index)
             if use_cuda_scratch:
                 scratch_cap_bytes = min(budget, MQA_LOGITS_SCRATCH_MAX_BYTES)
-                return scratch_cap_bytes * (2 if bf16_logits else 1)
-            return budget * (2 if bf16_logits else 1)
+                return scratch_cap_bytes * budget_scale
+            return budget * budget_scale
 
         need_chunk, logits_budget_bytes = mqa_logits_should_chunk(
             num_rows=row_hi - row_lo,
@@ -2466,7 +2494,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             total_alloc = mqa_logits_alloc_bytes(
                 num_rows=row_hi - row_lo,
                 num_cols=k_offset,
-                elem_bytes=elem_bytes,
+                elem_bytes=budget_elem_bytes,
             )
             if total_alloc > scratch_cap_bytes:
                 need_chunk = True
@@ -2544,7 +2572,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     num_rows=row_hi - row_lo,
                     num_cols=k_offset,
                     budget_bytes=scratch_cap_bytes,
-                    elem_bytes=elem_bytes,
+                    elem_bytes=budget_elem_bytes,
                     sm_count=self.sm_count,
                 )
             else:
@@ -2577,9 +2605,30 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 )
             dst_base = row_lo
 
+        filter_topk = (
+            _is_gfx95_supported
+            and global_topk_offset is not None
+            and dst.is_contiguous()
+            and dsa_indexer_hip.filter_topk_usable(
+                self, metadata, forward_batch, row_hi - row_lo, k_offset
+            )
+        )
+        if filter_topk and need_chunk:
+            max_rows = dsa_indexer_hip.filter_topk_max_rows(
+                int(logits_budget_bytes), kv_fp8[0].shape[0], row_hi - row_lo
+            )
         start = row_lo
         while start < row_hi:
             end = min(start + max_rows, row_hi)
+
+            if filter_topk:
+                dsa_indexer_hip.filter_topk(
+                    self, q_fp8[start:end], weights[start:end], kv_fp8,
+                    ks[start:end], ke[start:end], global_topk_offset[start:end],
+                    dst[start - dst_base : end - dst_base],
+                )  # fmt: skip
+                start = end
+                continue
 
             with self._with_real_sm_count():
                 if _is_gfx95_supported:
@@ -2894,10 +2943,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
         if not (_is_cuda or _is_gfx95_supported) or self.tp_split_min_rows is None:
             return None
-        # gfx950 breakable-graph replay keeps the capture mode on while this runs eagerly.
-        if (get_is_capture_mode() and not _is_gfx95_supported) or (
-            torch.cuda.is_current_stream_capturing()
-        ):
+        # Breakable-graph replay keeps get_is_capture_mode() on while eager breaks run.
+        if _is_real_capture_mode():
             return None
         group = get_parallel().attn_tp_group
         tp = group.world_size

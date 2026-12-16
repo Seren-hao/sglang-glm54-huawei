@@ -207,31 +207,45 @@ def test_oproj_push_scope_is_instance_scoped_and_cleans_up(monkeypatch):
     fusion_b = custom.CustomAllReduceFusion(hidden_size=8, defers_finalize=False)
     pushed_a = torch.ones(2, 8, dtype=torch.bfloat16)
     pushed_b = torch.full((2, 8), 2.0, dtype=torch.bfloat16)
-    seq = iter([pushed_a, pushed_b])
-    monkeypatch.setattr(custom, "oproj_push", lambda o_proj, x: next(seq))
+    keep_a = (torch.zeros(2, 8),)
+    keep_b = (torch.zeros(2, 8),)
+    seq = iter([(pushed_a, keep_a), (pushed_b, keep_b)])
+    monkeypatch.setattr(
+        custom, "_oproj_push_with_keepalive", lambda o_proj, x: next(seq)
+    )
+    monkeypatch.setattr(custom, "uses_small_m_block_fp8_gemv", lambda op: False)
+    monkeypatch.setattr(
+        custom, "select_mxfp8_small_m_push_config", lambda m, n, k: (8, 8, 2, 1)
+    )
+    monkeypatch.setattr(custom, "get_parallel", lambda: SimpleNamespace(tp_size=8))
+    fake_oproj = SimpleNamespace(weight=SimpleNamespace(shape=(6144, 2048)))
 
     attn_a = SimpleNamespace(o_proj_push=None)
     attn_b = SimpleNamespace(o_proj_push=None)
-    with fusion_a.oproj_push_scope(attn_a, object()):
+    with fusion_a.oproj_push_scope(attn_a, fake_oproj):
         out_a = attn_a.o_proj_push(torch.zeros(2, 8))
-        with fusion_b.oproj_push_scope(attn_b, object()):
+        with fusion_b.oproj_push_scope(attn_b, fake_oproj):
             out_b = attn_b.o_proj_push(torch.zeros(2, 8))
-            assert fusion_b._take_oproj_pushed(out_b) is True
+            taken_b, got_keep_b = fusion_b._take_oproj_pushed(out_b)
+            assert taken_b is True and got_keep_b is keep_b
         assert attn_b.o_proj_push is None
-        assert fusion_a._take_oproj_pushed(out_a) is True
+        taken_a, got_keep_a = fusion_a._take_oproj_pushed(out_a)
+        assert taken_a is True and got_keep_a is keep_a
     assert attn_a.o_proj_push is None
 
     # Unconsumed push raises on normal exit and clears state.
-    monkeypatch.setattr(custom, "oproj_push", lambda o_proj, x: pushed_a)
+    monkeypatch.setattr(
+        custom, "_oproj_push_with_keepalive", lambda o_proj, x: (pushed_a, keep_a)
+    )
     with pytest.raises(RuntimeError, match="no FFN-input boundary took"):
-        with fusion_a.oproj_push_scope(attn_a, object()):
+        with fusion_a.oproj_push_scope(attn_a, fake_oproj):
             attn_a.o_proj_push(torch.zeros(2, 8))
     assert attn_a.o_proj_push is None
     assert fusion_a._oproj_pushed is None
 
     # Exception inside scope drops pending push cleanly instead of masking it.
     with pytest.raises(ValueError, match="boom"):
-        with fusion_a.oproj_push_scope(attn_a, object()):
+        with fusion_a.oproj_push_scope(attn_a, fake_oproj):
             attn_a.o_proj_push(torch.zeros(2, 8))
             raise ValueError("boom")
     assert attn_a.o_proj_push is None
@@ -301,6 +315,246 @@ def test_litetopk_indexer_scratch_is_keyed_per_device(monkeypatch):
     f1 = fp4_indexer._sched_workspace(dev1)
     assert f0 is not f1
     assert f0.dev == dev0 and f1.dev == dev1
+
+
+@pytest.mark.parametrize(
+    "m,expected",
+    [
+        (0, None),
+        (1, (8, 8, 2, 1)),
+        (8, (8, 8, 2, 1)),
+        (9, (16, 8, 2, 1)),
+        (16, (16, 8, 2, 1)),
+        (17, (32, 8, 1, 1)),
+        (24, (32, 8, 1, 1)),
+        (25, (32, 8, 1, 1)),
+        (32, (32, 8, 1, 1)),
+        (33, (64, 6, 1, 1)),
+        (48, (64, 6, 1, 1)),
+        (64, (64, 6, 1, 1)),
+        (65, None),
+    ],
+)
+def test_select_mxfp8_small_m_push_config_buckets(m, expected):
+    from sglang.kernels.ops.gemm.mxfp8_small_m_gemm_push_sm100 import (
+        select_mxfp8_small_m_push_config,
+    )
+
+    assert select_mxfp8_small_m_push_config(m, 6144, 2048) == expected
+    assert select_mxfp8_small_m_push_config(m, 4096, 2048) is None
+
+
+@pytest.mark.parametrize(
+    "rows,use_block_fp8,use_mxfp8,expected",
+    [
+        # Block-FP8 GEMV push only serves 1-shot rows (< 25 at TP8).
+        (16, True, False, True),
+        (24, True, False, True),
+        (25, True, False, False),
+        (32, True, False, False),
+        # MXFP8 small-M push serves both 1-shot (<=24) and 2-shot (25..64) rows.
+        (16, False, True, True),
+        (24, False, True, True),
+        (25, False, True, True),
+        (32, False, True, True),
+        (64, False, True, True),
+    ],
+)
+def test_ffn_input_takes_push_gates_two_shot_by_producer(
+    provider, monkeypatch, rows, use_block_fp8, use_mxfp8, expected
+):
+    from sglang.srt.layers.linear import RowParallelLinear
+
+    p = provider
+    p.parallel.tp_size = 8
+    p.parallel.attn_tp_size = 8
+    p.batch.input_ids = torch.zeros(rows)
+    p.fusion = custom.CustomAllReduceFusion(
+        hidden_size=6144,
+        defers_finalize=True,
+        max_rows=28,
+        multinode_max_rows=64,
+    )
+    monkeypatch.setattr(custom, "is_fused_all_reduce_multinode", lambda: True)
+    monkeypatch.setattr(custom.ar_fusion, "get_registered_comm", lambda tp: object())
+    monkeypatch.setattr(custom, "uses_small_m_block_fp8_gemv", lambda op: use_block_fp8)
+    monkeypatch.setattr(custom, "can_use_fp8_block_gemv", lambda m, n, k: use_block_fp8)
+    monkeypatch.setattr(
+        custom, "_uses_small_m_mxfp8_oproj_push", lambda op, m: use_mxfp8
+    )
+
+    fake_oproj = object.__new__(RowParallelLinear)
+    fake_oproj.__dict__["weight"] = SimpleNamespace(shape=(6144, 2048))
+
+    assert p.fusion.ffn_input_takes_push(p.plan, p.batch, fake_oproj) is expected
+
+
+@pytest.mark.parametrize(
+    "rows,expected_two_shot", [(4, False), (24, False), (25, True), (64, True)]
+)
+def test_ar_fusion_prepushed_forwards_two_shot(monkeypatch, rows, expected_two_shot):
+    from sglang.srt.layers.communication import ar_fusion
+
+    called = []
+
+    def _fake_prepushed(*args, **kwargs):
+        called.append(kwargs)
+        res = args[2]
+        if kwargs.get("mxfp8_quant"):
+            return (
+                torch.empty_like(res),
+                torch.empty_like(res),
+                (
+                    torch.empty_like(res, dtype=torch.uint8),
+                    torch.empty(1, dtype=torch.uint8),
+                ),
+            )
+        return torch.empty_like(res), torch.empty_like(res)
+
+    monkeypatch.setattr(ar_fusion._COMMS, "get", lambda ws: object())
+    monkeypatch.setattr(
+        ar_fusion.fused_all_reduce.push,
+        "all_reduce_residual_norm_prepushed",
+        _fake_prepushed,
+    )
+    pushed = torch.empty((rows, 6144), dtype=torch.bfloat16)
+    residual = torch.empty((rows, 6144), dtype=torch.bfloat16)
+    gamma = torch.ones(6144, dtype=torch.bfloat16)
+
+    ar_fusion.all_reduce_residual_norm_prepushed.__wrapped__(
+        8, pushed, residual, gamma, 1e-6
+    )
+    ar_fusion.all_reduce_residual_norm_prepushed_mxfp8.__wrapped__(
+        8, pushed, residual, gamma, 1e-6
+    )
+    assert [c["two_shot"] for c in called] == [expected_two_shot, expected_two_shot]
+    assert ar_fusion.uses_two_shot(8, rows) is expected_two_shot
+
+
+def test_oproj_push_keeps_temporary_mxfp8_inputs_alive_until_consumer_launches(
+    provider, monkeypatch
+):
+    """Temporary q_x/sf_x quantized from BF16 must stay referenced across the overlapping
+    pre-pushed consumer allocation/launch (PDL overlap safety) and be released after."""
+    import gc
+    import weakref
+
+    p = provider
+    p.parallel.tp_size = 8
+    p.parallel.attn_tp_size = 8
+    p.fusion = custom.CustomAllReduceFusion(
+        hidden_size=6144,
+        defers_finalize=False,
+        max_rows=28,
+        multinode_max_rows=64,
+    )
+    p.fusion.ffn_input_mxfp8 = True
+    p.batch.input_ids = torch.zeros(32)
+    monkeypatch.setattr(custom, "is_fused_all_reduce_multinode", lambda: True)
+    monkeypatch.setattr(custom.ar_fusion, "get_registered_comm", lambda tp: object())
+    monkeypatch.setattr(custom, "uses_small_m_block_fp8_gemv", lambda op: False)
+
+    weak_refs: list[weakref.ref] = []
+
+    def _fake_quant(x2, is_sf_swizzled_layout=True, alignment=32):
+        q = torch.empty((x2.shape[0], x2.shape[1]), dtype=torch.uint8)
+        sf = torch.empty((128 * (x2.shape[1] // 32),), dtype=torch.uint8)
+        weak_refs.extend([weakref.ref(q), weakref.ref(sf)])
+        return q, sf
+
+    import sglang.srt.layers.quantization.fp8_utils as fp8_utils
+
+    monkeypatch.setattr(
+        fp8_utils, "flashinfer_mxfp8_quantize", _fake_quant, raising=False
+    )
+    monkeypatch.setattr(
+        custom,
+        "mxfp8_small_m_gemm_push_sm100",
+        lambda q_x, sf_x, w, w_sf, comm, tp, **kw: torch.empty(
+            (q_x.shape[0], 6144), dtype=torch.bfloat16
+        ),
+    )
+
+    alive_during_consumer = []
+
+    def _fake_consumer(world_size, pushed, residual, norm_weight, eps):
+        gc.collect()
+        alive_during_consumer.append([r() is not None for r in weak_refs])
+        return (
+            torch.empty_like(residual),
+            torch.empty_like(residual),
+            torch.empty_like(residual, dtype=torch.uint8),
+            torch.empty(1, dtype=torch.uint8),
+        )
+
+    monkeypatch.setattr(
+        custom.ar_fusion, "all_reduce_residual_norm_prepushed_mxfp8", _fake_consumer
+    )
+
+    fake_oproj = SimpleNamespace(
+        weight=torch.empty((6144, 2048), dtype=torch.uint8),
+        weight_scale_inv_swizzled=torch.empty(1, dtype=torch.uint8),
+    )
+    attn = SimpleNamespace(o_proj_push=None)
+    residual = torch.zeros((32, 6144), dtype=torch.bfloat16)
+    with p.fusion.oproj_push_scope(attn, fake_oproj):
+        pushed = attn.o_proj_push(torch.zeros((32, 2048), dtype=torch.bfloat16))
+        gc.collect()
+        assert all(r() is not None for r in weak_refs)
+        out, res = p.fusion._ffn_input_add_norm(p.plan, pushed, residual, p.batch)
+    assert alive_during_consumer == [[True, True]]
+    assert out.shape == residual.shape and res.shape == residual.shape
+    gc.collect()
+    assert all(r() is None for r in weak_refs)
+
+
+def test_oproj_push_scope_falls_back_on_block_fp8_row_mismatch_and_respects_custom_threshold(
+    provider, monkeypatch
+):
+    """A custom two_shot_min_tokens threshold or row-count mismatch must never pair a
+    1-shot block-FP8 GEMV producer with a 2-shot consumer."""
+    from sglang.srt.layers.communication import ar_fusion
+
+    p = provider
+    p.parallel.tp_size = 8
+    p.parallel.attn_tp_size = 8
+    p.fusion = custom.CustomAllReduceFusion(
+        hidden_size=6144,
+        defers_finalize=False,
+        max_rows=28,
+        multinode_max_rows=64,
+    )
+    monkeypatch.setattr(custom, "is_fused_all_reduce_multinode", lambda: True)
+    monkeypatch.setattr(ar_fusion, "_two_shot_min_tokens_registered", {8: 5})
+    monkeypatch.setattr(ar_fusion, "get_registered_comm", lambda tp: object())
+    monkeypatch.setattr(custom, "uses_small_m_block_fp8_gemv", lambda op: True)
+    monkeypatch.setattr(custom, "can_use_fp8_block_gemv", lambda m, n, k: m <= 8)
+
+    push_called = Mock(
+        side_effect=AssertionError("must not push mismatched 2-shot row")
+    )
+    monkeypatch.setattr(custom, "fp8_block_gemv_push", push_called)
+
+    fallback_out = torch.ones((5, 6144), dtype=torch.bfloat16)
+    fake_oproj = Mock(return_value=(fallback_out, None))
+    fake_oproj.weight = SimpleNamespace(shape=(6144, 2048))
+
+    # Metadata has 4 rows (< 5), actual activation has 5 rows (>= 5 -> 2-shot).
+    p.batch.input_ids = torch.zeros(4)
+    attn = SimpleNamespace(o_proj_push=None)
+    with p.fusion.oproj_push_scope(attn, fake_oproj):
+        got = attn.o_proj_push(torch.zeros((5, 2048), dtype=torch.bfloat16))
+        assert got is fallback_out
+        assert p.fusion._oproj_pushed is None
+    push_called.assert_not_called()
+    fake_oproj.assert_called_once()
+
+    # Registered custom threshold (32) splits MXFP8 31 (1-shot) vs 32 (2-shot) consistently.
+    monkeypatch.setattr(ar_fusion, "_two_shot_min_tokens_registered", {8: 32})
+    assert ar_fusion.uses_two_shot(8, 31) is False
+    assert ar_fusion.prepushed_one_shot(8, 31) is True
+    assert ar_fusion.uses_two_shot(8, 32) is True
+    assert ar_fusion.prepushed_one_shot(8, 32) is False
 
 
 if __name__ == "__main__":

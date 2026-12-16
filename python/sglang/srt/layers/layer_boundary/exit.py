@@ -41,6 +41,7 @@ from sglang.srt.layers.layer_boundary.layout import (
 )
 from sglang.srt.layers.layer_boundary.ops import (
     all_reduce_to_dp_local,
+    attn_cp_reduce_scatter_output,
     dp_reduce_scatter,
     dp_reduce_scatterv,
     return_to_dp_local,
@@ -672,6 +673,30 @@ class FfnExit:
         target = prepare_mxfp8_finalize_target(
             get_parallel().tp_group, source, get_dp_global_num_tokens()
         )
+        if target is not None:
+            self._scattered_output = target.output
+        return target
+
+    def prepare_cp_finalize_scatter(self, source, forward_batch):
+        """Let an MoE fuse its finalize + shared add with this exit's CP ReduceScatter."""
+        from sglang.kernels.ops.moe.moe_finalize_cp_reduce_scatter import (
+            prepare_cp_finalize_target,
+        )
+
+        steps = self.boundary.plan.path_for(forward_batch)
+        if (
+            self.defer_moe_finalize
+            or self._declared_sum is not None
+            or self._update.applied_at_exit
+            or steps.writes_at_handoff
+            or steps.output.transform is not None
+            or steps.output.sum_impl is not None
+            or steps.returns_over_dp
+            or not steps.output_move_completes_sum
+            or steps.output_move is not attn_cp_reduce_scatter_output
+        ):
+            return None
+        target = prepare_cp_finalize_target(get_parallel().attn_cp_group, source)
         if target is not None:
             self._scattered_output = target.output
         return target

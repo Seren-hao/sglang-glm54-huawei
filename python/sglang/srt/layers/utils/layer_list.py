@@ -40,6 +40,7 @@ def make_layers(
     final_read: Optional[Any] = None,
     stage_facts: Optional[Callable[[int], Sequence[Any]]] = None,
     layer_range: Optional[Tuple[int, int]] = None,
+    kv_source_layers: Optional[Sequence[int]] = None,
     loop: Optional[StackLoop] = None,
 ) -> Tuple[torch.nn.Module, int, int]:
     """Make a list of layers with the given layer function.
@@ -73,6 +74,7 @@ def make_layers(
             num_hidden_layers,
             pp_rank,
             pp_size,
+            kv_source_layers=kv_source_layers,
         )
         if pp_rank is not None and pp_size is not None
         else (0, num_hidden_layers)
@@ -129,6 +131,7 @@ def make_pp_layers(
     final_read: Optional[Any] = None,
     stage_facts: Optional[Callable[[int], Sequence[Any]]] = None,
     layer_range: Optional[Tuple[int, int]] = None,
+    kv_source_layers: Optional[Sequence[int]] = None,
 ) -> Tuple[torch.nn.Module, int, int]:
     """Make this pipeline stage's layers, and return them with the stage's range.
 
@@ -150,6 +153,7 @@ def make_pp_layers(
         final_read=final_read,
         stage_facts=stage_facts,
         layer_range=layer_range,
+        kv_source_layers=kv_source_layers,
         loop=configured_stack_loop(),
     )
 

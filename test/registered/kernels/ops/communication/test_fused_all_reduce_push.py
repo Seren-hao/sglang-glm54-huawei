@@ -109,9 +109,11 @@ def _rand(*shape, scale=1.0, same=False):
 
 
 def _routing(rows, top_k, dtype):
-    idx = torch.randperm(rows * top_k, device="cuda").int()
+    coord, _ = _init()
+    g = torch.Generator(device="cuda").manual_seed(rows * top_k + coord.rank)
+    idx = torch.randperm(rows * top_k, device="cuda", generator=g).int()
     idx[::5] = -1  # dropped slots contribute nothing, whatever their weight holds
-    weights = torch.rand(rows, top_k, device="cuda").to(dtype)
+    weights = torch.rand(rows, top_k, device="cuda", generator=g).to(dtype)
     weights.view(-1)[idx == -1] = float("nan")
     return idx, weights
 
@@ -297,9 +299,23 @@ def test_fp8_block_gemv_push_prepushed(rows, fp8_quant):
             assert torch.equal(got[2][1], ref[2][1])
 
 
-@pytest.mark.parametrize("rows", [1, 4, 8, 16])
+@pytest.mark.parametrize(
+    "rows,two_shot",
+    [
+        (1, False),
+        (4, False),
+        (8, False),
+        (16, False),
+        (24, False),
+        (25, True),
+        (32, True),
+        (48, True),
+        (63, True),
+        (64, True),
+    ],
+)
 @pytest.mark.parametrize("mxfp8_quant", [False, True])
-def test_mxfp8_small_m_gemm_push_prepushed(rows, mxfp8_quant):
+def test_mxfp8_small_m_gemm_push_prepushed(rows, two_shot, mxfp8_quant):
     from flashinfer import mm_mxfp8, mxfp8_quantize
 
     from sglang.kernels.ops.gemm import mxfp8_small_m_gemm_push_sm100 as mx
@@ -329,7 +345,7 @@ def test_mxfp8_small_m_gemm_push_prepushed(rows, mxfp8_quant):
         ref = fused_all_reduce.push.all_reduce_residual_norm(
             *(comm.obj, part, residual, gamma, EPS),
             cluster_size=CLUSTER[n],
-            two_shot=False,
+            two_shot=two_shot,
             residual_out=torch.empty_like(residual),
             mxfp8_quant=mxfp8_quant,
         )
@@ -344,10 +360,12 @@ def test_mxfp8_small_m_gemm_push_prepushed(rows, mxfp8_quant):
             stages=stages,
             split_k=split_k,
             min_blocks=min_blocks,
+            two_shot=two_shot,
         )
         got = fused_all_reduce.push.all_reduce_residual_norm_prepushed(
             *(comm.obj, pushed, residual, gamma, EPS),
             cluster_size=CLUSTER[n],
+            two_shot=two_shot,
             residual_out=torch.empty_like(residual),
             mxfp8_quant=mxfp8_quant,
         )
@@ -362,10 +380,12 @@ def test_mxfp8_small_m_gemm_push_prepushed(rows, mxfp8_quant):
             stages=stages,
             split_k=split_k,
             min_blocks=min_blocks,
+            two_shot=two_shot,
         )
         got_again = fused_all_reduce.push.all_reduce_residual_norm_prepushed(
             *(comm.obj, pushed_again, residual, gamma, EPS),
             cluster_size=CLUSTER[n],
+            two_shot=two_shot,
             residual_out=torch.empty_like(residual),
             mxfp8_quant=mxfp8_quant,
         )

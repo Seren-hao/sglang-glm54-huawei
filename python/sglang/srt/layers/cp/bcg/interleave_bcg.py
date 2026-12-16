@@ -120,13 +120,24 @@ class InterleaveCPBCGInput(PrefillCPBCGInput):
                 and cfg.moe_dp_size == 1
             ):
                 return False
-        # Pipeline stages exchange CP-local rows (see execute_prefill_cp_bcg);
-        # only Kimi-K3.1 replays them so far.
+        # Uniform PP+CP exchanges CP-local rows (Kimi-K3.1); GLM LoopLM runs
+        # full-width CP only on its loop stage and exchanges global rows with
+        # non-CP prelude/coda stages.
         is_kimi_k31 = "KimiK31ForConditionalGeneration" in architectures
+        widths = cfg.pp_stage_tp_sizes
+        cp_sizes = cfg.pp_stage_cp_sizes
+        is_glm_loop_stage_cp = (
+            "GlmLoopForConditionalGeneration" in architectures
+            and bool(widths)
+            and bool(cp_sizes)
+            and len(widths) == len(cp_sizes)
+            and any(c > 1 for c in cp_sizes)
+            and all(c == 1 or c == w for w, c in zip(widths, cp_sizes))
+        )
         return (
             cfg.dp_size == 1
-            and (cfg.pp_size == 1 or is_kimi_k31)
-            and view.attn_cp_size > 1
+            and (cfg.pp_size == 1 or is_kimi_k31 or is_glm_loop_stage_cp)
+            and (view.attn_cp_size > 1 or is_glm_loop_stage_cp)
             and any(
                 arch in architectures
                 for arch in InterleaveCPBCGInput._SUPPORTED_ARCHITECTURES

@@ -350,6 +350,12 @@ def tiny_router_gemm_max_tokens(
         return -1
     if not can_use_tiny_gemm(num_experts, hidden_size):
         return -1
+    if (
+        cuda.sm_version >= 100
+        and _supports_mma(num_experts, hidden_size, weight_dtype)
+        and _mma_min_m(num_experts, hidden_size, weight_dtype) < _NEVER
+    ):
+        return 128
     return 16
 
 

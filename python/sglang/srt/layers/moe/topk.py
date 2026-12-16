@@ -2491,7 +2491,7 @@ def biased_topk_aot_gate_numerics(
     if routed_scaling_factor is None:
         routed_scaling_factor = 1.0
     apply_scale = bool(apply_routed_scaling_factor_on_output)
-    fused = route_quant_handoff.try_sigmoid_topk_fp8_quant(
+    fused = route_quant_handoff.try_sigmoid_topk_nvfp4_quant(
         gating_output,
         bias,
         topk,
@@ -2500,6 +2500,16 @@ def biased_topk_aot_gate_numerics(
         routed_scaling_factor=routed_scaling_factor,
         apply_routed_scaling_factor_on_output=apply_scale,
     )
+    if fused is None:
+        fused = route_quant_handoff.try_sigmoid_topk_fp8_quant(
+            gating_output,
+            bias,
+            topk,
+            num_fused_shared_experts=num_fused_shared_experts,
+            renormalize=renormalize,
+            routed_scaling_factor=routed_scaling_factor,
+            apply_routed_scaling_factor_on_output=apply_scale,
+        )
     if fused is not None:
         return fused
     return jit_gate(

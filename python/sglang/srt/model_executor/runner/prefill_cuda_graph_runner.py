@@ -70,6 +70,7 @@ from sglang.srt.layers.cp.bcg.bcg import (
     PrefillCPBCGInput,
     execute_prefill_cp_bcg,
     filter_prefill_cp_bcg_capture_num_tokens,
+    pp_neighbor_uses_global_rows,
 )
 from sglang.srt.layers.cp.utils import (
     is_cp_active,
@@ -84,6 +85,7 @@ from sglang.srt.layers.dp_attention import (
 from sglang.srt.layers.layer_boundary.layout import input_scattered_configured
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.pooler import EmbeddingPoolerOutput
+from sglang.srt.mem_cache.dsa_cache_layer_split import LayerSplitDSATokenToKVPool
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     CudaGraphBufferRegistry,
@@ -753,7 +755,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
         server_args = model_runner.server_args
         self.enable_cp_bcg_capture = (
-            self._is_breakable_backend and supports_prefill_cp_bcg(server_args)
+            self._is_breakable_backend
+            and get_parallel().attn_cp_size > 1
+            and supports_prefill_cp_bcg(server_args)
         )
         if self.enable_cp_bcg_capture:
             self.capture_num_tokens = filter_prefill_cp_bcg_capture_num_tokens(
@@ -979,8 +983,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
     def _pp_proxy_rows(self, num_tokens: int) -> int:
         """Rows of the stage-to-stage proxy for a global token bucket: CP
-        pipeline stages exchange CP-local rows (see execute_prefill_cp_bcg)."""
-        if getattr(self, "enable_cp_bcg_capture", False):
+        pipeline stages exchange CP-local rows when the previous stage also
+        runs CP, and global rows when it runs without CP."""
+        if getattr(self, "enable_cp_bcg_capture", False) and not (
+            pp_neighbor_uses_global_rows(-1)
+        ):
             local_tokens = self.prefill_cp_bcg_input.bucket_local_tokens.get(num_tokens)
             if local_tokens is not None:
                 return local_tokens
@@ -1062,6 +1069,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         set_is_extend_in_batch(False)
 
         with self._prefill_forward_context(forward_batch):
+            if self._is_full_backend:
+                # Record device metadata updates before attention reads them.
+                self.model_runner.attn_backend.init_forward_metadata_in_graph(
+                    forward_batch
+                )
             pp_proxy_tensors = self._capture_pp_proxy_tensors(num_tokens)
             if self._uses_eager_prefill_tail():
                 # BCG / Full: capture the transformer body only.
@@ -2520,7 +2532,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         buffers = self.buffers.pp_proxy_tensors
         if pp_proxy_tensors is None or buffers is None:
             return
-        captured_rows = self.prefill_cp_bcg_input.bucket_local_tokens[static_num_tokens]
+        captured_rows = (
+            static_num_tokens
+            if pp_neighbor_uses_global_rows(-1)
+            else self.prefill_cp_bcg_input.bucket_local_tokens[static_num_tokens]
+        )
         for name, buffer in buffers.items():
             received = pp_proxy_tensors.tensors.get(name)
             received_rows = 0 if received is None else int(received.shape[0])
@@ -2598,7 +2614,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             if vocab is not None:
                 ids = ids.masked_fill((ids < 0) | (ids >= vocab), 0)
             ie = embed_tokens(ids)
-        slot[: ie.shape[0]].copy_(ie)
+        slot_slice = slot[: ie.shape[0]]
+        if slot_slice.data_ptr() != ie.data_ptr():
+            slot_slice.copy_(ie)
         if ie.shape[0] < static_num_tokens:
             slot[ie.shape[0] :].zero_()
 
@@ -2785,15 +2803,16 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         return _slice_output_rows(output, self.raw_num_tokens)
 
     def _wait_for_layer_loads(self) -> None:
-        # Full replay skips the pool accessors. BCG's dynamic KDA waits do not
-        # cover Full graph's KV/state reads, so Full still needs this barrier;
-        # so does a BCG replay of an external body, which reads the pools in-graph.
+        # Captured DSA broadcasts lack live load waits; BCG's dynamic KDA
+        # events do not cover them or Full/external-body pool reads.
+        pool = self.model_runner.token_to_kv_pool
         if not (
             self._is_full_backend
+            or isinstance(pool, LayerSplitDSATokenToKVPool)
             or external_prefill_body(self.model_runner.model) is not None
         ):
             return
-        counter = self.model_runner.token_to_kv_pool.layer_transfer_counter
+        counter = pool.layer_transfer_counter
         if counter is not None and counter.consumer_index >= 0:
             counter.wait_until(counter.num_layers - 1)
 

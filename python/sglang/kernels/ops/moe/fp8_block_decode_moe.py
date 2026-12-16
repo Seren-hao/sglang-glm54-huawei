@@ -28,8 +28,8 @@ _FUSED_ROUTER_MAX_WORDS = MAX_TOKENS // 32
 # Single-CTA fused sigmoid top-k routing serializes in CTA 0 above M=8.
 FUSED_ROUTER_MAX_TOKENS = 8
 # Packed (radix_key << 32 | act_bits) routing offloads sigmoid+bias to the gate
-# GEMM; runtime dispatch caps at 12 while the kernel supports up to 32.
-PACKED_ROUTER_MAX_TOKENS = 12
+# GEMM; single-CTA route_packed_shared_amax_kernel supports and wins up to M=32.
+PACKED_ROUTER_MAX_TOKENS = 32
 FC1_PREFETCH, FC2_PREFETCH = 2, 6
 
 

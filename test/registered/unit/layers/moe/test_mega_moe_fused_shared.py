@@ -465,8 +465,10 @@ def test_fused_shared_blocks_online_weight_update_before_mutation(monkeypatch):
     model_fused, moe_fused = _build_cpu_model()
     _run_alloc(model_fused, dg_030=True)
     err = weight_updater._unsupported_derived_weight_cache_error(model_fused)
-    assert err is not None
-    assert "Reload the model instead." in err
+    assert err == mega_moe.mega_moe_online_update_error()
+    assert moe_fused._derived_weight_cache_error == (
+        mega_moe._FUSED_SHARED_WEIGHT_UPDATE_ERROR
+    )
 
     original = moe_fused.shared_experts.gate_up_proj.weight.detach().clone()
     replacement = torch.full((8, 16), 7.0, dtype=torch.float32).to(torch.float8_e4m3fn)
@@ -497,25 +499,19 @@ def test_fused_shared_blocks_online_weight_update_before_mutation(monkeypatch):
         original.view(torch.uint8),
     )
 
-    model_disabled, _ = _build_cpu_model()
+    model_disabled, moe_disabled = _build_cpu_model()
     _run_alloc(model_disabled, dg_030=False)
-    assert (
-        weight_updater._unsupported_derived_weight_cache_error(model_disabled) is None
-    )
+    assert getattr(moe_disabled, "_derived_weight_cache_error", None) is None
 
-    model_shuffled, _ = _build_cpu_model(
+    model_shuffled, moe_shuffled = _build_cpu_model(
         gu_backend=Mxfp8DenseGemmBackend.FLASHINFER_TRTLLM
     )
     _run_alloc(model_shuffled, dg_030=True)
-    assert (
-        weight_updater._unsupported_derived_weight_cache_error(model_shuffled) is None
-    )
+    assert getattr(moe_shuffled, "_derived_weight_cache_error", None) is None
 
-    model_localized, _ = _build_cpu_model(w13_shape=(2, 2, 4, 16))
+    model_localized, moe_localized = _build_cpu_model(w13_shape=(2, 2, 4, 16))
     _run_alloc(model_localized, dg_030=True, localized_flag=True)
-    assert (
-        weight_updater._unsupported_derived_weight_cache_error(model_localized) is None
-    )
+    assert getattr(moe_localized, "_derived_weight_cache_error", None) is None
 
 
 def test_precompile_installed_fused_shared_blocks_online_weight_update(monkeypatch):
@@ -590,7 +586,7 @@ def test_precompile_installed_fused_shared_blocks_online_weight_update(monkeypat
 
         mega_moe.allocate_mega_moe_buffers(model)
         err_after_alloc = weight_updater._unsupported_derived_weight_cache_error(model)
-        assert err_after_alloc == err_after_precompile
+        assert err_after_alloc == mega_moe.mega_moe_online_update_error()
         assert getattr(moe, "_derived_weight_cache_error", None) == err_after_precompile
 
     original = moe.shared_experts.gate_up_proj.weight.detach().clone()

@@ -1286,7 +1286,7 @@ struct Fp8IndexerExactFallbackKernel {
       return runtime::get_sm_count(device.device_id);
     });
 
-    constexpr uint32_t kMaxUmmaBatches = 16;
+    constexpr uint32_t kMaxUmmaBatches = 64;
     uint32_t covered = 0;
     if (eff_slots > 0) {
       device::fp8_indexer_fb::ExactFallbackTensorMaps tmaps{};

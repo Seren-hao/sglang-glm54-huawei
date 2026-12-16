@@ -596,6 +596,148 @@ def test_all_four_graph_runners_unpadded_dp_agreement(monkeypatch):
         good_results = [runner.can_run_graph(_make_fb(bs, [2, 4])) for bs in (2, 4)]
         assert good_results == [True, True]
 
+    # Standard MegaMoE (ep_fp8_block_max_tokens=None): asymmetric overflow
+    # above max_bs (or unpadded bucket miss) must fall back uniformly on every
+    # DP rank only for MegaMoE, leaving DeepEP/Mooncake/MoRI/etc. untouched.
+    from sglang.srt.layers.dp_attention import require_uniform_dp_decode_graph
+    from sglang.srt.speculative.frozen_kv_mtp_cuda_graph_runner import (
+        FrozenKVMTPCudaGraphRunner,
+    )
+
+    assert require_uniform_dp_decode_graph(moe_a2a_backend="megamoe") is True
+    for other_backend in ("deepep", "deepep_v2", "mooncake", "mori", "pplx", "none"):
+        assert require_uniform_dp_decode_graph(moe_a2a_backend=other_backend) is False
+
+    frozen_runner = FrozenKVMTPCudaGraphRunner.__new__(FrozenKVMTPCudaGraphRunner)
+    frozen_runner.require_mlp_tp_gather = False
+    frozen_runner.require_mlp_sync = True
+    frozen_runner.disable_padding = False
+    frozen_runner.backend = backend
+    frozen_runner.captured_req_width = 2
+    frozen_runner.topk = 2
+    frozen_runner.max_bs = 8
+    frozen_runner.capture_bs = capture_bs
+
+    all_five = (
+        (decode_runner, 1),
+        (draft_runner, 1),
+        (extend_runner, 1),
+        (ml_extend_runner, 1),
+        (frozen_runner, 2),
+    )
+
+    for runner, _ in all_five:
+        runner.ep_fp8_block_max_tokens = None
+
+    for runner, topk in all_five:
+        # MegaMoE (require_uniform_dp_decode_graph=True): padded & unpadded
+        runner.require_uniform_dp_decode_graph = True
+        runner.disable_padding = False
+        assert [
+            runner.can_run_graph(
+                SimpleNamespace(
+                    **{**_make_fb(bs, [4, 12]).__dict__, "batch_size": bs * topk}
+                )
+            )
+            for bs in (4, 12)
+        ] == [False, False]
+        # DP-local drafts (e.g. DFlash, dense DSpark) omit cross-DP counts and
+        # must remain eligible when their local batch fits.
+        assert runner.can_run_graph(
+            SimpleNamespace(
+                **{
+                    **_make_fb(4, None).__dict__,
+                    "batch_size": 4 * topk,
+                    "original_global_num_tokens_cpu": None,
+                }
+            )
+        )
+        assert [
+            runner.can_run_graph(
+                SimpleNamespace(
+                    **{**_make_fb(bs, [0, 8]).__dict__, "batch_size": bs * topk}
+                )
+            )
+            for bs in (0, 8)
+        ] == [True, True]
+
+        runner.disable_padding = True
+        for bad_counts in ([3, 4], [0, 4]):
+            assert [
+                runner.can_run_graph(
+                    SimpleNamespace(
+                        **{
+                            **_make_fb(bs, bad_counts).__dict__,
+                            "batch_size": bs * topk,
+                        }
+                    )
+                )
+                for bs in bad_counts
+            ] == [False, False]
+
+        # Non-MegaMoE (e.g. DeepEP / Mooncake / MoRI): fitting DP ranks keep
+        # independent CUDA graph replay on both padded overflow and unpadded miss.
+        runner.require_uniform_dp_decode_graph = False
+        runner.disable_padding = False
+        assert [
+            runner.can_run_graph(
+                SimpleNamespace(
+                    **{**_make_fb(bs, [4, 12]).__dict__, "batch_size": bs * topk}
+                )
+            )
+            for bs in (4, 12)
+        ] == [True, False]
+
+        runner.disable_padding = True
+        assert [
+            runner.can_run_graph(
+                SimpleNamespace(
+                    **{**_make_fb(bs, [0, 4]).__dict__, "batch_size": bs * topk}
+                )
+            )
+            for bs in (0, 4)
+        ] == [False, True]
+
+    # Ragged verify graph must also be rejected uniformly across both busy and
+    # idle DP ranks for MegaMoE without MLP TP gather, while remaining allowed
+    # for non-MegaMoE backends.
+    decode_runner.attn_backend = SimpleNamespace(supports_ragged_verify_graph=True)
+    decode_runner.capture_num_tokens = [4, 8]
+    decode_runner._ragged_capture_slots = lambda n: n
+    decode_runner.disable_padding = False
+    decode_runner.ragged_verify_mode = True
+    ragged_layout = SimpleNamespace(graph_num_tokens=4)
+    busy_ragged_fb = SimpleNamespace(
+        **{
+            **_make_fb(4, [4, 0]).__dict__,
+            "forward_mode": ForwardMode.TARGET_VERIFY,
+            "ragged_verify_layout": ragged_layout,
+        }
+    )
+    idle_ragged_fb = SimpleNamespace(
+        **{
+            **_make_fb(0, [4, 0]).__dict__,
+            "forward_mode": ForwardMode.IDLE,
+            "ragged_verify_layout": None,
+        }
+    )
+    decode_runner.require_uniform_dp_decode_graph = True
+    assert (
+        decode_runner._can_run_ragged_verify_graph(busy_ragged_fb, ragged_layout)
+        is False
+    )
+    assert [
+        decode_runner.can_run_graph(fb) for fb in (busy_ragged_fb, idle_ragged_fb)
+    ] == [False, False]
+    decode_runner.require_uniform_dp_decode_graph = False
+    assert (
+        decode_runner._can_run_ragged_verify_graph(busy_ragged_fb, ragged_layout)
+        is True
+    )
+    assert [
+        decode_runner.can_run_graph(fb) for fb in (busy_ragged_fb, idle_ragged_fb)
+    ] == [True, True]
+
 
 def test_forward_mega_moe_reserves_sms_only_during_capture(monkeypatch):
     import sglang.srt.layers.moe.mega_moe as mega_cuda

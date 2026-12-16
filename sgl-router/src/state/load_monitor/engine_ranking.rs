@@ -111,6 +111,7 @@ pub(crate) struct CandidateLoads<'a> {
     basic_by_worker_id: HashMap<String, &'a EngineReportedWorkerLoad>,
     local_active_by_worker_id: HashMap<String, usize>,
     compare_engine: bool,
+    compare_queue_ms: bool,
     compare_basic_engine: bool,
 }
 
@@ -146,6 +147,10 @@ impl<'a> CandidateLoads<'a> {
             .collect::<HashMap<_, _>>();
         let compare_engine = !local_active_by_worker_id.is_empty()
             && by_worker_id.len() == local_active_by_worker_id.len();
+        let compare_queue_ms = compare_engine
+            && by_worker_id
+                .values()
+                .all(|load| load.estimated_prefill_queue_ms.is_some());
         let compare_basic_engine = !local_active_by_worker_id.is_empty()
             && basic_by_worker_id.len() == local_active_by_worker_id.len();
         Self {
@@ -153,6 +158,7 @@ impl<'a> CandidateLoads<'a> {
             basic_by_worker_id,
             local_active_by_worker_id,
             compare_engine,
+            compare_queue_ms,
             compare_basic_engine,
         }
     }
@@ -188,8 +194,14 @@ impl<'a> CandidateLoads<'a> {
         right: &LoadKey<'a>,
     ) -> Ordering {
         match (left.load, right.load) {
-            (Some(left_load), Some(right_load)) => compare_prefill_load(left_load, right_load)
-                .then_with(|| left.local_active.cmp(&right.local_active)),
+            (Some(left_load), Some(right_load)) => {
+                let reported = if self.compare_queue_ms {
+                    compare_prefill_load(left_load, right_load)
+                } else {
+                    prefill_load_key(left_load).cmp(&prefill_load_key(right_load))
+                };
+                reported.then_with(|| left.local_active.cmp(&right.local_active))
+            }
             _ => left.local_active.cmp(&right.local_active),
         }
     }
@@ -214,13 +226,16 @@ impl<'a> CandidateLoads<'a> {
         self.compare_prefill_load_keys(&self.load_key(left), &self.load_key(right))
     }
 
+    pub(crate) fn compare_decode_engines(
+        &self,
+        left: &Arc<Worker>,
+        right: &Arc<Worker>,
+    ) -> Ordering {
+        self.compare_decode_load_keys(&self.load_key(left), &self.load_key(right))
+    }
+
     pub(crate) fn prefill_pressure_source(&self) -> &'static str {
-        if self.compare_engine
-            && self
-                .by_worker_id
-                .values()
-                .all(|load| load.estimated_prefill_queue_ms.is_some())
-        {
+        if self.compare_queue_ms {
             "estimated_prefill_queue_ms"
         } else if self.compare_engine {
             "native_queue_tokens"

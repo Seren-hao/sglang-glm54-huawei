@@ -67,6 +67,7 @@ class TestDraftInputPositionShift(unittest.TestCase):
             multimodal_inputs=[mm_input],
             extend_lens=[4],
             prefix_lens=[0],
+            dllm_config=None,
             reqs=[SimpleNamespace(session=None)],
         )
         fb = object.__new__(ForwardBatch)

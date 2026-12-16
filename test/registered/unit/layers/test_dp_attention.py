@@ -12,6 +12,7 @@ from sglang.srt.layers.dp_attention import (
     _dp_gather_max_len_via_all_reduce,
     _dp_gather_via_all_gather,
     _DpGatheredBufferWrapper,
+    dp_reduce_scatter_rank_invariant,
     get_dp_global_num_tokens,
     get_global_dp_buffer_len,
     get_local_dp_buffer_len,
@@ -176,6 +177,94 @@ class TestMaxLenGatherAllReduce(CustomTestCase):
                     torch.testing.assert_close(
                         torch.stack(payloads).sum(0), expected, rtol=0, atol=0
                     )
+
+
+class TestDpReduceScatterRankInvariant(CustomTestCase):
+    def test_equal_and_varlen_shards_are_rank_invariant(self):
+        world = 4
+        rows, hidden = 3, 16
+        per_rank_slots = [
+            torch.randn(
+                (rows, hidden),
+                dtype=torch.bfloat16,
+                generator=torch.Generator().manual_seed(100 + p),
+            )
+            for p in range(world)
+        ]
+
+        with envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.override(False):
+            # Equal-size MAX_LEN path: every destination rank receives producer-ordered shards.
+            inputs = [slot.repeat(world, 1).contiguous() for slot in per_rank_slots]
+            outputs = []
+            for dst in range(world):
+
+                def fake_a2a(recv_flat, _send_flat, _dst=dst):
+                    chunks = [
+                        inputs[p][_dst * rows : (_dst + 1) * rows] for p in range(world)
+                    ]
+                    recv_flat.copy_(torch.cat(chunks, dim=0).reshape(-1))
+
+                group = SimpleNamespace(
+                    world_size=world, rank_in_group=dst, all_to_all_single=fake_a2a
+                )
+                out = torch.empty((rows, hidden), dtype=torch.bfloat16)
+                dp_reduce_scatter_rank_invariant(group, out, inputs[dst])
+                outputs.append(out)
+            for dst in range(1, world):
+                self.assertTrue(torch.equal(outputs[dst], outputs[0]))
+
+            # Equal-sized mismatched `sizes` must still fail validation.
+            bad_group = SimpleNamespace(
+                world_size=2,
+                rank_in_group=0,
+                all_to_all_single=lambda *_a, **_kw: None,
+            )
+            with self.assertRaises(ValueError):
+                dp_reduce_scatter_rank_invariant(
+                    bad_group,
+                    torch.empty((3, hidden), dtype=torch.bfloat16),
+                    torch.empty((6, hidden), dtype=torch.bfloat16),
+                    sizes=[2, 2],
+                )
+
+            # Variable-length SUM_LEN path with 0-row idle ranks still participating.
+            varlen_outputs = []
+            for active in range(world):
+                sizes = [rows if r == active else 0 for r in range(world)]
+                a2a_calls = 0
+                for r in range(world):
+
+                    def fake_dist_a2a(
+                        recv,
+                        _src,
+                        output_split_sizes,
+                        input_split_sizes,
+                        group=None,
+                        _r=r,
+                    ):
+                        nonlocal a2a_calls
+                        a2a_calls += 1
+                        self.assertEqual(output_split_sizes, [sizes[_r]] * world)
+                        self.assertEqual(input_split_sizes, sizes)
+                        if sizes[_r] > 0:
+                            recv.copy_(torch.cat(per_rank_slots, dim=0))
+
+                    group = SimpleNamespace(
+                        world_size=world, rank_in_group=r, device_group="fake"
+                    )
+                    out = torch.empty((sizes[r], hidden), dtype=torch.bfloat16)
+                    with patch(
+                        "torch.distributed.all_to_all_single",
+                        side_effect=fake_dist_a2a,
+                    ):
+                        dp_reduce_scatter_rank_invariant(
+                            group, out, per_rank_slots[r], sizes=sizes
+                        )
+                    if r == active:
+                        varlen_outputs.append(out)
+                self.assertEqual(a2a_calls, world)
+            for active in range(world):
+                self.assertTrue(torch.equal(varlen_outputs[active], outputs[0]))
 
 
 if __name__ == "__main__":

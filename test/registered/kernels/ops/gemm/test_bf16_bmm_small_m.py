@@ -32,7 +32,7 @@ _requires_sm90 = pytest.mark.skipif(
 @pytest.mark.parametrize(
     "h,k,n", [(8, 192, 512), (8, 512, 256), (16, 192, 512), (16, 512, 256)]
 )
-@pytest.mark.parametrize("m", [1, 2, 4, 8])
+@pytest.mark.parametrize("m", [1, 2, 4, 8, 9, 12, 16])
 def test_bf16_bmm_small_m_accuracy_and_determinism(h, k, n, m):
     g = torch.Generator(device="cuda").manual_seed(1000 + h + k + n + m)
     x = (torch.randn(m, h, k, device="cuda", generator=g) * 0.5).to(torch.bfloat16)
@@ -96,7 +96,7 @@ class _DummyMRoPE:
 
 
 @_requires_sm90
-@pytest.mark.parametrize("m", [1, 4, 8])
+@pytest.mark.parametrize("m", [1, 4, 8, 12, 16])
 @pytest.mark.parametrize("h", [8, 16])
 def test_bf16_bmm_small_m_with_decode_prep_bit_exact(m, h):
     device = torch.device("cuda")
@@ -167,6 +167,34 @@ def test_bf16_bmm_small_m_mxfp8_bit_exact(m, h):
     assert torch.equal(
         sf_got.view(torch.uint8).reshape(-1), sf_ref.view(torch.uint8).reshape(-1)
     )
+
+
+def test_bf16_bmm_small_m_rejects_unaligned_weight_head_stride(monkeypatch):
+    from sglang.kernels.ops.gemm import bf16_bmm_small_m as bmm_mod
+
+    class _FakeCudaTensor:
+        def __init__(self, shape, strides, data_ptr=0):
+            self.shape = shape
+            self._strides = strides
+            self._data_ptr = data_ptr
+            self.is_cuda = True
+            self.device = torch.device("cuda:0")
+            self.dtype = torch.bfloat16
+            self.ndim = len(shape)
+
+        def stride(self, dim):
+            return self._strides[dim]
+
+        def data_ptr(self):
+            return self._data_ptr
+
+    monkeypatch.setattr(bmm_mod, "is_cuda_sm_at_least", lambda major, device=None: True)
+    x = _FakeCudaTensor((9, 8, 192), (8 * 192, 192, 1))
+    w_aligned = _FakeCudaTensor((8, 192, 512), (98304, 1, 192))
+    w_unaligned = _FakeCudaTensor((8, 192, 512), (98305, 1, 192))
+
+    assert bmm_mod.can_use_bf16_bmm_small_m(x, w_aligned)
+    assert not bmm_mod.can_use_bf16_bmm_small_m(x, w_unaligned)
 
 
 if __name__ == "__main__":

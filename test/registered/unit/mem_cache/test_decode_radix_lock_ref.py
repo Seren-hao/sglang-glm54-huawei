@@ -441,6 +441,9 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         queue._resolve_pending_reqs = MagicMock()
         queue._update_handshake_waiters = MagicMock()
         queue._uses_swa_tail_prealloc = MagicMock(return_value=True)
+        queue._storage = MagicMock(
+            return_value=SimpleNamespace(retained_window_lengths=lambda: {"swa": 8})
+        )
         queue._window_tails = MagicMock(return_value={"swa": 8})
         queue._prealloc_required = MagicMock(return_value=(8, {"swa": 8}))
         queue._window_aware_allocatable_token_budgets = MagicMock(
@@ -598,6 +601,7 @@ class TestDecodeLockRefScenarios(CustomTestCase):
             enable_priority_scheduling=False,
             req_to_token_pool=SimpleNamespace(size=4),
             max_running_requests=4,
+            get_max_running_requests=lambda: 4,
             token_to_kv_pool_allocator=None,
             tree_cache=cache,
             model_config=None,

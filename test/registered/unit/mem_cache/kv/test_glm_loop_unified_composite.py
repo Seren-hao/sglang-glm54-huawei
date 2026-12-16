@@ -32,6 +32,7 @@ from sglang.srt.mem_cache.kv.decl import (
     FP8_DS_MLA,
     INDEX_K_PART,
     KV_PART,
+    DraftPartDecl,
     FullLayerParts,
     FullLifetime,
     IndexKeyGeometry,
@@ -58,7 +59,6 @@ from sglang.srt.mem_cache.layout.fused_draft import (
     DraftKVProfile,
     DraftLayerSet,
     DraftMLAGeometry,
-    MLADraftRegion,
     PlacementContext,
     place_fused_draft,
 )
@@ -396,9 +396,9 @@ class TestGlmLoopUnifiedComposite(CustomTestCase):
             kv_dtype=torch.float8_e4m3fn,
         ).placement
         self.assertIsNotNone(placement)
-        region = placement.region("full")
-        self.assertIsInstance(region, MLADraftRegion)
-        self.assertEqual(region.index_geometry, IndexKeyGeometry(index_head_dim=128))
+        part = placement.parts["full"]
+        self.assertIsInstance(part.geometry, MLAGeometry)
+        self.assertEqual(part.index_geometry, IndexKeyGeometry(index_head_dim=128))
 
     def test_rejects_unsupported_draft_and_row_format_combinations(self):
         plan, _ = _build()
@@ -448,12 +448,15 @@ class TestGlmLoopUnifiedComposite(CustomTestCase):
                 qk_rope_head_dim=16,
                 store_dtype=torch.uint8,
                 grow_direction="down",
-                draft_region=MLADraftRegion(
-                    lane_num=1,
-                    kv_lora_rank=16,
-                    qk_rope_head_dim=16,
-                    store_dtype=torch.uint8,
-                    kv_dtype=torch.float8_e4m3fn,
+                draft_part=DraftPartDecl(
+                    name="draft.full",
+                    lifetime=FullLifetime(),
+                    geometry=MLAGeometry(
+                        kv_lora_rank=16,
+                        qk_rope_head_dim=16,
+                        kv_cache_dtype=torch.float8_e4m3fn,
+                    ),
+                    runner_layers=((0,),),
                     index_geometry=IndexKeyGeometry(index_head_dim=128),
                 ),
             )

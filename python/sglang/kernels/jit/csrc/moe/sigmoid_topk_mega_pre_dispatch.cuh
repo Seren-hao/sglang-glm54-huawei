@@ -44,6 +44,7 @@ struct Params {
   uint32_t padded_max;
   uint32_t hidden;
   uint32_t num_route_ctas;
+  uint32_t num_quant_ctas;
   uint32_t route_tokens_per_cta;
   uint32_t shared_block_m;
   float routed_scaling_factor;
@@ -150,10 +151,10 @@ __global__ __launch_bounds__(kLaunchThreads) void  //
     if (warp_id < params.route_tokens_per_cta && token < params.num_tokens) {
       route_token<TScore, kMaskPadding>(params, token, tid % kWarpThreads);
     }
-  } else if (bid < params.num_route_ctas + params.num_tokens) {
+  } else if (bid < params.num_route_ctas + params.num_quant_ctas) {
     quantize_row<kVecElems>(params, bid - params.num_route_ctas, tid);
   } else {
-    const uint32_t pad_bid = bid - params.num_route_ctas - params.num_tokens;
+    const uint32_t pad_bid = bid - params.num_route_ctas - params.num_quant_ctas;
     const uint32_t pad_base = params.num_tokens * kTopK;
     const uint32_t total_slots = params.padded_max * kTopK;
 #pragma unroll
@@ -186,7 +187,8 @@ struct SigmoidTopkMegaPreDispatchKernel {
       double routed_scaling_factor,
       bool renormalize,
       bool apply_scale,
-      double topk_weight_scale) {
+      double topk_weight_scale,
+      bool skip_quant = false) {
     using namespace host;
     namespace dev = device::sigmoid_topk_mega_pre_dispatch;
 
@@ -225,11 +227,14 @@ struct SigmoidTopkMegaPreDispatchKernel {
 
     const bool aligned16 = (reinterpret_cast<uintptr_t>(x.data_ptr()) % 16u == 0) &&
                            (reinterpret_cast<uintptr_t>(buf_x.data_ptr()) % 16u == 0);
-    const bool use_vec32 = (num_tokens >= 256u) && aligned16 && (hidden % (32u * device::kWarpThreads) == 0);
+    const bool use_vec32 =
+        !skip_quant && (num_tokens >= 256u) && aligned16 && (hidden % (32u * device::kWarpThreads) == 0);
     const bool use_vec16 =
-        !use_vec32 && (num_tokens >= 256u) && aligned16 && (hidden % (16u * device::kWarpThreads) == 0);
-    const uint32_t block_size = use_vec32 ? hidden / 32u : (use_vec16 ? hidden / 16u : hidden / 8u);
-    const uint32_t route_tokens_per_cta = num_tokens >= 256u ? (block_size / device::kWarpThreads) : 4u;
+        !skip_quant && !use_vec32 && (num_tokens >= 256u) && aligned16 && (hidden % (16u * device::kWarpThreads) == 0);
+    const uint32_t block_size =
+        skip_quant ? 256u : (use_vec32 ? hidden / 32u : (use_vec16 ? hidden / 16u : hidden / 8u));
+    const uint32_t route_tokens_per_cta = skip_quant ? (block_size / device::kWarpThreads)
+                                                     : (num_tokens >= 256u ? (block_size / device::kWarpThreads) : 4u);
 
     const int32_t* live_count = nullptr;
     if (num_token_non_padded.has_value()) {
@@ -257,9 +262,10 @@ struct SigmoidTopkMegaPreDispatchKernel {
     }
 
     const uint32_t num_route_ctas = div_ceil(num_tokens, route_tokens_per_cta);
+    const uint32_t num_quant_ctas = skip_quant ? 0u : num_tokens;
     const uint32_t pad_slots = (padded_max - num_tokens) * dev::kTopK;
     const uint32_t num_pad_ctas = div_ceil(pad_slots, block_size * dev::kPadSlotsPerThread);
-    const uint32_t num_ctas = num_route_ctas + num_tokens + num_pad_ctas;
+    const uint32_t num_ctas = num_route_ctas + num_quant_ctas + num_pad_ctas;
     if (num_ctas == 0) return;
 
     const auto params = dev::Params{
@@ -279,6 +285,7 @@ struct SigmoidTopkMegaPreDispatchKernel {
         .padded_max = padded_max,
         .hidden = hidden,
         .num_route_ctas = num_route_ctas,
+        .num_quant_ctas = num_quant_ctas,
         .route_tokens_per_cta = route_tokens_per_cta,
         .shared_block_m = static_cast<uint32_t>(shared_block_m),
         .routed_scaling_factor = static_cast<float>(routed_scaling_factor),
@@ -297,7 +304,7 @@ struct SigmoidTopkMegaPreDispatchKernel {
                              : dev::sigmoid_topk_mega_pre_dispatch_kernel<kUsePDL, bf16_t, false, kVec, kMaxT>);
       LaunchKernel(num_ctas, block_size, device.unwrap()).enable_pdl(kUsePDL)(kernel, params);
     };
-    if (use_vec32) {
+    if (skip_quant || use_vec32) {
       launch.template operator()<32u, 256u>();
     } else if (use_vec16) {
       launch.template operator()<16u, 512u>();

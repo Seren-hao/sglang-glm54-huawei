@@ -12,10 +12,12 @@ from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
     deployment_attn_dp_size,
+    dp_ranks_can_run_decode_graph,
     require_attn_tp_gather,
     require_gathered_buffer,
     require_mlp_sync,
     require_mlp_tp_gather,
+    require_uniform_dp_decode_graph,
     set_dp_buffer_len,
     set_is_extend_in_batch,
 )
@@ -130,6 +132,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         self.require_gathered_buffer = require_gathered_buffer()
         self.require_mlp_tp_gather = require_mlp_tp_gather()
         self.require_mlp_sync = require_mlp_sync()
+        self.require_uniform_dp_decode_graph = require_uniform_dp_decode_graph()
         self.require_attn_tp_gather = require_attn_tp_gather()
         self.enable_profile_cuda_graph = get_exec().graph.enable_profile_cuda_graph
         self.speculative_num_steps = (
@@ -433,9 +436,22 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         if self.require_mlp_sync:
             from sglang.srt.layers.moe.mega_moe import ep_fp8_block_dp_can_run_graph
 
+            dp_num_tokens_cpu = (
+                forward_batch.dp_all_num_tokens_cpu
+                or forward_batch.original_global_num_tokens_cpu
+            )
             is_bs_supported = (
                 is_bs_supported
                 and forward_batch.can_run_decode_cuda_graph
+                and dp_ranks_can_run_decode_graph(
+                    require_mlp_sync=self.require_mlp_sync,
+                    require_mlp_tp_gather=self.require_mlp_tp_gather,
+                    require_uniform_dp_decode_graph=self.require_uniform_dp_decode_graph,
+                    max_bs=self.max_bs,
+                    capture_bs=self.capture_bs,
+                    disable_padding=self.disable_padding,
+                    dp_num_tokens_cpu=dp_num_tokens_cpu,
+                )
                 and ep_fp8_block_dp_can_run_graph(
                     require_mlp_sync=self.require_mlp_sync,
                     require_mlp_tp_gather=self.require_mlp_tp_gather,
@@ -444,10 +460,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                     max_bs=self.max_bs,
                     capture_bs=self.capture_bs,
                     disable_padding=self.disable_padding,
-                    global_num_tokens_cpu=(
-                        forward_batch.dp_all_num_tokens_cpu
-                        or forward_batch.original_global_num_tokens_cpu
-                    ),
+                    global_num_tokens_cpu=dp_num_tokens_cpu,
                 )
             )
 
@@ -575,7 +588,10 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 forward_batch.positions,
                 forward_batch,
             )
-            vocab_shard = getattr(ret, "next_token_logits_vocab_shard", None)
+            layout = getattr(ret, "next_token_logits_layout", None)
+            vocab_shard = (
+                layout.vocab if layout is not None and layout.kind == "vocab" else None
+            )
             if (
                 vocab_shard is not None
                 and self.eagle_worker.topk == 1
@@ -875,9 +891,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 if out.next_token_logits is None
                 else out.next_token_logits[:raw_bs]
             ),
-            next_token_logits_vocab_shard=getattr(
-                out, "next_token_logits_vocab_shard", None
-            ),
+            next_token_logits_layout=getattr(out, "next_token_logits_layout", None),
             next_token_sharded_argmax=(
                 None if sharded_argmax is None else sharded_argmax[:raw_bs]
             ),

@@ -1,6 +1,6 @@
 // Few-row BF16 batched GEMM on SM100 with PDL support:
 //   out[m, h, n] = sum_k x[m, h, k] * w_t[h, n, k]
-// for 1 <= M <= 8, K % 32 == 0, N % 16 == 0, where w_t is contiguous [H, N, K]
+// for 1 <= M <= 16, K % 32 == 0, N % 16 == 0, where w_t is contiguous [H, N, K]
 // (matching MLA's w_kc.transpose(1, 2) and w_vc.transpose(1, 2)).
 //
 // Uses mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 with an identical K
@@ -49,7 +49,7 @@ SGL_DEVICE uint4 load_weight_16b(const void* ptr) {
 }
 
 template <uint32_t kM, uint32_t K, uint32_t kNumWarps, uint32_t kChunksPerWarp, uint32_t kTilesPerCta, bool kUsePDL>
-__global__ void __launch_bounds__(kNumWarps * 32) bf16_bmm_small_m_kernel(
+SGL_DEVICE void run_bf16_bmm_tiles(
     bf16_t* __restrict__ out,
     const int64_t out_s0,
     const int64_t out_s1,
@@ -60,11 +60,13 @@ __global__ void __launch_bounds__(kNumWarps * 32) bf16_bmm_small_m_kernel(
     const int64_t w_head_stride,
     const uint32_t num_n_groups) {
   constexpr uint32_t kKPerWarp = kChunksPerWarp * kChunkK;
+  constexpr uint32_t kMTiles = (kM + kMmaN - 1) / kMmaN;
+  constexpr uint32_t kMCols = kMTiles * kMmaN;
   static_assert(K == kNumWarps * kKPerWarp, "K must equal kNumWarps * kChunksPerWarp * 32");
-  static_assert(kM >= 1 && kM <= kMmaN, "1..8 activation rows");
+  static_assert(kM >= 1 && kM <= 2 * kMmaN, "1..16 activation rows");
   static_assert(kTilesPerCta >= 1, "at least one output tile per CTA");
 
-  __shared__ float s_red[kNumWarps][kTileN][kMmaN];
+  __shared__ float s_red[kNumWarps][kTileN][kMCols];
 
   const uint32_t warp = threadIdx.x / 32;
   const uint32_t lane = threadIdx.x % 32;
@@ -94,19 +96,23 @@ __global__ void __launch_bounds__(kNumWarps * 32) bf16_bmm_small_m_kernel(
   device::PDLTriggerSecondary<kUsePDL>();
 
   // Load this warp's activation slice once and keep it in registers across all output tiles.
-  uint4 xv[kChunksPerWarp];
+  uint4 xv[kMTiles][kChunksPerWarp];
 #pragma unroll
-  for (uint32_t c = 0; c < kChunksPerWarp; ++c) {
-    if (group < kM) {
-      xv[c] = *reinterpret_cast<const uint4*>(
-          x + static_cast<int64_t>(group) * x_s0 + static_cast<int64_t>(head) * x_s1 + k0 + c * kChunkK + quad * 8);
-    } else {
-      xv[c] = make_uint4(0, 0, 0, 0);
+  for (uint32_t mt = 0; mt < kMTiles; ++mt) {
+    const uint32_t m_row = mt * kMmaN + group;
+#pragma unroll
+    for (uint32_t c = 0; c < kChunksPerWarp; ++c) {
+      if (m_row < kM) {
+        xv[mt][c] = *reinterpret_cast<const uint4*>(
+            x + static_cast<int64_t>(m_row) * x_s0 + static_cast<int64_t>(head) * x_s1 + k0 + c * kChunkK + quad * 8);
+      } else {
+        xv[mt][c] = make_uint4(0, 0, 0, 0);
+      }
     }
   }
 
   constexpr uint32_t kThreads = kNumWarps * 32;
-  constexpr uint32_t kEntries = kTileN * kMmaN;
+  constexpr uint32_t kEntries = kTileN * kMCols;
   constexpr uint32_t kEntriesPerThread = (kEntries + kThreads - 1) / kThreads;
   const uint32_t t = threadIdx.x;
 
@@ -126,36 +132,64 @@ __global__ void __launch_bounds__(kNumWarps * 32) bf16_bmm_small_m_kernel(
       }
     }
 
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[kMTiles][4];
+#pragma unroll
+    for (uint32_t mt = 0; mt < kMTiles; ++mt) {
+      acc[mt][0] = 0.0f;
+      acc[mt][1] = 0.0f;
+      acc[mt][2] = 0.0f;
+      acc[mt][3] = 0.0f;
+    }
 #pragma unroll
     for (uint32_t c = 0; c < kChunksPerWarp; ++c) {
-      mma_bf16(acc, w_lo[cur][c].x, w_hi[cur][c].x, w_lo[cur][c].y, w_hi[cur][c].y, xv[c].x, xv[c].y);
-      mma_bf16(acc, w_lo[cur][c].z, w_hi[cur][c].z, w_lo[cur][c].w, w_hi[cur][c].w, xv[c].z, xv[c].w);
+#pragma unroll
+      for (uint32_t mt = 0; mt < kMTiles; ++mt) {
+        mma_bf16(acc[mt], w_lo[cur][c].x, w_hi[cur][c].x, w_lo[cur][c].y, w_hi[cur][c].y, xv[mt][c].x, xv[mt][c].y);
+        mma_bf16(acc[mt], w_lo[cur][c].z, w_hi[cur][c].z, w_lo[cur][c].w, w_hi[cur][c].w, xv[mt][c].z, xv[mt][c].w);
+      }
     }
 
     if (ti > 0) {
       __syncthreads();
     }
-    s_red[warp][group][2 * quad] = acc[0];
-    s_red[warp][group][2 * quad + 1] = acc[1];
-    s_red[warp][group + 8][2 * quad] = acc[2];
-    s_red[warp][group + 8][2 * quad + 1] = acc[3];
+#pragma unroll
+    for (uint32_t mt = 0; mt < kMTiles; ++mt) {
+      s_red[warp][group][mt * kMmaN + 2 * quad] = acc[mt][0];
+      s_red[warp][group][mt * kMmaN + 2 * quad + 1] = acc[mt][1];
+      s_red[warp][group + 8][mt * kMmaN + 2 * quad] = acc[mt][2];
+      s_red[warp][group + 8][mt * kMmaN + 2 * quad + 1] = acc[mt][3];
+    }
     __syncthreads();
 
 #pragma unroll
     for (uint32_t i = 0; i < kEntriesPerThread; ++i) {
       const uint32_t e = t + i * kThreads;
-      if (e < kEntries && e % kMmaN < kM) {
+      if (e < kEntries && e % kMCols < kM) {
         float sum = 0.0f;
 #pragma unroll
         for (uint32_t w_i = 0; w_i < kNumWarps; ++w_i) {
-          sum += s_red[w_i][e / kMmaN][e % kMmaN];
+          sum += s_red[w_i][e / kMCols][e % kMCols];
         }
-        out[static_cast<int64_t>(e % kMmaN) * out_s0 + static_cast<int64_t>(head) * out_s1 + n0 + e / kMmaN] =
+        out[static_cast<int64_t>(e % kMCols) * out_s0 + static_cast<int64_t>(head) * out_s1 + n0 + e / kMCols] =
             __float2bfloat16_rn(sum);
       }
     }
   }
+}
+
+template <uint32_t kM, uint32_t K, uint32_t kNumWarps, uint32_t kChunksPerWarp, uint32_t kTilesPerCta, bool kUsePDL>
+__global__ void __launch_bounds__(kNumWarps * 32) bf16_bmm_small_m_kernel(
+    bf16_t* __restrict__ out,
+    const int64_t out_s0,
+    const int64_t out_s1,
+    const bf16_t* __restrict__ x,
+    const int64_t x_s0,
+    const int64_t x_s1,
+    const bf16_t* __restrict__ w_t,
+    const int64_t w_head_stride,
+    const uint32_t num_n_groups) {
+  run_bf16_bmm_tiles<kM, K, kNumWarps, kChunksPerWarp, kTilesPerCta, kUsePDL>(
+      out, out_s0, out_s1, x, x_s0, x_s1, w_t, w_head_stride, num_n_groups);
 }
 
 }  // namespace bf16_bmm_small_m
@@ -270,101 +304,8 @@ __global__ void __launch_bounds__(kNumWarps * 32) bf16_bmm_small_m_with_decode_p
     return;
   }
 
-  constexpr uint32_t kKPerWarp = kChunksPerWarp * kChunkK;
-  static_assert(K == kNumWarps * kKPerWarp, "K must equal kNumWarps * kChunksPerWarp * 32");
-  static_assert(kM >= 1 && kM <= kMmaN, "1..8 activation rows");
-  static_assert(kTilesPerCta >= 1, "at least one output tile per CTA");
-
-  __shared__ float s_red[kNumWarps][kTileN][kMmaN];
-
-  const uint32_t warp = threadIdx.x / 32;
-  const uint32_t lane = threadIdx.x % 32;
-  const uint32_t group = lane / 4;
-  const uint32_t quad = lane % 4;
-  const uint32_t head = blockIdx.x / num_n_groups;
-  const uint32_t n_group = blockIdx.x % num_n_groups;
-  const uint32_t tile_base = n_group * kTilesPerCta;
-  const uint32_t k0 = warp * kKPerWarp;
-  const bf16_t* w_head = w_t + static_cast<size_t>(head) * w_head_stride;
-
-  uint4 w_lo[2][kChunksPerWarp];
-  uint4 w_hi[2][kChunksPerWarp];
-  {
-    const uint32_t n0 = tile_base * kTileN;
-    const bf16_t* p_lo = w_head + static_cast<size_t>(n0 + group) * K + k0 + quad * 8;
-    const bf16_t* p_hi = p_lo + static_cast<size_t>(8) * K;
-#pragma unroll
-    for (uint32_t c = 0; c < kChunksPerWarp; ++c) {
-      w_lo[0][c] = load_weight_16b(p_lo + c * kChunkK);
-      w_hi[0][c] = load_weight_16b(p_hi + c * kChunkK);
-    }
-  }
-
-  device::PDLWaitPrimary<kUsePDL>();
-  device::PDLTriggerSecondary<kUsePDL>();
-
-  uint4 xv[kChunksPerWarp];
-#pragma unroll
-  for (uint32_t c = 0; c < kChunksPerWarp; ++c) {
-    if (group < kM) {
-      xv[c] = *reinterpret_cast<const uint4*>(
-          x + static_cast<int64_t>(group) * x_s0 + static_cast<int64_t>(head) * x_s1 + k0 + c * kChunkK + quad * 8);
-    } else {
-      xv[c] = make_uint4(0, 0, 0, 0);
-    }
-  }
-
-  constexpr uint32_t kThreads = kNumWarps * 32;
-  constexpr uint32_t kEntries = kTileN * kMmaN;
-  constexpr uint32_t kEntriesPerThread = (kEntries + kThreads - 1) / kThreads;
-  const uint32_t t = threadIdx.x;
-
-#pragma unroll
-  for (uint32_t ti = 0; ti < kTilesPerCta; ++ti) {
-    const uint32_t cur = ti & 1;
-    const uint32_t nxt = cur ^ 1;
-    const uint32_t n0 = (tile_base + ti) * kTileN;
-    if (ti + 1 < kTilesPerCta) {
-      const uint32_t n_next = (tile_base + ti + 1) * kTileN;
-      const bf16_t* p_lo = w_head + static_cast<size_t>(n_next + group) * K + k0 + quad * 8;
-      const bf16_t* p_hi = p_lo + static_cast<size_t>(8) * K;
-#pragma unroll
-      for (uint32_t c = 0; c < kChunksPerWarp; ++c) {
-        w_lo[nxt][c] = load_weight_16b(p_lo + c * kChunkK);
-        w_hi[nxt][c] = load_weight_16b(p_hi + c * kChunkK);
-      }
-    }
-
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-    for (uint32_t c = 0; c < kChunksPerWarp; ++c) {
-      mma_bf16(acc, w_lo[cur][c].x, w_hi[cur][c].x, w_lo[cur][c].y, w_hi[cur][c].y, xv[c].x, xv[c].y);
-      mma_bf16(acc, w_lo[cur][c].z, w_hi[cur][c].z, w_lo[cur][c].w, w_hi[cur][c].w, xv[c].z, xv[c].w);
-    }
-
-    if (ti > 0) {
-      __syncthreads();
-    }
-    s_red[warp][group][2 * quad] = acc[0];
-    s_red[warp][group][2 * quad + 1] = acc[1];
-    s_red[warp][group + 8][2 * quad] = acc[2];
-    s_red[warp][group + 8][2 * quad + 1] = acc[3];
-    __syncthreads();
-
-#pragma unroll
-    for (uint32_t i = 0; i < kEntriesPerThread; ++i) {
-      const uint32_t e = t + i * kThreads;
-      if (e < kEntries && e % kMmaN < kM) {
-        float sum = 0.0f;
-#pragma unroll
-        for (uint32_t w_i = 0; w_i < kNumWarps; ++w_i) {
-          sum += s_red[w_i][e / kMmaN][e % kMmaN];
-        }
-        out[static_cast<int64_t>(e % kMmaN) * out_s0 + static_cast<int64_t>(head) * out_s1 + n0 + e / kMmaN] =
-            __float2bfloat16_rn(sum);
-      }
-    }
-  }
+  run_bf16_bmm_tiles<kM, K, kNumWarps, kChunksPerWarp, kTilesPerCta, kUsePDL>(
+      out, out_s0, out_s1, x, x_s0, x_s1, w_t, w_head_stride, num_n_groups);
 }
 
 }  // namespace bf16_bmm_small_m

@@ -31,15 +31,19 @@ enum LaunchFlags : uint32_t {
   // Push with one multicast store to the plane's multicast VA instead of one unicast store per rank (the host picks
   // this instantiation when the plane has a multicast VA).
   MULTICAST = 4,
-  // A producer kernel (fp8_block_gemv_push) already pushed this rank's partial into this epoch's slots: the kernel
-  // only polls, reduces and runs the epilogue (unicast 1-shot only).
+  // A producer kernel (fp8_block_gemv_push 1-shot, or mxfp8_small_m_gemm_push 1-shot/2-shot) already pushed this
+  // rank's partial into this epoch's slots: the kernel only polls, reduces and runs the epilogue.
   PRE_PUSHED = 8,
-  // Defer PDLWaitPrimary into FinalizeSum after loading routing metadata (caller promises no preceding AR on plane).
+  // Skip the initial PDLWaitPrimary before reading PushEpoch (deferred into FinalizeSum for non-pre-pushed MoE, or
+  // omitted for PRE_PUSHED where Lamport polling synchronizes with the producer). Callers must guarantee no preceding
+  // AR on the plane is still in flight and, with PRE_PUSHED, keep producer input buffers alive past the consumer's
+  // output allocations/launch so allocator reuse cannot overwrite live producer reads under PDL overlap.
   PREFETCH_METADATA = 16,
 };
 
-// Geometry, workspace and launch of the 1-shot kernel, or with `kTwoShot` the 2-shot kernel (which ignores
-// `kFlags`), for one (world size, hidden, cluster size, PDL).
+// Geometry, workspace and launch of the 1-shot kernel, or with `kTwoShot` the 2-shot kernel (which honors
+// `PRE_PUSHED` and `PREFETCH_METADATA` while fixing multicast=false, trigger-after-push=false and occupancy=0),
+// for one (world size, hidden, cluster size, PDL).
 template <uint32_t kWorldSize, uint32_t kHiddenSize, uint32_t kClusterSize, bool kUsePDL, bool kTwoShot>
 struct PushLauncher {
   static constexpr bool kPdl = kUsePDL;
@@ -70,6 +74,7 @@ struct PushLauncher {
       LaunchKernel(grid, Tile::kNumThreads, device).enable_pdl(kUsePDL)(kernel, params);
     };
     constexpr bool kPrefetchMetadata = kFlags & PREFETCH_METADATA;
+    constexpr bool kPrePushed = kFlags & PRE_PUSHED;
     if constexpr (kTwoShot) {
       constexpr auto kernel = fused_all_reduce_2shot<
           kWorldSize,
@@ -81,12 +86,12 @@ struct PushLauncher {
           /*kOccupancy=*/0,
           PrologueT,
           EpilogueT,
-          kPrefetchMetadata>;
+          kPrefetchMetadata,
+          kPrePushed>;
       launch(kernel);
     } else {
       constexpr bool kTriggerAfterPush = kFlags & TRIGGER_AFTER_PUSH;
       constexpr bool kMulticast = kFlags & MULTICAST;
-      constexpr bool kPrePushed = kFlags & PRE_PUSHED;
       constexpr uint32_t kOccupancy = kFlags & ONE_WAVE ? 1 : 0;
       constexpr auto kernel = fused_all_reduce_1shot<
           kWorldSize,

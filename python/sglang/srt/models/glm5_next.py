@@ -1570,6 +1570,23 @@ class Glm5NextDecoderLayer(nn.Module):
                 )
                 if target is not None:
                     extra["dp_finalize_target"] = target
+            elif (
+                self.is_layer_sparse
+                and not self.is_nextn
+                and not self.config.mhc
+                and get_parallel().attn_cp_size > 1
+                and not torch.compiler.is_compiling()
+                and not forward_batch.can_run_tbo
+                and not is_batch_invariant_mode_enabled()
+                and not self.mlp._shared_expert_tp1
+                and self.mlp.num_fused_shared_experts == 0
+                and self.mlp.experts.supports_routed_deferred_finalize
+            ):
+                target = ffn_exit.prepare_cp_finalize_scatter(
+                    hidden_states, forward_batch
+                )
+                if target is not None:
+                    extra["cp_finalize_target"] = target
             hidden_states = self.mlp(
                 hidden_states, forward_batch, gemm_output_zero_allocator, **extra
             )
@@ -1890,6 +1907,8 @@ class Glm5NextModel(nn.Module):
 
 
 class Glm5NextForConditionalGeneration(nn.Module):
+    supports_pd_decode_metadata_only_mm_inputs = True
+
     hf_to_sglang_mapper = WeightsMapper(
         orig_to_new_substr={
             "model.visual": "visual",
@@ -2039,6 +2058,19 @@ class Glm5NextForConditionalGeneration(nn.Module):
                     self.config.kv_lora_rank,
                     torch.bfloat16,
                 )
+        if is_sm100 and not self.config.mhc and get_parallel().attn_cp_size > 1:
+            from sglang.kernels.ops.moe.moe_finalize_cp_reduce_scatter import (
+                preinitialize_cp_finalize_workspace,
+            )
+
+            cp_variants = _collect_cp_finalize_variants(
+                self.model.layers[self.start_layer : self.end_layer]
+            )
+            preinitialize_cp_finalize_workspace(
+                get_parallel().attn_cp_group,
+                torch.device("cuda", torch.cuda.current_device()),
+                variants=cp_variants,
+            )
         if mxfp8_input_norm_layers or mxfp8_post_norm_layers:
             for mode in (RMSNormMode.PLAIN, RMSNormMode.FUSED_ADD):
                 precompile_rmsnorm(
@@ -2380,7 +2412,10 @@ class Glm5NextForConditionalGeneration(nn.Module):
             )
             if (
                 experts.runner_backend is not None
-                and experts.runner_backend.is_flashinfer_trtllm_mxfp8_decode()
+                and (
+                    experts.runner_backend.is_flashinfer_trtllm()
+                    or experts.runner_backend.is_flashinfer_trtllm_routed()
+                )
                 and module.shared_experts is not None
                 and not module._shared_expert_tp1
                 and module.num_fused_shared_experts == 0
@@ -2511,6 +2546,13 @@ class Glm5NextForConditionalGeneration(nn.Module):
         if self.is_mrope_enabled:
             positions = forward_batch.mrope_positions
 
+        # Only the first stage embeds multimodal inputs, but the MTP draft
+        # prefill on the last stage needs the vision-injected embeddings.
+        if pp_proxy_tensors is not None:
+            mm_input_embeds = pp_proxy_tensors.tensors.get("mm_input_embeds")
+            if mm_input_embeds is not None:
+                forward_batch.mm_input_embeds = mm_input_embeds
+
         with get_attn_tp_context().maybe_input_scattered(forward_batch):
             if input_embeds is not None and not forward_batch.contains_mm_inputs():
                 # Preserve input_embeds / replace_embeds supplied by the runner.
@@ -2541,6 +2583,19 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 input_ids, hidden_states, self.lm_head, forward_batch, aux_hidden_states
             )
         else:
+            if (
+                forward_batch.forward_mode.is_extend_without_speculative()
+                and forward_batch.spec_algorithm is not None
+                and forward_batch.spec_algorithm.is_eagle()
+                and forward_batch.mm_input_embeds is not None
+            ):
+                # Breakable graph replay reuses this proxy for the same shape.
+                return PPProxyTensors(
+                    {
+                        **hidden_states.tensors,
+                        "mm_input_embeds": forward_batch.mm_input_embeds,
+                    }
+                )
             return hidden_states
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False):
@@ -2863,6 +2918,46 @@ class Glm5NextForConditionalGeneration(nn.Module):
             num_logical_experts=config.n_routed_experts,
             num_groups=None,
         )
+
+
+def _ffn_boundary_has_cp_reduce_scatter(layer) -> bool:
+    """Whether any bound FFN exit path on ``layer`` uses equal-shard CP ReduceScatter."""
+    from sglang.srt.layers.layer_boundary.ops import attn_cp_reduce_scatter_output
+
+    boundary = getattr(layer, "ffn_boundary", None)
+    plan = getattr(boundary, "plan", None)
+    paths = getattr(plan, "paths", None)
+    if not paths:
+        return False
+    return any(
+        not path.writes_at_handoff
+        and path.output.transform is None
+        and path.output.sum_impl is None
+        and not path.returns_over_dp
+        and path.output_move_completes_sum
+        and path.output_move is attn_cp_reduce_scatter_output
+        for path in paths.values()
+    )
+
+
+def _collect_cp_finalize_variants(layers) -> tuple[tuple[torch.dtype, int, bool], ...]:
+    """Return canonical CP finalize+RS variants reachable across ``layers``."""
+    variants: set[tuple[torch.dtype, int, bool]] = set()
+    for layer in layers:
+        mlp = getattr(layer, "mlp", None)
+        if (
+            getattr(layer, "is_layer_sparse", False)
+            and isinstance(mlp, Glm5NextMoE)
+            and not mlp._shared_expert_tp1
+            and mlp.num_fused_shared_experts == 0
+            and getattr(mlp.experts, "supports_routed_deferred_finalize", False)
+            and _ffn_boundary_has_cp_reduce_scatter(layer)
+        ):
+            top_k = int(mlp.config.num_experts_per_tok)
+            has_shared = mlp.shared_experts is not None
+            variants.add((torch.float32, top_k, has_shared))
+            variants.add((torch.bfloat16, top_k, has_shared))
+    return tuple(sorted(variants, key=lambda v: (str(v[0]), v[1], v[2])))
 
 
 EntryClass = [Glm5NextForConditionalGeneration]

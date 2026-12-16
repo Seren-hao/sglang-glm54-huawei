@@ -110,12 +110,15 @@ def sigmoid_topk_mega_pre_dispatch(
     num_token_non_padded: Optional[torch.Tensor] = None,
     shared_x_sf: Optional[torch.Tensor] = None,
     shared_block_m: int = 0,
+    skip_quant: bool = False,
 ) -> None:
     """Writes what moe_fused_gate(scores, bias, 8, aot_gate_numerics=True,
     renormalize, routed_scaling_factor, apply_scale) -> mask_topk_ids(ids,
     num_token_non_padded) -> mega_moe_pre_dispatch(x, ids, weights, buf_*,
     quant_group_size=32, shared_x_sf=shared_x_sf, shared_block_m=shared_block_m,
-    topk_weight_scale=topk_weight_scale) writes."""
+    topk_weight_scale=topk_weight_scale) writes. When ``skip_quant=True``, skips
+    the quantize CTAs because ``buf_x``/``buf_x_sf``/``shared_x_sf`` were
+    already populated by a fused preceding RMSNorm."""
     _jit_module().run(
         scores,
         bias,
@@ -131,4 +134,5 @@ def sigmoid_topk_mega_pre_dispatch(
         bool(renormalize),
         bool(apply_scale),
         float(topk_weight_scale),
+        bool(skip_quant),
     )

@@ -22,12 +22,13 @@ from typing import ClassVar, Dict, List, Protocol, Tuple, runtime_checkable
 
 import torch
 
+from sglang.srt.mem_cache.kv.decl import MLAGeometry
 from sglang.srt.mem_cache.kv.layout.base import (
     SubPoolSpec,
     check_physical_id_bound,
     dense_rows,
 )
-from sglang.srt.mem_cache.layout.token_major import ROW_ALIGN_BYTES
+from sglang.srt.mem_cache.layout.token_major import ROW_ALIGN_BYTES, store_dtype_for
 
 PER_TOKEN = "token"
 PER_PAGE = "page"
@@ -232,27 +233,24 @@ class CompositeSubPoolSpec(SubPoolSpec):
         super().__post_init__()
         names = [part.name for part in self.parts]
         assert len(set(names)) == len(names), f"duplicate unit parts {names}"
-        if self.draft_region is not None:
-            from sglang.srt.mem_cache.layout.fused_draft import MLADraftRegion
-
-            assert isinstance(self.draft_region, MLADraftRegion), (
-                f"composite sub-pool {self.name!r} carries MLADraftRegion only; "
-                f"got {type(self.draft_region).__name__}"
+        if self.draft_part is not None:
+            assert isinstance(self.draft_part.geometry, MLAGeometry), (
+                f"composite sub-pool {self.name!r} carries an MLA draft part only; "
+                f"got {type(self.draft_part.geometry).__name__}"
             )
-            self.draft_region.validate()
-            assert self.draft_region.token_replicas == 1, (
+            assert self.draft_part.token_replicas == 1, (
                 f"composite sub-pool {self.name!r} requires token_replicas=1 for "
-                f"fused drafts; got {self.draft_region.token_replicas}"
+                f"fused drafts; got {self.draft_part.token_replicas}"
             )
-            draft_part = self.part(DRAFT_KV_PART)
-            assert isinstance(draft_part, LayerMajorRows), (
+            draft_rows = self.part(DRAFT_KV_PART)
+            assert isinstance(draft_rows, LayerMajorRows), (
                 f"composite sub-pool {self.name!r} draft part must be LayerMajorRows"
             )
-            itemsize = self.draft_region.store_dtype.itemsize
+            store_dtype = self._draft_store_dtype()
             offset = self.offsets()[DRAFT_KV_PART]
-            assert offset % itemsize == 0, (
+            assert offset % store_dtype.itemsize == 0, (
                 f"composite sub-pool {self.name!r}: draft part offset {offset} is "
-                f"not aligned to {self.draft_region.store_dtype}"
+                f"not aligned to {store_dtype}"
             )
         if not self.uniform():
             flat = [part.name for part in self.parts if not part.page_addressable]
@@ -347,12 +345,13 @@ class CompositeSubPoolSpec(SubPoolSpec):
     def draft_views(self, arena) -> Tuple[List[torch.Tensor], ...]:
         """Per-lane latent views of the draft part fused into this composite
         sub-pool's pages."""
-        assert self.draft_region is not None, (
-            f"sub-pool {self.name!r} carries no fused draft region"
+        assert self.draft_part is not None, (
+            f"sub-pool {self.name!r} carries no fused draft part"
         )
-        return (
-            self.typed_part_views(arena, DRAFT_KV_PART, self.draft_region.store_dtype),
-        )
+        return (self.typed_part_views(arena, DRAFT_KV_PART, self._draft_store_dtype()),)
+
+    def _draft_store_dtype(self) -> torch.dtype:
+        return store_dtype_for(self.draft_part.geometry.kv_cache_dtype)
 
     def get_dtype(self) -> torch.dtype:
         return torch.uint8

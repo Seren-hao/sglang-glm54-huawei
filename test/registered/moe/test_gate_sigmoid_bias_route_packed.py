@@ -32,7 +32,7 @@ class TestGateSigmoidBiasRoutePacked(unittest.TestCase):
         self.assertTrue(fm.is_packed_router_supported_shape(128, 8, 2048, 256))
         self.assertFalse(fm.is_packed_router_supported_shape(512, 8, 6144, 256))
         self.assertFalse(fm.is_packed_router_supported_shape(256, 16, 6144, 256))
-        self.assertEqual(fm.PACKED_ROUTER_MAX_TOKENS, 12)
+        self.assertEqual(fm.PACKED_ROUTER_MAX_TOKENS, 32)
 
     @unittest.skipUnless(_is_sm100_plus(), "SM100/SM103/SM107 CUDA required")
     def test_bit_exact_parity_across_m_and_flags(self):

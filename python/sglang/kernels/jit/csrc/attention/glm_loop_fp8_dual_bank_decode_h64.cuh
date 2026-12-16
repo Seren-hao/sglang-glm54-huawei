@@ -36,15 +36,15 @@
 //
 // A CTA has 288 threads in three roles:
 //
-//     warps 0-3   softmax   first gather half of loader w's tile-0 groups (warp w), while they would otherwise
-//                           wait for S. Then thread i owns TMEM lane i: head i % 64 and half i / 64 of each
-//                           tile's keys. Masks and exponentiates S into P (e4m3), keeps the head's max and sum,
-//                           rescales O, then drains O columns 0-127 into the partial.
+//     warps 0-3   softmax   thread i owns TMEM lane i: head i % 64 and half i / 64 of each tile's keys. Masks and
+//                           exponentiates S into P (e4m3), keeps the head's max and sum, rescales O, then drains O
+//                           columns 0-127 into the partial.
 //     warp  4     MMA       loads Q by TMA, then issues S = Q K^T and O += P V (tcgen05.mma.ws, M = 64 heads)
 //                           in the order their operands become ready. One elected lane polls and issues.
-//     warps 5-8   loaders   per tile, each warp gathers its 4 groups (16 keys) of the key list (in shared
-//                           memory, see below) with TMA gather4, 5 instructions per group (tile 0: the first
-//                           half). After the last tile they drain O columns 128-255.
+//     warps 5-8   loaders   per tile, each warp loads its slice of keys directly into swizzled shared memory with
+//                           warp-uniform 32-lane coalesced cp.async.cg (512 B latent per key in one instruction,
+//                           plus 8-key RoPE passes), avoiding TMA gather4 issue serialization. After the last
+//                           tile they drain O columns 128-255.
 //     all warps   merge     after a cluster barrier, every thread merges this rank's output dims.
 //
 // Setup: thread 0 starts two bulk copies of the CTA's key list (its share of each bank) into shared memory at
@@ -61,8 +61,8 @@
 //        +------kv_empty---------+--pv_done--> softmax of tile t + 1 (may rescale O, reuses the P stage)
 //                                +--o_done---> epilogue, after the last tile
 //
-// gather4 issue is limited per warp (one warp issues a 64-key tile in ~1 us), so four loader warps share each
-// tile, and four stages keep three tiles in flight while one is being consumed.
+// Four warp-uniform cp.async.cg loader warps (one per SM subpartition) stream coalesced 512 B latent and 64 B RoPE
+// rows directly into swizzled shared memory, keeping stages ahead of the MMA warp.
 //
 // The tile is a template parameter: kTileKeys keys (64 or 128), kStages tiles in flight.
 //
@@ -86,7 +86,7 @@
 //
 //     KV tile (36 KB)   4 blocks [64 keys x 128 B], 128 B swizzle   latent dims 0-511
 //                       1 block  [64 keys x  64 B],  64 B swizzle   RoPE dims 512-575
-//                       Written by gather4, read K-major as K by Q K^T and, the latent blocks, MN-major as V by
+//                       Written by cp.async.cg, read K-major as K by Q K^T and, the latent blocks, MN-major as V by
 //                       P V. After the last tile the ring holds the bf16 partial O for the merge.
 //     Q (36 KB)         the same layout with the 64 heads as rows.
 //     P (4 KB / stage)  [64 heads x 64 keys] e4m3, 64 B swizzle.
@@ -178,6 +178,12 @@ inline constexpr float kPExponentBias = 8.80735492f - kRescaleThreshold;  // log
 struct Params {
   const uint8_t* __restrict__ q;  // [rows, 64, 576] e4m3, head stride 576
   int64_t q_row_stride;
+  const uint8_t* __restrict__ kv_a_ptr;  // [slots_a, 576] e4m3, 16 B aligned
+  int64_t kv_a_row_stride;
+  int64_t kv_a_num_slots;
+  const uint8_t* __restrict__ kv_b_ptr;  // [slots_b, 576] e4m3 (aliases kv_a_ptr without bank B)
+  int64_t kv_b_row_stride;
+  int64_t kv_b_num_slots;
   const int32_t* __restrict__ bank_a_slots;  // [rows, bank_a_count], -1 masked
   int64_t bank_a_row_stride;
   int32_t bank_a_count;
@@ -193,7 +199,6 @@ struct Params {
 };
 
 struct TensorMaps {
-  CUtensorMap bank_a_latent, bank_a_rope, bank_b_latent, bank_b_rope;  // [slots, 576] u8, boxes 128 B / 64 B x 1
   CUtensorMap q_latent, q_rope;  // [rows, 64, 576] u8, boxes 128 B / 64 B x 64 heads x 1 row
 };
 
@@ -205,8 +210,10 @@ struct Tile {
   static constexpr int kKvBlockBytes = kTileKeys * 128;  // one [keys x 128 B] block
   static constexpr int kKvTileBytes = kLatentBlocks * kKvBlockBytes + kTileKeys * 64;
   static constexpr int kPStageBytes = (kTileKeys / 64) * kPBlockBytes;
-  static constexpr int kGroupsPerLoader = kTileKeys / 4 / kLoaderWarps;  // 4-key groups each loader warp gathers
+  static constexpr int kKeysPerWarp = kTileKeys / kLoaderWarps;  // keys each loader warp streams per tile
+  static constexpr int kGroupsPerWarp = kKeysPerWarp / 4;        // 4-key validity nibbles per loader warp
   static_assert(kKvTileBytes % 1024 == 0 && kQBytes % 1024 == 0 && kPStageBytes % 1024 == 0, "swizzle atoms align");
+  static_assert(kKeysPerWarp <= 32 && kKeysPerWarp % 8 == 0, "loader warp owns 8..32 keys in 8-key RoPE steps");
   static_assert(kMaxSlots % kTileKeys == 0);
   static_assert(kTmemS + (kTileKeys / 2) * kStages <= kTmemColumns);
 };
@@ -233,8 +240,6 @@ struct alignas(1024) SharedStorage {
 
 namespace ptx {
 
-/// Four rows (`rows`, -1 reads zeros) of `cols` bytes from column `col` of `map` into `dst`, swizzled as the map
-/// says; the bytes count on `bar`.
 /// A bulk copy of `bytes` (a multiple of 16, 16 B aligned) from global into this CTA's shared memory.
 SGL_DEVICE void bulk_load(void* dst, const void* src, uint32_t bytes, uint64_t* bar) {
   asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(
@@ -245,18 +250,18 @@ SGL_DEVICE void bulk_load(void* dst, const void* src, uint32_t bytes, uint64_t* 
                : "memory");
 }
 
-SGL_DEVICE void tma_gather4(const CUtensorMap* map, uint64_t* bar, void* dst, int32_t col, int4 rows) {
-  asm volatile(
-      "cp.async.bulk.tensor.2d.shared::cta.global.tile::gather4.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4, "
-      "%5, %6}], [%7];" ::"r"(device::ptx::to_shared(dst)),
-      "l"(map),
-      "r"(col),
-      "r"(rows.x),
-      "r"(rows.y),
-      "r"(rows.z),
-      "r"(rows.w),
-      "r"(device::ptx::to_shared(bar))
-      : "memory");
+/// Async 16 B copy from global to shared memory bypassing L1 (L2-cached); when `valid` is false, zero-fills 16 B
+/// without reading global memory.
+SGL_DEVICE void cp_async_cg_16b(void* dst_smem, const void* src_gmem, bool valid) {
+  const uint32_t smem_addr = device::ptx::to_shared(dst_smem);
+  const int src_size = valid ? 16 : 0;
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(smem_addr), "l"(src_gmem), "r"(src_size)
+               : "memory");
+}
+
+/// Completes this thread's prior cp.async operations on `bar` (decrementing its arrival count).
+SGL_DEVICE void cp_async_mbar_arrive(uint64_t* bar) {
+  asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(device::ptx::to_shared(bar)) : "memory");
 }
 
 /// D [+]= A x B on tcgen05.mma.ws, e4m3 x e4m3 -> f32, A and B from shared memory.
@@ -365,11 +370,8 @@ struct Cta {
   static constexpr int kMaxSlots = kMaxSlotsForSplits<kSplits>;
   using Shared = SharedStorage<kTileKeys, kStages, kMaxSlots>;
   static constexpr int kKvBlockBytes = Tile<kTileKeys, kStages, kMaxSlots>::kKvBlockBytes;
-  static constexpr int kKvTileBytes = Tile<kTileKeys, kStages, kMaxSlots>::kKvTileBytes;
-  static constexpr int kGroupsPerLoader = Tile<kTileKeys, kStages, kMaxSlots>::kGroupsPerLoader;
-  // Of loader w's tile-0 groups, softmax warp w gathers the last kHelperGroups: tile 0's gathers are issued by
-  // eight warps, so they land sooner.
-  static constexpr int kHelperGroups = kGroupsPerLoader / 2;
+  static constexpr int kKeysPerWarp = Tile<kTileKeys, kStages, kMaxSlots>::kKeysPerWarp;
+  static constexpr int kGroupsPerWarp = Tile<kTileKeys, kStages, kMaxSlots>::kGroupsPerWarp;
   static constexpr int kOutputGroups = kValueDim / 8;  // the merge hands out whole 8-dim groups
   // Measured on B300: reading the peers' shared memory merges faster up to 6 ranks, the L2 workspace from 8.
   static constexpr bool kMergeFromPeers = kSplits <= 6;
@@ -426,18 +428,13 @@ struct Cta {
           &smem.slots_full);
   }
 
-  /// The slots of 4-key group `group` of tile 0 (-1 past the key list), one 16 B load at kernel entry: tile 0 does
-  /// not wait for the key list's bulk copy, whose round trip is longer.
-  SGL_DEVICE int4 tile0_slots(int32_t group) const {
-    const int32_t key = 4 * group;
-    if (key < bank_a_keys)
-      return __ldg(
-          reinterpret_cast<const int4*>(params.bank_a_slots + row * params.bank_a_row_stride + bank_a_begin + key));
+  /// Direct global load of a single slot for tile 0 (-1 past the key list), avoiding a stall on the key list's
+  /// bulk copy while later tiles read from `smem.key_slots`.
+  SGL_DEVICE int32_t load_slot_direct(int32_t key) const {
+    if (key < bank_a_keys) return __ldg(params.bank_a_slots + row * params.bank_a_row_stride + bank_a_begin + key);
     if (key < bank_a_keys + bank_b_keys)
-      return __ldg(
-          reinterpret_cast<const int4*>(
-              params.bank_b_slots + row * params.bank_b_row_stride + bank_b_begin + (key - bank_a_keys)));
-    return make_int4(-1, -1, -1, -1);
+      return __ldg(params.bank_b_slots + row * params.bank_b_row_stride + bank_b_begin + (key - bank_a_keys));
+    return -1;
   }
 
   /// Slot -1 for key `i` past the key list in its last tile (i < kTileKeys covers it), before the setup barrier.
@@ -446,71 +443,80 @@ struct Cta {
     if (i < static_cast<uint32_t>(kTileKeys) && key < num_tiles * kTileKeys) smem.key_slots[key] = -1;
   }
 
-  SGL_DEVICE void load_loop(const TensorMaps& maps, uint32_t loader, uint32_t lane, int4 tile0) {
+  SGL_DEVICE void load_loop(uint32_t loader, uint32_t lane) {
     // Under PDL the previous kernel writes the current token's KV row, which bank B's window always holds and a
     // single-bank call's Top-K may; bank A of a later cycle is the prefix layer's, written before it started.
     const int32_t first_dependent_tile = params.bank_b_count > 0 ? bank_a_keys / kTileKeys : 0;
+    const uint32_t k_base = loader * static_cast<uint32_t>(kKeysPerWarp);
+    // All 32 lanes cooperate on one key's 512 B latent (4 blocks x 8 chunks of 16 B) per cp.async.cg instruction.
+    const uint32_t b_idx = lane >> 3;     // 0..3
+    const uint32_t c_in_blk = lane & 7u;  // 0..7
+    const uint32_t lat_byte_off = lane * 16u;
+    // Four lanes load one key's 64 B RoPE block, so a warp streams 8 keys per RoPE step.
+    const uint32_t rope_k_sub = lane >> 2;  // 0..7
+    const uint32_t rope_c = lane & 3u;      // 0..3
+
     for (int32_t tile = 0; tile < num_tiles; ++tile) {
       if (tile == first_dependent_tile) device::PDLWaitPrimary<kUsePDL>();
       const int32_t stage = tile % kStages;
-      if (tile >= kStages) wait(&smem.kv_empty[stage], phase_parity(tile / kStages - 1));
-      if (tile == 1) wait(&smem.slots_full, 0);  // tile 0's slots are the issuing lanes' own loads
-      if (lane < (tile == 0 ? kGroupsPerLoader - kHelperGroups : kGroupsPerLoader)) {
-        const int32_t group = loader * kGroupsPerLoader + lane;
-        const int32_t first_key = tile * kTileKeys + 4 * group;
-        const int4 slots = tile == 0 ? tile0 : *reinterpret_cast<const int4*>(smem.key_slots + first_key);
-        const bool in_bank_b = first_key >= bank_a_keys;
-        smem.key_valid[stage][group] = (slots.x >= 0) | (slots.y >= 0) << 1 | (slots.z >= 0) << 2 | (slots.w >= 0) << 3;
-        const CUtensorMap* latent = in_bank_b ? &maps.bank_b_latent : &maps.bank_a_latent;
-        const CUtensorMap* rope = in_bank_b ? &maps.bank_b_rope : &maps.bank_a_rope;
-        uint8_t* kv_tile = smem.kv[stage];
-#pragma unroll
-        for (int block = 0; block < kLatentBlocks; ++block)
-          ptx::tma_gather4(
-              latent, &smem.kv_full[stage], kv_tile + block * kKvBlockBytes + 4 * group * 128, 128 * block, slots);
-        ptx::tma_gather4(
-            rope, &smem.kv_full[stage], kv_tile + kLatentBlocks * kKvBlockBytes + 4 * group * 64, kValueDim, slots);
+      if (tile >= kStages) {
+        wait(&smem.kv_empty[stage], phase_parity(tile / kStages - 1));
+        // Order prior async-proxy P V reads of smem.kv[stage] before generic-proxy cp.async.cg overwrites.
+        device::ptx::fence_proxy_async_shared();
       }
+      if (tile == 1) wait(&smem.slots_full, 0);
+
+      int32_t my_slot = -1;
+      int32_t my_load_slot = -1;
+      if (lane < static_cast<uint32_t>(kKeysPerWarp)) {
+        const int32_t gk = tile * kTileKeys + static_cast<int32_t>(k_base + lane);
+        my_slot = tile == 0 ? load_slot_direct(gk) : smem.key_slots[gk];
+        const bool use_b = (params.bank_b_count > 0) && (gk >= bank_a_keys);
+        const int64_t num_slots = use_b ? params.kv_b_num_slots : params.kv_a_num_slots;
+        if (my_slot >= 0 && static_cast<int64_t>(my_slot) < num_slots) my_load_slot = my_slot;
+      }
+      const uint32_t valid_mask = __ballot_sync(0xffffffffu, my_slot >= 0);
+      if (lane < static_cast<uint32_t>(kGroupsPerWarp)) {
+        smem.key_valid[stage][loader * static_cast<uint32_t>(kGroupsPerWarp) + lane] =
+            static_cast<uint8_t>((valid_mask >> (4u * lane)) & 0xfu);
+      }
+      // Generic-proxy release for key_valid writes; each lane's cp_async_mbar_arrive below completes its generic-proxy
+      // cp.async.cg KV copies on kv_full before the MMA warp issues fence_proxy_async_shared().
       __syncwarp();
-      // One arrival per loader warp publishes its key_valid bytes; loader 0 also expects the tile's bytes.
-      if (lane == 0) {
-        if (loader == 0)
-          device::ptx::mbar_arrive_expect_tx(&smem.kv_full[stage], kKvTileBytes);
-        else
-          device::ptx::mbar_arrive(&smem.kv_full[stage]);
+      if (lane == 0) device::ptx::mbar_arrive(&smem.kv_full[stage]);
+
+      uint8_t* kv_tile = smem.kv[stage];
+#pragma unroll
+      for (uint32_t dk = 0; dk < static_cast<uint32_t>(kKeysPerWarp); ++dk) {
+        const int32_t load_slot = __shfl_sync(0xffffffffu, my_load_slot, dk);
+        const uint32_t lk = k_base + dk;
+        const int32_t gk = tile * kTileKeys + static_cast<int32_t>(lk);
+        const bool in_bounds = load_slot >= 0;
+        const bool use_b = in_bounds && (params.bank_b_count > 0) && (gk >= bank_a_keys);
+        const uint8_t* base_ptr = use_b ? params.kv_b_ptr : params.kv_a_ptr;
+        const int64_t stride = use_b ? params.kv_b_row_stride : params.kv_a_row_stride;
+        const uint8_t* src = base_ptr + static_cast<int64_t>(in_bounds ? load_slot : 0) * stride + lat_byte_off;
+        uint8_t* dst = kv_tile + b_idx * kKvBlockBytes + tcgen05::sw128_off(lk, c_in_blk);
+        ptx::cp_async_cg_16b(dst, src, in_bounds);
       }
+#pragma unroll
+      for (uint32_t dk = 0; dk < static_cast<uint32_t>(kKeysPerWarp); dk += 8) {
+        const uint32_t lk = k_base + dk + rope_k_sub;
+        const int32_t load_slot = __shfl_sync(0xffffffffu, my_load_slot, dk + rope_k_sub);
+        const int32_t gk = tile * kTileKeys + static_cast<int32_t>(lk);
+        const bool in_bounds = load_slot >= 0;
+        const bool use_b = in_bounds && (params.bank_b_count > 0) && (gk >= bank_a_keys);
+        const uint8_t* base_ptr = use_b ? params.kv_b_ptr : params.kv_a_ptr;
+        const int64_t stride = use_b ? params.kv_b_row_stride : params.kv_a_row_stride;
+        const uint8_t* src =
+            base_ptr + static_cast<int64_t>(in_bounds ? load_slot : 0) * stride + kValueDim + rope_c * 16u;
+        uint8_t* dst = kv_tile + kLatentBlocks * kKvBlockBytes + tcgen05::sw64_off(lk, rope_c);
+        ptx::cp_async_cg_16b(dst, src, in_bounds);
+      }
+      ptx::cp_async_mbar_arrive(&smem.kv_full[stage]);
     }
     // With a single tile no loader waits for the key list; its copy must land before the CTA exits.
     if (num_tiles == 1) wait(&smem.slots_full, 0);
-  }
-
-  // ---- softmax warps' share of tile 0 ------------------------------------------------------------------------
-
-  /// Softmax warp `helper`'s tile-0 groups: loader `helper`'s last kHelperGroups, one per lane < kHelperGroups.
-  SGL_DEVICE int32_t helper_group(uint32_t helper, uint32_t lane) const {
-    return static_cast<int32_t>(helper * kGroupsPerLoader + (kGroupsPerLoader - kHelperGroups) + lane);
-  }
-
-  /// Gathers this warp's tile-0 groups into stage 0. Their bytes complete kv_full[0], whose expected bytes loader 0
-  /// sets for the whole tile; their key_valid bytes are written here and published to the softmax warps by the bar.
-  SGL_DEVICE void gather_tile0(const TensorMaps& maps, uint32_t helper, uint32_t lane, int4 slots) {
-    if (num_tiles > 0 && lane < kHelperGroups) {
-      // Tile 0 is the previous kernel's to write when it is load_loop's first dependent tile.
-      if (params.bank_b_count == 0 || bank_a_keys < kTileKeys) device::PDLWaitPrimary<kUsePDL>();
-      const int32_t group = helper_group(helper, lane), first_key = 4 * group;
-      smem.key_valid[0][group] = (slots.x >= 0) | (slots.y >= 0) << 1 | (slots.z >= 0) << 2 | (slots.w >= 0) << 3;
-      const bool in_bank_b = first_key >= bank_a_keys;
-      const CUtensorMap* latent = in_bank_b ? &maps.bank_b_latent : &maps.bank_a_latent;
-      const CUtensorMap* rope = in_bank_b ? &maps.bank_b_rope : &maps.bank_a_rope;
-      uint8_t* kv_tile = smem.kv[0];
-#pragma unroll
-      for (int block = 0; block < kLatentBlocks; ++block)
-        ptx::tma_gather4(
-            latent, &smem.kv_full[0], kv_tile + block * kKvBlockBytes + 4 * group * 128, 128 * block, slots);
-      ptx::tma_gather4(
-          rope, &smem.kv_full[0], kv_tile + kLatentBlocks * kKvBlockBytes + 4 * group * 64, kValueDim, slots);
-    }
-    device::ptx::bar_sync(kSoftmaxBarrier, kSoftmaxThreads);
   }
 
   // ---- MMA warp (one elected lane runs it) -------------------------------------------------------------------
@@ -525,6 +531,8 @@ struct Cta {
   /// S = Q K^T of `tile` into its TMEM stage: the four latent blocks, then the RoPE block.
   SGL_DEVICE void issue_qk(int32_t tile, uint32_t tmem) {
     const int32_t stage = tile % kStages;
+    // Publish generic-proxy cp.async.cg KV writes in smem.kv[stage] to the async proxy for tcgen05.mma.ws.
+    device::ptx::fence_proxy_async_shared();
     tcgen05::fence_after_thread_sync();
     const uint32_t instr_desc = tcgen05::make_instr_desc_f8<kHeads, kTileKeys>().bits;
     const uint32_t tmem_s = tmem + kTmemS + (kTileKeys / 2) * stage;
@@ -570,7 +578,7 @@ struct Cta {
   }
 
   /// Issues Q K^T and P V in readiness order: P V of tile t - 1 must not wait behind Q K^T of tile t, which waits
-  /// for tile t's rows, whose gather waits for the KV stage P V of tile t - 2 frees. Every phase tested here follows
+  /// for tile t's rows, whose load waits for the KV stage P V of tile t - 2 frees. Every phase tested here follows
   /// one already seen complete, so a test cannot alias an older phase.
   SGL_DEVICE void mma_loop(const TensorMaps& maps, uint32_t tmem) {
     // Q is the previous kernel's output under PDL.
@@ -589,7 +597,6 @@ struct Cta {
       if (next_pv < next_qk && phase_done(&smem.p_full[next_pv % kStages], phase_parity(next_pv / kStages))) {
         issue_pv(next_pv++, tmem);
       } else if (next_qk < num_tiles && qk_ready(next_qk)) {
-        tcgen05::fence_after_thread_sync();
         issue_qk(next_qk++, tmem);
       }
     }
@@ -597,22 +604,27 @@ struct Cta {
 
   // ---- softmax warps -----------------------------------------------------------------------------------------
 
-  /// Multiplies this thread's 256 O columns by `factor`.
+  /// Multiplies this thread's 256 O columns by `factor`, double-buffering 32-column TMEM loads with FMUL2.
   SGL_DEVICE void rescale_o(uint32_t tmem_lane, float factor) {
     const float2 factor2 = make_float2(factor, factor);
+    uint32_t buf[2][32];
+    tcgen05::ld_32x32b<32>(tmem_lane + kTmemO, buf[0]);
 #pragma unroll
-    for (int column = 0; column < 256; column += 64) {
-      uint32_t o[64];
-      tcgen05::ld_32x32b<64>(tmem_lane + kTmemO + column, o);
+    for (int step = 0; step < 8; ++step) {
+      const int cur = step & 1;
+      const int nxt = cur ^ 1;
       tcgen05::wait_ld();
-#pragma unroll
-      for (int j = 0; j < 64; j += 2) {
-        const float2 v =
-            device::math::mul_f32x2(make_float2(__uint_as_float(o[j]), __uint_as_float(o[j + 1])), factor2);
-        o[j] = __float_as_uint(v.x);
-        o[j + 1] = __float_as_uint(v.y);
+      if (step + 1 < 8) {
+        tcgen05::ld_32x32b<32>(tmem_lane + kTmemO + (step + 1) * 32, buf[nxt]);
       }
-      tcgen05::st_32x32b<64>(tmem_lane + kTmemO + column, o);
+#pragma unroll
+      for (int j = 0; j < 32; j += 2) {
+        const float2 v = device::math::mul_f32x2(
+            make_float2(__uint_as_float(buf[cur][j]), __uint_as_float(buf[cur][j + 1])), factor2);
+        buf[cur][j] = __float_as_uint(v.x);
+        buf[cur][j + 1] = __float_as_uint(v.y);
+      }
+      tcgen05::st_32x32b<32>(tmem_lane + kTmemO + step * 32, buf[cur]);
     }
     tcgen05::wait_st();
   }
@@ -638,7 +650,7 @@ struct Cta {
       tcgen05::fence_before_thread_sync();
       device::ptx::mbar_arrive(&smem.s_empty[stage]);
       wait(&smem.kv_full[stage], phase_parity(tile / kStages));
-      // This half's 4-key groups 8 half .. 8 half + 7, one nibble each.
+      // This half's (kKeys / 4) four-key groups, one nibble each.
       const uint2* nibbles = reinterpret_cast<const uint2*>(&smem.key_valid[stage][(kKeys / 4) * half]);
       uint32_t valid[kKeys / 32];
       bool all_valid = true;
@@ -667,7 +679,7 @@ struct Cta {
       tile_max *= params.scale_log2;
       // Both halves of the head need the same reference max.
       smem.half_exchange[tile & 1][tid] = tile_max;
-      device::ptx::bar_sync(kSoftmaxBarrier, kSoftmaxThreads);
+      device::ptx::bar_sync<false>(kSoftmaxBarrier, kSoftmaxThreads);
       tile_max = fmaxf(tile_max, smem.half_exchange[tile & 1][tid ^ 64]);
       // The reference max moves only past the threshold (both halves of a head agree).
       const bool move = tile_max > ref_max + kRescaleThreshold;
@@ -720,10 +732,11 @@ struct Cta {
     }
     if (num_tiles > 0) {
       wait(&smem.pv_done, phase_parity(num_tiles - 1));
+      device::ptx::fence_proxy_async_shared();
       tcgen05::fence_after_thread_sync();
     }
     smem.half_exchange[num_tiles & 1][tid] = exp_sum;
-    device::ptx::bar_sync(kSoftmaxBarrier, kSoftmaxThreads);
+    device::ptx::bar_sync<false>(kSoftmaxBarrier, kSoftmaxThreads);
     max_out = ref_max;
     sum_out = exp_sum + smem.half_exchange[num_tiles & 1][tid ^ 64];
   }
@@ -798,7 +811,7 @@ struct Cta {
         *reinterpret_cast<uint4*>(staged_row + first_dim + j) = packed;
       }
     }
-    device::ptx::bar_sync(kDrainBarrier, kDrainThreads);
+    device::ptx::bar_sync<false>(kDrainBarrier, kDrainThreads);
     bf16_t* out = params.out + row * params.out_row_stride;
 #pragma unroll 4
     for (int i = drain_tid; i < kHeads * kOutputGroups; i += kDrainThreads) {
@@ -821,7 +834,7 @@ struct Cta {
     }
     if constexpr (!kMergeFromPeers) {
       device::ptx::fence_proxy_async_shared();
-      device::ptx::bar_sync(kDrainBarrier, kDrainThreads);
+      device::ptx::bar_sync<false>(kDrainBarrier, kDrainThreads);
       if (half == 0) {
         const bf16_t* staged_row = reinterpret_cast<const bf16_t*>(&smem.kv[0][0]) + head * kStagedRowElems;
         ptx::bulk_store(
@@ -920,15 +933,9 @@ __global__ void __launch_bounds__(kThreads, 1)
   auto& smem = *reinterpret_cast<typename CtaT::Shared*>(smem_raw);
   const uint32_t tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
   // A padding row zeroes its output and exits before any cluster barrier; the whole cluster takes this branch.
-  // Its slots all point at the reserved slot 0, whose gathers run slower than a real row's.
+  // Its slots all point at the reserved slot 0, whose loads run slower than a real row's.
   const bool padding_row = params.valid_rows != nullptr && __ldg(params.valid_rows + blockIdx.z) == 0;
   CtaT cta(params, smem);
-  // Tile 0's slots, one group per issuing lane (loaders: the first groups of each warp's share, softmax: the rest).
-  int4 tile0 = make_int4(-1, -1, -1, -1);
-  if (warp >= kFirstLoaderWarp && lane < CtaT::kGroupsPerLoader - CtaT::kHelperGroups)
-    tile0 = cta.tile0_slots((warp - kFirstLoaderWarp) * CtaT::kGroupsPerLoader + lane);
-  else if (warp < kSoftmaxThreads / 32 && lane < CtaT::kHelperGroups)
-    tile0 = cta.tile0_slots(cta.helper_group(warp, lane));
 
   if (padding_row) {
     device::PDLWaitPrimary<kUsePDL>();
@@ -951,7 +958,7 @@ __global__ void __launch_bounds__(kThreads, 1)
     cta.load_key_list();
     device::ptx::mbar_init(&smem.q_full, 1);
     for (int stage = 0; stage < kStages; ++stage) {
-      device::ptx::mbar_init(&smem.kv_full[stage], kLoaderWarps);
+      device::ptx::mbar_init(&smem.kv_full[stage], kLoaderWarps * 33);
       device::ptx::mbar_init(&smem.kv_empty[stage], 1);
       device::ptx::mbar_init(&smem.s_full[stage], 1);
       device::ptx::mbar_init(&smem.s_empty[stage], kSoftmaxThreads);
@@ -961,8 +968,7 @@ __global__ void __launch_bounds__(kThreads, 1)
     device::ptx::mbar_init(&smem.o_done, 1);
     device::ptx::fence_barrier_init();
     device::ptx::prefetch_tensormap(&maps.q_latent);
-    device::ptx::prefetch_tensormap(&maps.bank_a_latent);
-    device::ptx::prefetch_tensormap(&maps.bank_a_rope);
+    device::ptx::prefetch_tensormap(&maps.q_rope);
   }
   tcgen05::fence_before_thread_sync();
   __syncthreads();
@@ -972,14 +978,13 @@ __global__ void __launch_bounds__(kThreads, 1)
   // Main loop and the partial, by role.
   float head_max = kNegInf, head_sum = 0.f;
   if (warp < kSoftmaxThreads / 32) {
-    cta.gather_tile0(maps, warp, lane, tile0);
     cta.softmax_loop(tid, tmem, head_max, head_sum);
     if constexpr (kSplits == 1) {
       if (tid < kHeads) {
         const bool row_valid = params.valid_rows == nullptr || params.valid_rows[cta.row] != 0;
         smem.merge_weight[0][tid] = (row_valid && head_sum > 0.f) ? 1.f / head_sum : 0.f;
       }
-      device::ptx::bar_sync(kDrainBarrier, kDrainThreads);
+      device::ptx::bar_sync<false>(kDrainBarrier, kDrainThreads);
       cta.drain_o_direct(tid, tmem, 0, 128, tid);
     } else {
       cta.drain_o(tid, tmem, 0, 128);
@@ -990,20 +995,21 @@ __global__ void __launch_bounds__(kThreads, 1)
     // `lane == 0` test it would wrap every MMA in a loop over the active lanes.
     if (device::warp::elect_one_lane()) cta.mma_loop(maps, tmem);
   } else {
-    cta.load_loop(maps, warp - kFirstLoaderWarp, lane, tile0);
+    cta.load_loop(warp - kFirstLoaderWarp, lane);
     // The last P V is in O: drain the upper half of its columns.
     if (cta.num_tiles > 0) {
       wait(&smem.o_done, 0);
+      device::ptx::fence_proxy_async_shared();
       tcgen05::fence_after_thread_sync();
     }
     if constexpr (kSplits == 1) {
-      device::ptx::bar_sync(kDrainBarrier, kDrainThreads);
+      device::ptx::bar_sync<false>(kDrainBarrier, kDrainThreads);
       cta.drain_o_direct(32 * (warp % 4) + lane, tmem, 128, 256, 128 + (warp - kFirstLoaderWarp) * 32 + lane);
     } else {
       cta.drain_o(32 * (warp % 4) + lane, tmem, 128, 256);
       if constexpr (!CtaT::kMergeFromPeers) {
         device::ptx::fence_proxy_async_shared();
-        device::ptx::bar_sync(kDrainBarrier, kDrainThreads);
+        device::ptx::bar_sync<false>(kDrainBarrier, kDrainThreads);
       }
     }
   }
@@ -1119,16 +1125,6 @@ struct GlmLoopFp8DualBankDecodeH64 {
           .verify(partial_max_sum);
     }
 
-    // A KV bank as [slots, 576] bytes, gathered one row per box: 128 B latent blocks or the 64 B RoPE block.
-    auto kv_map = [](tvm::ffi::TensorView kv, uint32_t box_bytes, CUtensorMapSwizzle swizzle) {
-      return tma::make_map(
-          kv.data_ptr(),
-          CU_TENSOR_MAP_DATA_TYPE_UINT8,
-          {static_cast<cuuint64_t>(kernel::kKeyDim), static_cast<cuuint64_t>(kv.size(0))},
-          {static_cast<cuuint64_t>(kv.stride(0))},
-          {box_bytes, 1},
-          {.swizzle = swizzle});
-    };
     auto verify_kv = [&](tvm::ffi::TensorView kv) {
       TensorMatcher({-1, kernel::kKeyDim})  //
           .with_strides({-1, 1})
@@ -1136,13 +1132,12 @@ struct GlmLoopFp8DualBankDecodeH64 {
           .with_device(device_)
           .ensure_alignment(16)
           .verify(kv);
+      CHECK_HOST(kv.size(0) > 0) << "glm_loop_fp8_dual_bank_decode_h64: empty kv pool";
+      CHECK_HOST(kv.stride(0) >= kernel::kKeyDim && kv.stride(0) % 16 == 0)
+          << "glm_loop_fp8_dual_bank_decode_h64: kv row stride " << kv.stride(0);
     };
     verify_kv(kv_a);
     kernel::TensorMaps maps{};
-    maps.bank_a_latent = kv_map(kv_a, 128, CU_TENSOR_MAP_SWIZZLE_128B);
-    maps.bank_a_rope = kv_map(kv_a, 64, CU_TENSOR_MAP_SWIZZLE_64B);
-    maps.bank_b_latent = maps.bank_a_latent;
-    maps.bank_b_rope = maps.bank_a_rope;
     // A row's query as [64 heads, 576] bytes, one box per row: the four latent blocks and the RoPE block.
     auto q_map = [&](uint32_t box_bytes, CUtensorMapSwizzle swizzle) {
       return tma::make_map(
@@ -1163,6 +1158,12 @@ struct GlmLoopFp8DualBankDecodeH64 {
     auto params = kernel::Params{
         .q = static_cast<const uint8_t*>(q.data_ptr()),
         .q_row_stride = q.stride(0),
+        .kv_a_ptr = static_cast<const uint8_t*>(kv_a.data_ptr()),
+        .kv_a_row_stride = kv_a.stride(0),
+        .kv_a_num_slots = kv_a.size(0),
+        .kv_b_ptr = static_cast<const uint8_t*>(kv_a.data_ptr()),
+        .kv_b_row_stride = kv_a.stride(0),
+        .kv_b_num_slots = kv_a.size(0),
         .bank_a_slots = static_cast<const int32_t*>(idx_a.data_ptr()),
         .bank_a_row_stride = idx_a.stride(0),
         .bank_a_count = static_cast<int32_t>(Ka.unwrap()),
@@ -1188,8 +1189,9 @@ struct GlmLoopFp8DualBankDecodeH64 {
       CHECK_HOST(Kb.unwrap() % 4 == 0) << "glm_loop_fp8_dual_bank_decode_h64: topk_b " << Kb.unwrap();
       CHECK_HOST(idx_b.value().stride(0) % 4 == 0)
           << "glm_loop_fp8_dual_bank_decode_h64: idx_b row stride " << idx_b.value().stride(0);
-      maps.bank_b_latent = kv_map(kv_b.value(), 128, CU_TENSOR_MAP_SWIZZLE_128B);
-      maps.bank_b_rope = kv_map(kv_b.value(), 64, CU_TENSOR_MAP_SWIZZLE_64B);
+      params.kv_b_ptr = static_cast<const uint8_t*>(kv_b.value().data_ptr());
+      params.kv_b_row_stride = kv_b.value().stride(0);
+      params.kv_b_num_slots = kv_b.value().size(0);
       params.bank_b_slots = static_cast<const int32_t*>(idx_b.value().data_ptr());
       params.bank_b_row_stride = idx_b.value().stride(0);
       params.bank_b_count = static_cast<int32_t>(Kb.unwrap());

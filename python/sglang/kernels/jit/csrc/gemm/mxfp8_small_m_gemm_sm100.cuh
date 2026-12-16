@@ -111,10 +111,11 @@ struct Smem {
 template <uint32_t kTok, uint32_t kStages, uint32_t kSplitK, bool kUsePDL, bool kCheckNBounds, typename Epilogue>
 SGL_DEVICE void
 run_mainloop(const CUtensorMap* w_map, const CUtensorMap* x_map, const BaseParams& p, Epilogue&& epilogue) {
-  static_assert(kTok == 8 || kTok == 16);
+  static_assert(kTok == 8 || kTok == 16 || kTok == 32 || kTok == 64);
   static_assert(kStages >= 2 && kSplitK >= 1);
+  static_assert(kSplitK == 1 || kStages * kWRows * kBlock >= kWRows * kTok * sizeof(float));
   using S = Smem<kTok, kStages>;
-  constexpr uint32_t kSfBase = 16;
+  constexpr uint32_t kSfBase = kTok > 16u ? kTok : 16u;
   constexpr uint32_t kTmemCols = get_tmem_cols(kSfBase + 8 * kStages);
   constexpr uint32_t kStageTx = kWRows * kBlock + kTok * kBlock + 2 * kAtomBytes;
   extern __shared__ __align__(1024) uint8_t smem_raw[];
@@ -234,7 +235,8 @@ run_mainloop(const CUtensorMap* w_map, const CUtensorMap* x_map, const BaseParam
         epilogue(smem, acc, row_in_tile, w_tile, n);
       }
     } else {
-      // Reuse smem.w[0] (16 KB) for cluster DSM reduction after all MMAs finished.
+      // Reuse smem.w[0..] (16 KB for kTok<=32, 32 KB / 2 stages for kTok==64) for cluster DSM reduction after all MMAs
+      // finished.
       auto* red = reinterpret_cast<float4*>(smem.w[0]) + size_t(row_in_tile) * (kTok / 4u);
       if (sk != 0) {
 #pragma unroll

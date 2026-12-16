@@ -87,9 +87,14 @@ def _two_shot(world_size: int, num_tokens: int) -> bool:
     )
 
 
+def uses_two_shot(world_size: int, num_tokens: int) -> bool:
+    """Whether :func:`all_reduce_residual_norm` uses the 2-shot push algorithm at this row count."""
+    return _two_shot(world_size, num_tokens)
+
+
 def prepushed_one_shot(world_size: int, num_tokens: int) -> bool:
     """Whether :func:`all_reduce_residual_norm` runs 1-shot at this row count, the only
-    algorithm a pre-pushed partial (``fp8_block_gemv_push``) serves."""
+    algorithm a 1-shot-only producer (``fp8_block_gemv_push``) serves."""
     return not _two_shot(world_size, num_tokens)
 
 
@@ -322,8 +327,8 @@ def all_reduce_residual_norm_prepushed(
     norm_weight: torch.Tensor,
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """1-shot :func:`all_reduce_residual_norm` of the partial ``fp8_block_gemv_push``
-    pushed; ``pushed`` is its output, used for the shape only."""
+    """1-shot or 2-shot :func:`all_reduce_residual_norm` of a producer-pushed partial;
+    ``pushed`` is its output, used for the shape only."""
     return fused_all_reduce.push.all_reduce_residual_norm_prepushed(
         _COMMS.get(world_size),
         pushed,
@@ -331,6 +336,7 @@ def all_reduce_residual_norm_prepushed(
         norm_weight,
         eps,
         cluster_size=get_cluster_size(pushed.shape[1]),
+        two_shot=_two_shot(world_size, pushed.shape[0]),
         residual_out=torch.empty_like(residual),
     )
 
@@ -406,6 +412,7 @@ def all_reduce_residual_norm_prepushed_mxfp8(
             norm_weight,
             eps,
             cluster_size=get_cluster_size(pushed.shape[1]),
+            two_shot=_two_shot(world_size, pushed.shape[0]),
             residual_out=torch.empty_like(residual),
             mxfp8_quant=True,
         )

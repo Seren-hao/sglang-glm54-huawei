@@ -136,7 +136,7 @@ fn parse_bootstrap_host(url: &str) -> String {
 /// explicitly opt into timestamp tracking.
 #[derive(Debug, Default)]
 pub struct SlotRegistry {
-    slots: Mutex<HashMap<u64, Instant>>,
+    slots: Mutex<HashMap<u64, (Instant, u64)>>,
     next_id: AtomicU64,
 }
 
@@ -150,14 +150,47 @@ impl SlotRegistry {
 
     /// Records one timestamped slot and returns its identity.
     fn claim(&self) -> u64 {
+        self.claim_with_tokens(0)
+    }
+
+    /// Records one timestamped slot carrying `prompt_tokens` and returns its identity.
+    fn claim_with_tokens(&self, prompt_tokens: u64) -> u64 {
+        self.claim_at(Instant::now(), prompt_tokens)
+    }
+
+    fn claim_at(&self, at: Instant, prompt_tokens: u64) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.slots.lock().unwrap().insert(id, Instant::now());
+        self.slots.lock().unwrap().insert(id, (at, prompt_tokens));
         id
     }
 
     /// Releases timestamped slot `id`.
     fn release(&self, id: u64) {
         self.slots.lock().unwrap().remove(&id);
+    }
+
+    /// Partitions claimed slots relative to `reading_at`:
+    /// - `sent`: sum of `prompt_tokens.max(per_req)` for slots with `t >= reading_at`,
+    /// - `grace`: per-slot `prompt_tokens.max(per_req)` for slots in
+    ///   `[reading_at - grace, reading_at)`.
+    pub fn partition_charges(
+        &self,
+        reading_at: Instant,
+        grace: Duration,
+        per_req: u64,
+    ) -> (u64, Vec<u64>) {
+        let cutoff = reading_at.checked_sub(grace);
+        let slots = self.slots.lock().unwrap();
+        let mut sent = 0u64;
+        let mut in_grace = Vec::new();
+        for &(t, prompt_tokens) in slots.values() {
+            if t >= reading_at {
+                sent = sent.saturating_add(prompt_tokens.max(per_req));
+            } else if cutoff.is_none_or(|start| t >= start) {
+                in_grace.push(prompt_tokens.max(per_req));
+            }
+        }
+        (sent, in_grace)
     }
 
     /// Count of currently-claimed slots acquired at or after `since`. Used to
@@ -172,7 +205,7 @@ impl SlotRegistry {
             .lock()
             .unwrap()
             .values()
-            .filter(|&&t| t >= since)
+            .filter(|&&(t, _)| t >= since)
             .count()
     }
 }
@@ -263,8 +296,15 @@ pub struct Worker {
     /// Timestamped dispatches per DP rank, claimed only by
     /// [`Worker::dp_rank_timestamped_guard`].
     dp_rank_slots: Arc<[SlotRegistry]>,
-    /// Round-robin position over this worker's DP ranks.
+    /// Round-robin position over this worker's DP ranks (starts at 0 for
+    /// deterministic `--dp-rank-policy round_robin`).
     dp_rank_turn: AtomicUsize,
+    /// Randomly seeded tie-break position for load-based DP-rank policies so
+    /// fresh router replicas do not synchronize onto rank 0 at startup.
+    dp_rank_tie_turn: AtomicUsize,
+    /// Serializes the in-memory DP-rank scan + guard reservation so concurrent
+    /// burst arrivals never reserve the same tied rank from a stale scan.
+    dp_rank_select_lock: Mutex<()>,
     openai: Option<Arc<OpenAiSettings>>,
     supports_inline_system: bool,
     prefill_answers_alone: bool,
@@ -319,6 +359,8 @@ impl Worker {
                 .map(|_| SlotRegistry::default())
                 .collect(),
             dp_rank_turn: AtomicUsize::new(0),
+            dp_rank_tie_turn: AtomicUsize::new(rand::random::<usize>()),
+            dp_rank_select_lock: Mutex::new(()),
             openai,
             supports_inline_system,
             prefill_answers_alone,
@@ -327,6 +369,14 @@ impl Worker {
 
     pub fn openai_settings(&self) -> Option<&Arc<OpenAiSettings>> {
         self.openai.as_ref()
+    }
+
+    pub(crate) fn all_support_mistral_common_thinking(workers: &[Arc<Worker>]) -> bool {
+        !workers.is_empty()
+            && workers.iter().all(|w| {
+                w.openai_settings()
+                    .is_some_and(|s| s.supports_mistral_common_thinking)
+            })
     }
 
     pub fn supports_inline_system(&self) -> bool {
@@ -433,21 +483,54 @@ impl Worker {
         self.dp_rank_turn.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// Advances the randomly seeded tie-break position for load-based DP-rank policies.
+    pub fn next_dp_rank_tie_turn(&self) -> usize {
+        self.dp_rank_tie_turn.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Serializes in-memory DP-rank selection with its guard reservation.
+    /// Must never be held across `.await` or I/O.
+    pub(crate) fn lock_dp_rank_selection(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.dp_rank_select_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn dp_rank_guard(&self, rank: u32) -> DpRankGuard {
-        self.guard_rank(rank, false)
+        self.guard_rank(rank, None)
     }
 
     /// [`Self::dp_rank_guard`] that also stamps the dispatch, so
     /// [`Self::dp_rank_dispatched_since`] can correct an engine reading.
     pub fn dp_rank_timestamped_guard(&self, rank: u32) -> DpRankGuard {
-        self.guard_rank(rank, true)
+        self.guard_rank(rank, Some((Instant::now(), 0)))
     }
 
-    fn guard_rank(&self, rank: u32, stamped: bool) -> DpRankGuard {
+    /// [`Self::dp_rank_timestamped_guard`] carrying the request's prompt token
+    /// count so cold-burst dispatches charge their own KV before the engine reports them.
+    pub fn dp_rank_timestamped_guard_with_tokens(
+        &self,
+        rank: u32,
+        prompt_tokens: u64,
+    ) -> DpRankGuard {
+        self.guard_rank(rank, Some((Instant::now(), prompt_tokens)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dp_rank_timestamped_guard_at(
+        &self,
+        rank: u32,
+        prompt_tokens: u64,
+        at: Instant,
+    ) -> DpRankGuard {
+        self.guard_rank(rank, Some((at, prompt_tokens)))
+    }
+
+    fn guard_rank(&self, rank: u32, stamped: Option<(Instant, u64)>) -> DpRankGuard {
         let rank = rank as usize;
         self.dp_rank_inflight[rank].fetch_add(1, Ordering::Relaxed);
-        let stamp = stamped.then(|| {
-            let id = self.dp_rank_slots[rank].claim();
+        let stamp = stamped.map(|(at, prompt_tokens)| {
+            let id = self.dp_rank_slots[rank].claim_at(at, prompt_tokens);
             (Arc::clone(&self.dp_rank_slots), id)
         });
         DpRankGuard {
@@ -461,6 +544,18 @@ impl Worker {
     /// after `since`.
     pub fn dp_rank_dispatched_since(&self, rank: u32, since: Instant) -> usize {
         self.dp_rank_slots[rank as usize].count_acquired_since(since)
+    }
+
+    /// Partitions stamped dispatches on `rank` relative to `reading_at` into
+    /// post-reading charge sum and grace-window per-slot charges.
+    pub fn dp_rank_dispatched_charges(
+        &self,
+        rank: u32,
+        reading_at: Instant,
+        grace: Duration,
+        per_req: u64,
+    ) -> (u64, Vec<u64>) {
+        self.dp_rank_slots[rank as usize].partition_charges(reading_at, grace, per_req)
     }
 
     pub fn router_inflight_load(&self) -> usize {

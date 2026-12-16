@@ -753,6 +753,7 @@ def test_default_max_running_requests_sizing_256k_zero_regression_and_1m_cap(cap
         mambaish_config=None,
         model_config=SimpleNamespace(context_len=1_048_576),
         _unified_sized=None,
+        _post_capture_decode_graph_max_bs=lambda: None,
     )
     mem_cfg = SimpleNamespace(enable_unified_memory=False)
     with (

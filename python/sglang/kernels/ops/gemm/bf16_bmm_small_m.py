@@ -21,7 +21,8 @@ from sglang.kernels.ops._cuda_arch_guard import is_cuda_sm_at_least
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
-MAX_ROWS = 8
+MAX_ROWS = 16
+MAX_MXFP8_ROWS = 8
 _TILE_N = 16
 _CHUNK_K = 32
 
@@ -86,8 +87,8 @@ def can_use_bf16_bmm_small_m(x: torch.Tensor, w: torch.Tensor) -> bool:
         return False
     if x.data_ptr() % 16 != 0 or w.data_ptr() % 16 != 0:
         return False
-    # w.transpose(1, 2) must be contiguous along K with stride (w_s0, K, 1)
-    return w.stride(1) == 1 and w.stride(2) == k
+    # w.transpose(1, 2) must be contiguous along K with 16-byte aligned head stride (w_s0, K, 1)
+    return w.stride(1) == 1 and w.stride(2) == k and (w.stride(0) * 2) % 16 == 0
 
 
 def bf16_bmm_small_m(
@@ -224,7 +225,7 @@ def can_use_bf16_bmm_small_m_mxfp8(x: torch.Tensor, w: torch.Tensor) -> bool:
     ):
         return False
     m, h, k = x.shape
-    if not 1 <= m <= MAX_ROWS or w.shape[0] != h or w.shape[1] != k:
+    if not 1 <= m <= MAX_MXFP8_ROWS or w.shape[0] != h or w.shape[1] != k:
         return False
     n = w.shape[2]
     cfg = _MXFP8_SHAPE_CONFIGS.get((h, n, k))
@@ -234,7 +235,7 @@ def can_use_bf16_bmm_small_m_mxfp8(x: torch.Tensor, w: torch.Tensor) -> bool:
         return False
     if x.data_ptr() % 16 != 0 or w.data_ptr() % 16 != 0:
         return False
-    return w.stride(1) == 1 and w.stride(2) == k
+    return w.stride(1) == 1 and w.stride(2) == k and (w.stride(0) * 2) % 16 == 0
 
 
 def bf16_bmm_small_m_mxfp8(

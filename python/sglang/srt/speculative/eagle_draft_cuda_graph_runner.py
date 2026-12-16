@@ -13,10 +13,12 @@ from sglang.srt.kernel_plugins.nvidia.binding import megakernel_entry
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
     deployment_attn_dp_size,
+    dp_ranks_can_run_decode_graph,
     require_attn_tp_gather,
     require_gathered_buffer,
     require_mlp_sync,
     require_mlp_tp_gather,
+    require_uniform_dp_decode_graph,
     set_dp_buffer_len,
     set_is_extend_in_batch,
 )
@@ -95,9 +97,12 @@ def _topk_in_place(spec_info, buffers) -> bool:
 
 
 def _relay_private_inputs() -> frozenset[str]:
-    if spec_relay_bypass_enabled() and get_parallel().moe_ep_size == 1:
-        return frozenset({"topk_p", "topk_index", "hidden_states"})
-    return frozenset()
+    if not spec_relay_bypass_enabled():
+        return frozenset()
+    private = {"dsa_seed_topk"}
+    if get_parallel().moe_ep_size == 1:
+        private |= {"topk_p", "topk_index", "hidden_states"}
+    return frozenset(private)
 
 
 class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
@@ -141,6 +146,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         self.require_gathered_buffer = require_gathered_buffer()
         self.require_mlp_tp_gather = require_mlp_tp_gather()
         self.require_mlp_sync = require_mlp_sync()
+        self.require_uniform_dp_decode_graph = require_uniform_dp_decode_graph()
         self.require_attn_tp_gather = require_attn_tp_gather()
         self.enable_profile_cuda_graph = get_exec().graph.enable_profile_cuda_graph
         self.speculative_num_steps = (
@@ -426,10 +432,23 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         if self.require_mlp_sync:
             from sglang.srt.layers.moe.mega_moe import ep_fp8_block_dp_can_run_graph
 
+            dp_num_tokens_cpu = (
+                forward_batch.dp_all_num_tokens_cpu
+                or forward_batch.original_global_num_tokens_cpu
+            )
             is_bs_supported = (
                 is_bs_supported
                 and forward_batch.can_run_decode_cuda_graph
                 and forward_batch.can_run_dp_draft_cuda_graph
+                and dp_ranks_can_run_decode_graph(
+                    require_mlp_sync=self.require_mlp_sync,
+                    require_mlp_tp_gather=self.require_mlp_tp_gather,
+                    require_uniform_dp_decode_graph=self.require_uniform_dp_decode_graph,
+                    max_bs=self.max_bs,
+                    capture_bs=self.capture_bs,
+                    disable_padding=self.disable_padding,
+                    dp_num_tokens_cpu=dp_num_tokens_cpu,
+                )
                 and ep_fp8_block_dp_can_run_graph(
                     require_mlp_sync=self.require_mlp_sync,
                     require_mlp_tp_gather=self.require_mlp_tp_gather,
@@ -438,10 +457,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                     max_bs=self.max_bs,
                     capture_bs=self.capture_bs,
                     disable_padding=self.disable_padding,
-                    global_num_tokens_cpu=(
-                        forward_batch.dp_all_num_tokens_cpu
-                        or forward_batch.original_global_num_tokens_cpu
-                    ),
+                    global_num_tokens_cpu=dp_num_tokens_cpu,
                 )
             )
 
@@ -734,6 +750,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                 (buffers.topk_p, spec_info.topk_p),
                 (buffers.topk_index, spec_info.topk_index),
                 (buffers.hidden_states, spec_info.hidden_states),
+                (buffers.dsa_seed_topk, spec_info.dsa_topk_indices),
             ):
                 if buf is None:
                     continue
@@ -743,8 +760,6 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                     buf.zero_()
             if buffers.draft_probs is not None:
                 buffers.draft_probs.zero_()
-            if buffers.dsa_seed_topk is not None:
-                buffers.dsa_seed_topk.zero_()
             buffers.req_pool_indices.zero_()
 
         num_tokens = bs * self.captured_req_width
@@ -818,7 +833,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         if buffers.dsa_seed_topk is not None:
             seed = forward_batch.spec_info.dsa_topk_indices
             if seed is not None:
-                if seed.data_ptr() != buffers.dsa_seed_topk.data_ptr():
+                if not _same_storage(seed, buffers.dsa_seed_topk):
                     buffers.dsa_seed_topk[:raw_bs].copy_(seed)
             else:
                 buffers.dsa_seed_topk[:raw_bs].zero_()

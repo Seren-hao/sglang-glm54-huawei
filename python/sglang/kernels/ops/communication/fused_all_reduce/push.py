@@ -150,12 +150,13 @@ def all_reduce_residual_norm_prepushed(
     eps: float,
     *,
     cluster_size: int,
+    two_shot: bool = False,
     residual_out: Optional[torch.Tensor] = None,
     fp8_quant: bool = False,
     mxfp8_quant: bool = False,
 ) -> tuple:
-    """1-shot :func:`all_reduce_residual_norm` of a partial ``fp8_block_gemv_push`` already pushed into ``comm``'s
-    plane; ``pushed`` is its ``[T, hidden]`` output, used for the shape only. Same returns."""
+    """1-shot or 2-shot :func:`all_reduce_residual_norm` of a producer-pushed partial
+    already in ``comm``'s plane; ``pushed`` is only used for its ``[T, hidden]`` shape."""
     assert not (fp8_quant and mxfp8_quant)
     num_tokens, hidden_size = pushed.shape
     out = torch.empty_like(pushed)
@@ -169,7 +170,10 @@ def all_reduce_residual_norm_prepushed(
     result = (out, residual_out) + ((quant,) if quant is not None else ())
     if num_tokens == 0:
         return result
-    extra = (fp8_quant, True) if mxfp8_quant else (fp8_quant,)
+    if two_shot:
+        extra = (fp8_quant, mxfp8_quant, True)
+    else:
+        extra = (fp8_quant, True) if mxfp8_quant else (fp8_quant,)
     _module(
         "residual_rms_norm",
         "all_reduce_residual_norm_prepushed",
