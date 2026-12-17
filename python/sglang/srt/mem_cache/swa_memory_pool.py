@@ -35,6 +35,15 @@ def filter_window_cpu_copy(window_pool, *, swa_kv_cpu, row_mask: torch.Tensor):
             filtered.append([])
             continue
 
+        # MLA pools store a single latent KV tensor per chunk rather than a
+        # [k, v, ...] list; filter and rechunk the tensor directly.
+        if isinstance(layer_chunks[0], torch.Tensor):
+            tensor = torch.cat(layer_chunks, dim=0)[row_mask]
+            filtered.append(
+                [tensor[i : i + chunk_size] for i in range(0, len(tensor), chunk_size)]
+            )
+            continue
+
         # A chunk is whatever the sub-pool produced: k/v, plus the block
         # scales for a quantized pool. Filter every tensor it carries.
         num_tensors = len(layer_chunks[0])
