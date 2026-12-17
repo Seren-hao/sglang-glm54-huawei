@@ -106,6 +106,8 @@ fn context_for_urls(
             grpc_port: None,
             supports_inline_system: false,
             prefill_answers_alone: false,
+            media_url_policy: None,
+            server_info_missing: false,
         };
         registry.add_with_cb(spec, None, profile).unwrap();
     }
