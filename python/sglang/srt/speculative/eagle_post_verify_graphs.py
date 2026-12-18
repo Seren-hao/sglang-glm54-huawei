@@ -17,7 +17,9 @@ temporaries live in the pool."""
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import time
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
@@ -37,16 +39,17 @@ from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative.eagle_utils import eagle_sample
 
 if TYPE_CHECKING:
-    from sglang.kernels.plugin_kernels.nvidia.spec import LocalKeysFn
+    from sglang.kernels.plugin_kernels.megakernel.spec import LocalKeysFn
     from sglang.srt.managers.schedule_batch import ScheduleBatch
 
 logger = logging.getLogger(__name__)
 
 # Eager rounds per post-verify key before its graphs are captured.
 _NUM_WARMUP = 2
-# Arbitrary bound on post-verify graph sets (key x verify logits buffer); a batch
-# past it runs SGLang's eager path.
-_MAX_POST_VERIFY_STATES = 64
+# Bounded by target verify capture_bs buckets across greedy / compact / dense modes.
+_MAX_POST_VERIFY_STATES = 256
+# Headroom added to the vocab-sharded gather workspace estimate during startup pre-capture.
+_PRECAPTURE_SHARDED_HEADROOM_BYTES = 512 << 20
 # SGLANG_OPT_SPEC_POST_VERIFY_ONE_LAUNCH_LOAD: a round's inputs and its forced length staged in one launch.
 _ONE_LAUNCH_LOAD = envs.SGLANG_OPT_SPEC_POST_VERIFY_ONE_LAUNCH_LOAD.get()
 
@@ -86,21 +89,321 @@ class EaglePostVerifyGraphs:
         accept runs instead. max_top_k: the compact top-k branch's support
         (compact_verify_max_top_k), None for the dense branch."""
         self.join()
+        state_slots = self._verify_state_slots(batch)
+        raw_bs = len(batch.seq_lens)
+        padded_bs, padded_logits = self._resolve_padded_view(
+            raw_bs=raw_bs,
+            tokens_per_request=verify_input.draft_token_num,
+            logits=logits_output.next_token_logits,
+            can_run_cuda_graph=can_run_cuda_graph,
+        )
         key = self._key(
-            batch, verify_input, logits_output, can_run_cuda_graph, max_top_k
+            batch,
+            verify_input,
+            logits_output,
+            can_run_cuda_graph,
+            max_top_k,
+            padded_bs=padded_bs,
         )
         if key is None:
             return None
-        return self._graphs.run(
+        out = self._graphs.run(
             key=key,
-            inputs=_post_verify_inputs(
-                batch, verify_input, self._verify_state_slots(batch)
-            ),
+            inputs=_post_verify_inputs(batch, verify_input, state_slots),
             make_slot=lambda staged: self._make_slot(
-                staged, batch, verify_input, logits_output, max_top_k
+                staged,
+                batch,
+                verify_input,
+                logits_output,
+                max_top_k,
+                padded_bs=padded_bs,
+                padded_logits=padded_logits,
             ),
             sim_max_len=verify_input.max_tree_depth,
+            padded_bs=padded_bs,
+            tokens_per_request=verify_input.draft_token_num,
         )
+        if out is None or raw_bs == padded_bs:
+            return out
+        return _slice_post_verify_outputs(out, raw_bs, verify_input.draft_token_num)
+
+    def _resolve_padded_view(
+        self,
+        *,
+        raw_bs: int,
+        tokens_per_request: int,
+        logits: torch.Tensor,
+        can_run_cuda_graph: bool,
+    ) -> tuple[int, torch.Tensor]:
+        if not can_run_cuda_graph or self._stages_state_slots:
+            return raw_bs, logits
+        runner = getattr(
+            self._target_worker.model_runner, "decode_cuda_graph_runner", None
+        )
+        if (
+            runner is None
+            or getattr(runner, "ragged_verify_mode", False)
+            or getattr(runner, "raw_bs", None) != raw_bs
+        ):
+            return raw_bs, logits
+        padded_bs = int(getattr(runner, "bs", 0) or 0)
+        if padded_bs <= raw_bs or logits.ndim != 2 or not logits.is_contiguous():
+            return raw_bs, logits
+        padded_rows = padded_bs * tokens_per_request
+        vocab_width = logits.shape[-1]
+        needed = logits.storage_offset() + padded_rows * vocab_width
+        capacity = logits.untyped_storage().nbytes() // logits.element_size()
+        if needed > capacity:
+            return raw_bs, logits
+        padded_logits = torch.empty(0, dtype=logits.dtype, device=logits.device).set_(
+            logits.untyped_storage(),
+            logits.storage_offset(),
+            (padded_rows, vocab_width),
+            (vocab_width, 1),
+        )
+        return padded_bs, padded_logits
+
+    def pre_capture(self, *, draft_token_num: int, max_tree_depth: int) -> None:
+        """Pre-capture greedy and compact-sampled post-verify graphs across the
+        target runner's decode buckets so serving takes zero live capture stalls."""
+        from sglang.srt.runtime_context import get_spec
+        from sglang.srt.speculative.spec_utils import SIMULATE_ACC_LEN
+
+        if SIMULATE_ACC_LEN > 0:
+            return
+        model_runner = getattr(self._target_worker, "model_runner", None)
+        if model_runner is None:
+            return
+        if (
+            getattr(
+                getattr(model_runner, "server_args", None),
+                "disaggregation_mode",
+                None,
+            )
+            == "prefill"
+        ):
+            return
+        if self._stages_state_slots is None:
+            self._stages_state_slots = (
+                mambaish_config(getattr(model_runner, "model_config", None)) is not None
+            )
+        if self._stages_state_slots:
+            return
+        runner = getattr(model_runner, "decode_cuda_graph_runner", None)
+        if runner is None or getattr(runner, "ragged_verify_mode", False):
+            return
+        capture_bs = list(getattr(runner, "capture_bs", None) or ())
+        backing = getattr(
+            getattr(runner, "buffers", None), "next_token_logits_buffer", None
+        )
+        if (
+            not capture_bs
+            or backing is None
+            or not backing.is_cuda
+            or backing.shape[0] < max(capture_bs) * draft_token_num
+        ):
+            return
+
+        t0 = time.perf_counter()
+        # Avoid uninitialized NaNs in the shared logits buffer before any forward runs.
+        backing.zero_()
+        device = backing.device
+        sorted_bs = sorted(set(capture_bs))
+        buckets_desc = list(reversed(sorted_bs))
+        padded_buckets_desc = [
+            bs
+            for idx, bs in enumerate(sorted_bs)
+            if (bs > 1 if idx == 0 else bs > sorted_bs[idx - 1] + 1)
+        ]
+        padded_buckets_desc.reverse()
+
+        sharded_spec = self._resolve_sharded_logits_spec(runner, model_runner, backing)
+        modes: list[tuple[bool, bool, bool, Optional[int], bool, list[int]]] = []
+        if sharded_spec is not None:
+            modes.append((True, False, False, None, True, buckets_desc))
+        else:
+            modes.append((True, False, False, None, False, buckets_desc))
+
+        if (
+            envs.SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING.get()
+            and not get_spec().speculative_use_rejection_sampling
+            and backing.shape[-1] >= 2
+        ):
+            compact_k = min(64, backing.shape[-1])
+            modes.append((False, True, True, compact_k, False, buckets_desc))
+            if sharded_spec is not None and padded_buckets_desc:
+                _, out_dtype, layout = sharded_spec
+                needed_bytes = (
+                    max(padded_buckets_desc)
+                    * draft_token_num
+                    * layout.vocab.vocab_size
+                    * (out_dtype.itemsize + 4)
+                    + _PRECAPTURE_SHARDED_HEADROOM_BYTES
+                )
+                can_precapture_sharded = (
+                    torch.cuda.mem_get_info(device)[0] >= needed_bytes
+                )
+                from sglang.srt.runtime_context import get_parallel
+
+                tp_group = get_parallel().tp_group
+                if tp_group.world_size > 1:
+                    flag = torch.tensor(int(can_precapture_sharded), dtype=torch.int32)
+                    torch.distributed.all_reduce(
+                        flag,
+                        op=torch.distributed.ReduceOp.MIN,
+                        group=tp_group.cpu_group,
+                    )
+                    can_precapture_sharded = bool(flag.item())
+                if can_precapture_sharded:
+                    modes.append(
+                        (False, True, True, compact_k, True, padded_buckets_desc)
+                    )
+
+        from sglang.srt.model_executor.runner_utils.pool import (
+            get_or_create_global_graph_capture_stream,
+        )
+
+        caller_stream = torch.cuda.current_stream(device)
+        capture_stream = (
+            get_or_create_global_graph_capture_stream()
+            if caller_stream == torch.cuda.default_stream(device)
+            else caller_stream
+        )
+        if capture_stream is not caller_stream:
+            capture_stream.wait_stream(caller_stream)
+
+        captured = 0
+        with torch.cuda.stream(capture_stream):
+            for (
+                all_greedy,
+                need_top_k,
+                need_top_p,
+                max_top_k,
+                sharded,
+                bs_list,
+            ) in modes:
+                for idx, bs in enumerate(bs_list):
+                    if len(self._graphs._states) >= _MAX_POST_VERIFY_STATES:
+                        break
+                    if sharded and sharded_spec is not None:
+                        local_vocab, out_dtype, layout = sharded_spec
+                        flat = backing.view(out_dtype).reshape(-1)
+                        numel = bs * draft_token_num * local_vocab
+                        if flat.numel() < numel:
+                            continue
+                        logits = flat[:numel].view(bs * draft_token_num, local_vocab)
+                    else:
+                        logits = backing[: bs * draft_token_num]
+                        layout = None
+                    key = (
+                        bs,
+                        all_greedy,
+                        need_top_k,
+                        need_top_p,
+                        max_top_k,
+                        False,
+                        False,
+                        draft_token_num,
+                        max_tree_depth,
+                        logits.data_ptr(),
+                        layout is not None and layout.kind == "vocab",
+                    )
+                    if key in self._graphs._states:
+                        continue
+                    inputs = _default_staged_inputs(
+                        padded_bs=bs,
+                        tokens_per_request=draft_token_num,
+                        device=device,
+                        all_greedy=all_greedy,
+                    )
+                    facts = SamplingFacts(
+                        all_greedy=all_greedy,
+                        need_top_k=need_top_k,
+                        need_top_p=need_top_p,
+                    )
+
+                    def _make(
+                        staged,
+                        _bs=bs,
+                        _facts=facts,
+                        _max_top_k=max_top_k,
+                        _logits=logits,
+                        _layout=layout,
+                    ):
+                        return SimpleNamespace(
+                            num_requests=_bs,
+                            tokens_per_request=draft_token_num,
+                            max_tree_depth=max_tree_depth,
+                            facts=_facts,
+                            max_top_k=_max_top_k,
+                            unused_sampling_tensor=torch.empty(0, device=device),
+                            return_logprob=False,
+                            logits=_logits,
+                            logits_layout=_layout,
+                            staged=staged,
+                            device=device,
+                            forward_mode=ForwardMode.TARGET_VERIFY,
+                            tree_cache=None,
+                            track_interval=0,
+                        )
+
+                    self._graphs.pre_capture_key(
+                        key=key,
+                        inputs=inputs,
+                        make_slot=_make,
+                        warmups=_NUM_WARMUP if idx == 0 else 0,
+                    )
+                    captured += 1
+
+        if capture_stream is not caller_stream:
+            caller_stream.wait_stream(capture_stream)
+        if captured:
+            capture_stream.synchronize()
+            torch.cuda.empty_cache()
+            logger.info(
+                "Pre-captured %d EAGLE post-verify graph states (%d decode buckets) in %.2f s.",
+                captured,
+                len(buckets_desc),
+                time.perf_counter() - t0,
+            )
+
+    @staticmethod
+    def _resolve_sharded_logits_spec(
+        runner: Any, model_runner: Any, backing: torch.Tensor
+    ):
+        from sglang.srt.layers.logits_layout import LogitsLayout, VocabSlice
+        from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+
+        proc = getattr(runner, "_verify_logits_processor", None)
+        lm_head = getattr(getattr(model_runner, "model", None), "lm_head", None)
+        if (
+            proc is None
+            or lm_head is None
+            or not isinstance(lm_head, VocabParallelEmbedding)
+            or not getattr(proc, "sharded_verify", False)
+            or getattr(proc, "defer_verify_gather", False)
+            or getattr(proc, "final_logit_softcapping", None) is not None
+            or lm_head.shard_indices.num_added_elements_padded != 0
+            or not hasattr(lm_head, "weight")
+            or not backing.is_contiguous()
+        ):
+            return None
+        indices = lm_head.shard_indices
+        start = indices.org_vocab_start_index
+        valid = proc._shard_valid_width(start, indices.num_org_elements)
+        vocab_slice = VocabSlice(start=start, valid=valid, vocab_size=proc.vocab_size)
+        layout = LogitsLayout(
+            kind="vocab",
+            group="tp",
+            vocab=vocab_slice,
+            valid_vocab_size=proc.valid_vocab_size,
+        )
+        out_dtype = (
+            torch.float32
+            if proc.use_fp32_lm_head or proc.use_fp32_lm_head_output
+            else lm_head.weight.dtype
+        )
+        return lm_head.weight.shape[0], out_dtype, layout
 
     def _verify_state_slots(self, batch: ScheduleBatch) -> Optional[ForwardStateSlots]:
         """The verify forward's state slots, which the mamba commit writes; None
@@ -136,6 +439,8 @@ class EaglePostVerifyGraphs:
         logits_output: Any,
         can_run_cuda_graph: bool,
         max_top_k: Optional[int] = None,
+        *,
+        padded_bs: Optional[int] = None,
     ) -> Optional[tuple]:
         from sglang.srt.speculative.spec_utils import SIMULATE_ACC_LEN
 
@@ -156,12 +461,13 @@ class EaglePostVerifyGraphs:
             or (batch.return_logprob and is_vocab_sharded)
         ):
             return None
+        all_greedy = bool(info.facts.all_greedy)
         return (
-            len(batch.seq_lens),
-            bool(info.facts.all_greedy),
-            bool(info.facts.need_top_k),
-            bool(info.facts.need_top_p),
-            max_top_k,
+            len(batch.seq_lens) if padded_bs is None else padded_bs,
+            all_greedy,
+            False if all_greedy else bool(info.facts.need_top_k),
+            False if all_greedy else bool(info.facts.need_top_p),
+            None if all_greedy else max_top_k,
             SIMULATE_ACC_LEN > 0,
             batch.mamba_track_indices is not None,
             verify_input.draft_token_num,
@@ -179,26 +485,34 @@ class EaglePostVerifyGraphs:
         verify_input: Any,
         logits_output: Any,
         max_top_k: Optional[int] = None,
+        *,
+        padded_bs: Optional[int] = None,
+        padded_logits: Optional[torch.Tensor] = None,
     ) -> SimpleNamespace:
         from sglang.srt.runtime_context import mamba_track_grid
 
         info = batch.sampling_info
+        all_greedy = bool(info.facts.all_greedy)
         return SimpleNamespace(
-            num_requests=len(batch.seq_lens),
+            num_requests=len(batch.seq_lens) if padded_bs is None else padded_bs,
             tokens_per_request=verify_input.draft_token_num,
             max_tree_depth=verify_input.max_tree_depth,
             # Only the facts the key holds: a replay never reads the capture
             # round's any_greedy, npu eligibility, or max_top_k (the slot's own
             # max_top_k below is the compact target support's bound).
             facts=SamplingFacts(
-                all_greedy=info.facts.all_greedy,
-                need_top_k=info.facts.need_top_k,
-                need_top_p=info.facts.need_top_p,
+                all_greedy=all_greedy,
+                need_top_k=False if all_greedy else info.facts.need_top_k,
+                need_top_p=False if all_greedy else info.facts.need_top_p,
             ),
-            max_top_k=max_top_k,
+            max_top_k=None if all_greedy else max_top_k,
             unused_sampling_tensor=torch.empty(0, device=batch.device),
             return_logprob=bool(batch.return_logprob),
-            logits=logits_output.next_token_logits,
+            logits=(
+                logits_output.next_token_logits
+                if padded_logits is None
+                else padded_logits
+            ),
             logits_layout=logits_output.next_token_logits_layout,
             staged=staged,
             device=batch.device,
@@ -336,6 +650,8 @@ class _PostVerifyGraphs:
         self._sim_rng = sim_rng
         self._states: dict[tuple, SimpleNamespace] = {}
         self._pool = None
+        self._commit_pool = None
+        self._uses_global_pool = False
         self._side_stream = self._main_done = self._commit_done = None
         self._commit_pending = False
         # The host runs up to ~2 rounds ahead; a pinned slot is rewritten only after
@@ -345,7 +661,14 @@ class _PostVerifyGraphs:
         self._sim_turn = 0
 
     def run(
-        self, *, key: tuple, inputs: dict, make_slot: Callable, sim_max_len: int
+        self,
+        *,
+        key: tuple,
+        inputs: dict,
+        make_slot: Callable,
+        sim_max_len: int,
+        padded_bs: Optional[int] = None,
+        tokens_per_request: Optional[int] = None,
     ) -> Optional[tuple]:
         state = self._states.get(key)
         if state is None:
@@ -358,7 +681,11 @@ class _PostVerifyGraphs:
         sim_len, sim_turn = self._draw_sim_len(sim_max_len)
         slot = state.slots[turn]
         if slot is None:
-            staged = {name: src.clone() for name, src in inputs.items()}
+            staged = _alloc_staged_inputs(
+                inputs,
+                padded_bs=padded_bs,
+                tokens_per_request=tokens_per_request,
+            )
             if sim_len is not None:
                 staged["sim_accept_len"] = sim_len.to(
                     inputs["seq_lens"].device, copy=True
@@ -369,6 +696,7 @@ class _PostVerifyGraphs:
             slot.load_plan = (
                 SmallFieldCopyPlan(allow_pinned_src=True) if _ONE_LAUNCH_LOAD else None
             )
+            slot.load_plans = {} if _ONE_LAUNCH_LOAD else None
         self._load(slot, inputs, sim_len)
         if sim_len is not None:
             self._record_sim_done(sim_turn)
@@ -390,7 +718,15 @@ class _PostVerifyGraphs:
                 _copy_outputs(slot.outputs, outputs)
                 return outputs[:6]
             self._capture(slot)
-        slot.graph.replay()
+        if self._uses_global_pool:
+            from sglang.srt.model_executor.runner_utils.pool import (
+                graph_pool_replay_scope,
+            )
+
+            with graph_pool_replay_scope():
+                slot.graph.replay()
+        else:
+            slot.graph.replay()
         self._main_done.record()
         self._side_stream.wait_event(self._main_done)
         with torch.cuda.stream(self._side_stream):
@@ -398,6 +734,38 @@ class _PostVerifyGraphs:
         self._commit_done.record(self._side_stream)
         self._commit_pending = True
         return slot.outputs[:6]
+
+    def pre_capture_key(
+        self,
+        *,
+        key: tuple,
+        inputs: dict,
+        make_slot: Callable,
+        warmups: int = 0,
+    ) -> None:
+        state = SimpleNamespace(warmups=_NUM_WARMUP * 2, turn=0, slots=[None, None])
+        self._states[key] = state
+        for turn in range(2):
+            staged = {name: src.clone() for name, src in inputs.items()}
+            slot = state.slots[turn] = make_slot(staged)
+            slot.staged, slot.graph, slot.commit_graph = staged, None, None
+            slot.outputs = None
+            slot.load_plan = (
+                SmallFieldCopyPlan(allow_pinned_src=True) if _ONE_LAUNCH_LOAD else None
+            )
+            slot.load_plans = {} if _ONE_LAUNCH_LOAD else None
+            runs = max(1, warmups) if turn == 0 else 1
+            outputs = None
+            for _ in range(runs):
+                outputs = self._body(slot)
+                self._commit(slot, outputs)
+            slot.outputs = tree_map_only(
+                torch.Tensor,
+                lambda t: torch.empty_like(t, memory_format=torch.contiguous_format),
+                outputs,
+            )
+            _copy_outputs(slot.outputs, outputs)
+            self._capture(slot)
 
     def join(self) -> None:
         if self._commit_pending:
@@ -407,20 +775,41 @@ class _PostVerifyGraphs:
     @staticmethod
     def _load(slot: SimpleNamespace, inputs: dict, sim_len) -> None:
         staged = slot.staged
-        if slot.load_plan is not None:
-            dsts, srcs = [staged[name] for name in inputs], list(inputs.values())
+        raw_bs = inputs["seq_lens"].shape[0]
+        load_plans = getattr(slot, "load_plans", None)
+        plan = None
+        if load_plans is not None:
+            plan = load_plans.get(raw_bs)
+            if plan is None:
+                plan = load_plans[raw_bs] = SmallFieldCopyPlan(allow_pinned_src=True)
+        else:
+            plan = getattr(slot, "load_plan", None)
+        if plan is not None:
+            dsts = [
+                staged[name]
+                if staged[name].shape[0] == src.shape[0]
+                else staged[name][: src.shape[0]]
+                for name, src in inputs.items()
+            ]
+            srcs = list(inputs.values())
             if sim_len is not None:
                 dsts.append(staged["sim_accept_len"])
                 srcs.append(sim_len)
             # one launch for the round's inputs and the pinned host draw
-            if slot.load_plan(dsts, srcs):
+            if plan(dsts, srcs):
                 return
         # One multi-tensor copy per dtype; one copy per input costs ~4 us of GPU time.
         groups: dict = {}
         for name, src in inputs.items():
-            dsts, srcs = groups.setdefault(src.dtype, ([], []))
-            dsts.append(staged[name])
-            srcs.append(src)
+            dst = staged[name]
+            if dst.shape[0] != src.shape[0]:
+                dst = dst[: src.shape[0]]
+            if dst.dtype != src.dtype:
+                dst.copy_(src, non_blocking=True)
+            else:
+                dsts, srcs = groups.setdefault(src.dtype, ([], []))
+                dsts.append(dst)
+                srcs.append(src)
         for dsts, srcs in groups.values():
             torch._foreach_copy_(dsts, srcs, non_blocking=True)
         if sim_len is not None:
@@ -470,15 +859,31 @@ class _PostVerifyGraphs:
 
     def _capture(self, slot: SimpleNamespace) -> None:
         from sglang.srt.distributed.parallel_state import graph_capture
+        from sglang.srt.model_executor.runner_utils.pool import (
+            get_global_graph_memory_pool,
+            graph_pool_capture_scope,
+        )
 
         if self._pool is None:
-            self._pool = torch.cuda.graph_pool_handle()
+            global_pool = get_global_graph_memory_pool()
+            if global_pool is not None:
+                self._pool = global_pool
+                self._uses_global_pool = True
+            else:
+                self._pool = torch.cuda.graph_pool_handle()
+                self._uses_global_pool = False
+            self._commit_pool = torch.cuda.graph_pool_handle()
             self._side_stream = torch.cuda.Stream()
             self._main_done, self._commit_done = torch.cuda.Event(), torch.cuda.Event()
         # the eager warm-ups allocated the slot's static outputs
         assert slot.outputs is not None, "post-verify capture before a warm-up"
         graph = torch.cuda.CUDAGraph()
-        with graph_capture(stream=torch.cuda.current_stream()) as ctx:
+        capture_scope = (
+            graph_pool_capture_scope()
+            if self._uses_global_pool
+            else contextlib.nullcontext()
+        )
+        with capture_scope, graph_capture(stream=torch.cuda.current_stream()) as ctx:
             with torch.cuda.graph(
                 graph,
                 pool=self._pool,
@@ -486,12 +891,13 @@ class _PostVerifyGraphs:
                 capture_error_mode="thread_local",
             ):
                 _copy_outputs(slot.outputs, self._body(slot))
-        # Captured after the main graph in the same pool and replayed after it.
+        # Captured after the main graph in a dedicated pool so concurrent side-stream
+        # commit replay never shares memory with main-stream graphs.
         commit_graph = torch.cuda.CUDAGraph()
         self._side_stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.graph(
             commit_graph,
-            pool=self._pool,
+            pool=self._commit_pool,
             stream=self._side_stream,
             capture_error_mode="thread_local",
         ):
@@ -551,3 +957,102 @@ def _post_verify_inputs(
         if state_slots.request_units is not None:
             inputs["request_units"] = state_slots.request_units
     return inputs
+
+
+def _default_staged_inputs(
+    *,
+    padded_bs: int,
+    tokens_per_request: int,
+    device: torch.device,
+    all_greedy: bool,
+) -> dict[str, torch.Tensor]:
+    next_tok = torch.arange(1, tokens_per_request + 1, dtype=torch.long, device=device)
+    next_tok[-1] = -1
+    staged = {
+        "draft_tokens": torch.zeros(
+            (padded_bs * tokens_per_request,), dtype=torch.long, device=device
+        ),
+        "retrieve_index": torch.arange(
+            padded_bs * tokens_per_request, dtype=torch.long, device=device
+        ).view(padded_bs, tokens_per_request),
+        "retrieve_next_token": next_tok.expand(
+            padded_bs, tokens_per_request
+        ).contiguous(),
+        "retrieve_next_sibling": torch.full(
+            (padded_bs, tokens_per_request), -1, dtype=torch.long, device=device
+        ),
+        "seq_lens": torch.ones((padded_bs,), dtype=torch.long, device=device),
+        "req_pool_indices": torch.zeros((padded_bs,), dtype=torch.long, device=device),
+    }
+    if not all_greedy:
+        staged.update(
+            temperatures=torch.ones((padded_bs, 1), dtype=torch.float32, device=device),
+            top_ks=torch.ones((padded_bs,), dtype=torch.int32, device=device),
+            top_ps=torch.ones((padded_bs,), dtype=torch.float32, device=device),
+        )
+    return staged
+
+
+def _alloc_staged_inputs(
+    inputs: dict[str, torch.Tensor],
+    *,
+    padded_bs: Optional[int],
+    tokens_per_request: Optional[int],
+) -> dict[str, torch.Tensor]:
+    raw_bs = inputs["seq_lens"].shape[0]
+    if padded_bs is None or padded_bs == raw_bs:
+        return {name: src.clone() for name, src in inputs.items()}
+    assert tokens_per_request is not None
+    device = inputs["seq_lens"].device
+    next_tok = torch.arange(
+        1,
+        tokens_per_request + 1,
+        dtype=inputs["retrieve_next_token"].dtype,
+        device=device,
+    )
+    next_tok[-1] = -1
+    staged: dict[str, torch.Tensor] = {}
+    for name, src in inputs.items():
+        if name == "draft_tokens":
+            buf = torch.zeros(
+                (padded_bs * tokens_per_request,), dtype=src.dtype, device=device
+            )
+        elif name == "retrieve_index":
+            buf = torch.arange(
+                padded_bs * tokens_per_request, dtype=src.dtype, device=device
+            ).view(padded_bs, tokens_per_request)
+        elif name == "retrieve_next_token":
+            buf = next_tok.expand(padded_bs, tokens_per_request).contiguous()
+        elif name == "retrieve_next_sibling":
+            buf = torch.full(
+                (padded_bs, tokens_per_request), -1, dtype=src.dtype, device=device
+            )
+        elif name in ("seq_lens", "temperatures", "top_ks", "top_ps"):
+            buf = torch.ones(
+                (padded_bs, *src.shape[1:]), dtype=src.dtype, device=device
+            )
+        else:
+            buf = torch.zeros(
+                (padded_bs, *src.shape[1:]), dtype=src.dtype, device=device
+            )
+        buf[: src.shape[0]].copy_(src)
+        staged[name] = buf
+    return staged
+
+
+def _slice_post_verify_outputs(
+    out: tuple, raw_bs: int, tokens_per_request: int
+) -> tuple:
+    predict, accept_lens, accept_index, new_seq_lens, bonus_tokens, extend = out
+    raw_tokens = raw_bs * tokens_per_request
+    if extend is not None:
+        correct, select, ids = extend
+        extend = (correct[:raw_bs], select[:raw_bs], ids[:raw_tokens])
+    return (
+        predict[:raw_tokens],
+        accept_lens[:raw_bs],
+        accept_index[:raw_bs],
+        new_seq_lens[:raw_bs],
+        bonus_tokens[:raw_bs],
+        extend,
+    )

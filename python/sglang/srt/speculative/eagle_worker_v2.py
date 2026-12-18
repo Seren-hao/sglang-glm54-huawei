@@ -1848,6 +1848,11 @@ class EAGLEWorkerV2(BaseSpecWorker):
 
     def init_cuda_graphs(self):
         super().init_cuda_graphs()
+        if self._post_verify_graphs is not None:
+            self._post_verify_graphs.pre_capture(
+                draft_token_num=self.speculative_num_draft_tokens,
+                max_tree_depth=self.speculative_num_draft_tokens,
+            )
         # Build adaptive runtime states after target and draft backends exist.
         if self.adaptive_controller is not None:
             self.adaptive_controller.register(
