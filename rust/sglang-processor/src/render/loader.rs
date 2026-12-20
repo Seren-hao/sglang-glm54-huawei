@@ -15,8 +15,8 @@ use super::legacy::{
 };
 use super::thinking::ThinkingTemplates;
 use super::{
-    ChatFormatter, TemplateError, is_beam, is_glm53, is_minimax_m3, is_qwen38, is_step3p5,
-    preserve_messages, prints_arguments_as_xml, takes_content_parts,
+    ChatFormatter, GLM53_IMAGE_TOKEN, TemplateError, is_beam, is_glm53, is_minimax_m3, is_qwen38,
+    is_step3p5, preserve_messages, prints_arguments_as_xml, takes_content_parts,
 };
 
 pub fn load_chat_formatter(
@@ -179,7 +179,12 @@ impl ChatFormatter {
         })?;
         let formatter = PromptFormatter::OAI(Arc::new(WholePrompt(formatter)));
         Ok(if glm53 {
-            Self::Glm53(formatter)
+            Self::Glm53 {
+                formatter,
+                has_image_placeholder: config["chat_template"]
+                    .as_str()
+                    .is_some_and(|template| template.contains(GLM53_IMAGE_TOKEN)),
+            }
         } else if minimax_m3 {
             Self::MiniMaxM3 {
                 formatter,
