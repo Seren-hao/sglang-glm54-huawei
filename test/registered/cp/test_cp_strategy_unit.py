@@ -29,6 +29,11 @@ from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMod
 from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
     PrefillCudaGraphRunner,
 )
+from sglang.srt.model_executor.runner.shape_key import ShapeKey
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    PrefillAttentionBreaks,
+    PrefillAttentionState,
+)
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -61,7 +66,6 @@ class TestPrefillCPBCGReplay(CustomTestCase):
         runner.enable_lora = False
         runner._capture_chunked_prefix = False
         runner.prefill_backend_name = Backend.TC_PIECEWISE
-        runner.has_mha_companion_layers = False
         runner.capture_hidden_mode = CaptureHiddenMode.NULL
         runner.capture_num_tokens = [2048, 2304]
         runner.max_context_size = None
@@ -335,6 +339,32 @@ class TestPrefillCPBCGReplay(CustomTestCase):
             )
         self.assertIs(err_fb.out_cache_loc, full_loc)
         self.assertIs(err_fb.positions, full_pos)
+
+    def test_breakable_replay_ignores_the_attention_state_of_other_buckets(self):
+        """Each replayed break restores the state its own graph captured, so
+        recorded attention state never decides whether a batch replays: CP picks
+        the 2048-token bucket even when the 2304-token capture saw one layer
+        break in two states."""
+        runner = self._make_runner()
+        runner.prefill_backend_name = Backend.BREAKABLE
+        runner.prefill_cp_bcg_input = InterleaveCPBCGInput(
+            input_embeds=torch.empty(0),
+            positions=torch.empty(0),
+            bucket_local_tokens={2048: 512, 2304: 576},
+        )
+        runner._attention_breaks = {
+            ShapeKey(size=2304): PrefillAttentionBreaks(
+                states={
+                    object(): [
+                        PrefillAttentionState(mha_one_shot=True),
+                        PrefillAttentionState(),
+                    ]
+                }
+            )
+        }
+        init_cp_strategy(enable_prefill_cp=True, cp_size=4, cp_strategy="interleave")
+        with get_parallel().override(attn_cp_rank=0, attn_cp_size=4):
+            self.assertTrue(runner.can_run_graph(self._make_forward_batch()))
 
 
 class TestCPZigzagStrategy(CustomTestCase):

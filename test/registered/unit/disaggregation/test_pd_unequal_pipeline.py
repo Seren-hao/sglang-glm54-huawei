@@ -68,7 +68,9 @@ def route(server, stage_aware=True, **query):
 def decode_manager(*, attn_tp_size=1, engine_rank=0, pp_size=1, mla=True):
     manager = CommonKVManager.__new__(CommonKVManager)
     manager.prefill_info_table = {}
-    manager.kv_args = SimpleNamespace(page_size=PAGE, engine_rank=engine_rank)
+    manager.kv_args = SimpleNamespace(
+        page_size=PAGE, engine_rank=engine_rank, watermark_policy=None
+    )
     manager.kv_cache_dtype_str = "bf16"
     manager.kv_layout = manager.dsv41_spec_layout = manager.spec_kv_layout = None
     manager.dcp_size = 1

@@ -246,7 +246,7 @@ def _make_queue(
     queue._storage = lambda: storage
     queue._uses_swa_tail_prealloc = lambda: uses_swa_tail
     queue._uses_swa_reservation = lambda: True
-    queue._budgets_count_from_zero = lambda: count_from_zero
+    queue._admits_on_prefill_budget = lambda: count_from_zero
     return queue, allocator
 
 
@@ -281,6 +281,11 @@ def _install_ctx(
     stack.callback(override.restore)
 
 
+def _window_budgets(queue: DecodePreallocQueue, **kwargs):
+    """The per-window preallocation budgets the admission check reads."""
+    return queue._admission_budget(**kwargs).window_tokens
+
+
 def _try_admit_one(
     queue: DecodePreallocQueue,
     allocator: _StubWindowAllocator,
@@ -294,15 +299,10 @@ def _try_admit_one(
         for r in queue.scheduler.running_batch.reqs
     )
     retractable_window_tokens = queue._running_window_retractable_tokens()
-    full_budget = queue._allocatable_token_budgets(
-        retractable_tokens=retractable_tokens,
+    budget = queue._admission_budget(
         count_retracted=True,
-        extra_reserved_reqs=extra_reserved_reqs,
-    )
-    window_budget = queue._window_allocatable_token_budgets(
         retractable_tokens=retractable_tokens,
         retractable_window_tokens=retractable_window_tokens,
-        count_retracted=True,
         extra_reserved_reqs=extra_reserved_reqs,
     )
     fill_len = len(req.origin_input_ids)
@@ -322,11 +322,7 @@ def _try_admit_one(
         state_slots=0,
         window_tokens=window_admission,
     )
-    if not queue._prealloc_reservation_fits(
-        demand,
-        full_allocatable_tokens=full_budget,
-        window_allocatable_tokens=window_budget,
-    ):
+    if not queue._prealloc_reservation_fits(demand, budget=budget):
         return False
 
     tails = queue._window_tails(fill_len)
@@ -712,7 +708,8 @@ class TestPDDecodeSWAAdmission(CustomTestCase):
             # The 192 evictable tree rows are physically held in the allocator.
             allocator.take_prealloc(512, {"swa": 192})
             self.assertEqual(queue._window_retractable_lens(prefix_hit_req), {"swa": 0})
-            budgets = queue._window_allocatable_token_budgets(
+            budgets = _window_budgets(
+                queue,
                 retractable_tokens=512,
                 retractable_window_tokens={"swa": 0},
                 count_retracted=True,
@@ -861,7 +858,8 @@ class TestPDDecodeSWAAdmission(CustomTestCase):
             # 6 requests total (4 active + 2 prebuilt), each holding 192 rows ->
             # used = 1,152, avail = 3,584, combined remaining growth = 6*320 - 1152 = 768.
             allocator.take_prealloc(6 * 256, {"swa": 6 * 192})
-            budgets = queue._window_allocatable_token_budgets(
+            budgets = _window_budgets(
+                queue,
                 retractable_tokens=4 * 200,
                 retractable_window_tokens=queue._running_window_retractable_tokens(),
                 count_retracted=True,
@@ -890,13 +888,18 @@ class TestPDDecodeSWAAdmission(CustomTestCase):
                 count_from_zero=True,
             )
             allocator.held_units = lambda _name: 192
-            budgets = queue._window_allocatable_token_budgets(
+            # Shared memory prices the reservation beside each request, so the
+            # pending hold is the whole budget; used = held 192 - 0 evictable.
+            _, pending = queue._pending_reservations(
+                {"swa": 192},
+                count_retracted=True,
                 retractable_tokens=200,
                 retractable_window_tokens={"swa": 192},
-                count_retracted=True,
+                extra_reserved_reqs=0,
+                restore_tokens=0,
             )
             # Only 320 - 192 = 128 pending rows reserved (not 4096!).
-            self.assertEqual(budgets["swa"], -128)
+            self.assertEqual(pending["swa"], 128)
 
         # 3) Per-request SWA ring (is_swa_req_ring) uses exact _swa_ring_cost.
         with ExitStack() as stack:
@@ -925,7 +928,8 @@ class TestPDDecodeSWAAdmission(CustomTestCase):
             self.assertEqual(
                 queue._window_admission_tokens(incoming, {"swa": 128}), {"swa": 128}
             )
-            budgets = queue._window_allocatable_token_budgets(
+            budgets = _window_budgets(
+                queue,
                 retractable_tokens=2200,
                 retractable_window_tokens={"swa": 128},
                 count_retracted=True,
@@ -1024,7 +1028,8 @@ class TestPDDecodeSWAAdmission(CustomTestCase):
             self.assertEqual(
                 queue._window_retractable_lens(retired_running), {"swa": 257}
             )
-            budgets = queue._window_allocatable_token_budgets(
+            budgets = _window_budgets(
+                queue,
                 retractable_tokens=3000,
                 retractable_window_tokens={"swa": 257},
                 count_retracted=True,

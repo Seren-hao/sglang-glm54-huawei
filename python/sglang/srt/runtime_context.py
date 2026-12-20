@@ -39,6 +39,8 @@ import msgspec
 from sglang.srt.arg_groups.prefill_buffer_ceiling import prefill_buffer_ceiling_of
 
 if TYPE_CHECKING:
+    from weakref import WeakSet
+
     from sglang.srt.configs.model_execution import ModelExecutionConfig, ModelRole
     from sglang.srt.model_executor.runner_utils.pool import GraphPoolBorrowState
     from sglang.srt.server_args import ServerArgs
@@ -708,6 +710,10 @@ class Resources(_FlagGroupBase):
     # CUDA graph memory pool shared across the prefill and decode graph
     # backends (created lazily by model_executor.runner_utils.pool).
     graph_memory_pool: Any = None
+    # For a live pool, None means at least one user has no release hook.
+    graph_memory_pool_holders: WeakSet[object] | None = None
+    # A peer kept this pool alive across a breakable backend's cleanup.
+    graph_pool_had_bcg_cleanup: bool = False
     graph_pool_borrow: GraphPoolBorrowState | None = None
     # EPLB: per-process recorder and the publish-once location metadata
     # (owning accessors live in sglang.srt.eplb).
@@ -2203,6 +2209,14 @@ def process_model_config():
     from sglang.srt.arg_groups.model_override_base import model_config_of
 
     return model_config_of(get_server_args())
+
+
+def requested_model_path(*, is_draft_model: bool) -> str:
+    """Return the launch path before ModelScope or GGUF resolution localizes it."""
+    args = get_server_args()
+    if is_draft_model and args.speculative_draft_model_path is not None:
+        return args.speculative_draft_model_path
+    return args.model_path
 
 
 def published_quantization() -> Optional[str]:
