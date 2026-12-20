@@ -108,10 +108,10 @@ async fn prefill_uses_estimated_queue_time_only_when_both_engines_have_rates() {
 }
 
 #[tokio::test]
-async fn decode_orders_by_waiting_running_kv_fraction_then_tokens() {
+async fn decode_orders_by_active_waiting_kv_fraction_then_tokens() {
     let cases = [
-        (load(50, 1, 90, 100, 0), load(1, 2, 1, 100, 0)),
-        (load(1, 1, 90, 100, 0), load(2, 1, 1, 100, 0)),
+        (load(1, 2, 90, 100, 0), load(50, 1, 1, 100, 0)),
+        (load(2, 1, 90, 100, 0), load(1, 2, 1, 100, 0)),
         (load(1, 1, 100, 1000, 0), load(1, 1, 20, 100, 0)),
         (load(1, 1, 10, 100, 0), load(1, 1, 100, 1000, 0)),
     ];

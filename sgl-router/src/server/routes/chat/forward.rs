@@ -336,7 +336,7 @@ async fn dispatch_once<T: Transport>(
                 decode_slot.clone(),
             )));
             // Counted from arrival, so decode selection sees requests waiting here.
-            let decode_load = decode.load_guard();
+            let decode_load = decode.timestamped_load_guard();
             if let Some(slot) = &decode_slot {
                 admit_decode(
                     ctx,

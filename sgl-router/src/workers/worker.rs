@@ -204,6 +204,21 @@ impl SlotRegistry {
         (sent, in_grace)
     }
 
+    pub fn count_recent(&self, reading_at: Instant, grace: Duration) -> (u64, u64) {
+        let cutoff = reading_at.checked_sub(grace);
+        let slots = self.slots.lock().unwrap();
+        let mut sent = 0u64;
+        let mut in_grace = 0u64;
+        for &(t, _) in slots.values() {
+            if t >= reading_at {
+                sent += 1;
+            } else if cutoff.is_none_or(|start| t >= start) {
+                in_grace += 1;
+            }
+        }
+        (sent, in_grace)
+    }
+
     /// Count of currently-claimed slots acquired at or after `since`. Used to
     /// bound how many of this worker's in-flight requests are dispatches the
     /// engine hasn't reported back on yet, rather than adding the full
@@ -593,6 +608,14 @@ impl Worker {
         self.slots.count_acquired_since(since)
     }
 
+    pub(crate) fn slots_dispatched_around(
+        &self,
+        reading_at: Instant,
+        grace: Duration,
+    ) -> (u64, u64) {
+        self.slots.count_recent(reading_at, grace)
+    }
+
     /// Returns a RAII guard that increments `active_requests` now and
     /// decrements when the guard is dropped.
     pub fn load_guard(&self) -> LoadGuard {
@@ -606,6 +629,16 @@ impl Worker {
     /// Returns a load guard that also records when the request was dispatched.
     pub(crate) fn timestamped_load_guard(&self) -> LoadGuard {
         let slot_id = self.slots.claim();
+        self.active_requests.fetch_add(1, Ordering::Relaxed);
+        LoadGuard {
+            active_requests: Arc::clone(&self.active_requests),
+            tracked_slot: Some((Arc::clone(&self.slots), slot_id)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn timestamped_load_guard_at(&self, at: Instant) -> LoadGuard {
+        let slot_id = self.slots.claim_at(at, 0);
         self.active_requests.fetch_add(1, Ordering::Relaxed);
         LoadGuard {
             active_requests: Arc::clone(&self.active_requests),
