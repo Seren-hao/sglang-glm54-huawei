@@ -88,6 +88,7 @@ pub enum ChatFormatter {
     /// GLM-5.3's Jinja template, which `render_request` renders as SGLang does.
     Glm53 {
         formatter: PromptFormatter,
+        message_context: String,
         /// Whether the checkpoint template emits `<|image|>` placeholders for image parts.
         has_image_placeholder: bool,
     },
@@ -154,8 +155,38 @@ impl ChatFormatter {
                     message: QWEN38_DEVELOPER_ERROR.to_owned(),
                 })
             }
+            ChatFormatter::Glm53 {
+                formatter,
+                message_context,
+                ..
+            } => {
+                let mut messages = match request.typed_messages() {
+                    Some(messages) => serde_json::to_value(messages),
+                    None => serde_json::to_value(request.messages()),
+                }
+                .map_err(|error| TemplateError::Renderer {
+                    message: error.to_string(),
+                })?;
+                dynamo_renderer::request_rules::normalize_tool_call_arguments(&mut messages)
+                    .map_err(|error| TemplateError::Renderer {
+                        message: error.to_string(),
+                    })?;
+                if let Some(messages) = messages.as_array_mut() {
+                    messages.iter_mut().for_each(models::normalize_tool_content);
+                }
+                let mut args = request.chat_template_args().cloned().unwrap_or_default();
+                args.insert(message_context.clone(), messages);
+                render_oai(
+                    formatter,
+                    &TemplateArgsRequest {
+                        request,
+                        args,
+                        messages: None,
+                        tools: None,
+                    },
+                )
+            }
             ChatFormatter::Beam { formatter, .. }
-            | ChatFormatter::Glm53 { formatter, .. }
             | ChatFormatter::MiniMaxM3 { formatter, .. }
             | ChatFormatter::Qwen38 { formatter, .. }
             | ChatFormatter::Step3p5 { formatter, .. } => render_oai(formatter, request),
@@ -230,6 +261,7 @@ impl ChatFormatter {
             ChatFormatter::Beam {
                 formatter,
                 message_context,
+                ..
             } => render_beam(formatter, message_context, request, default_kwargs).map(text),
             // recipe renders a continued final message itself, so no prefix follows.
             ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41(_) => {
@@ -244,15 +276,18 @@ impl ChatFormatter {
                     })
                     .map_err(RenderError::Failed)
             }
-            ChatFormatter::Glm53 { formatter, .. } => {
-                render_glm53(formatter, request, default_kwargs, None).map(text)
-            }
+            ChatFormatter::Glm53 {
+                formatter,
+                message_context,
+                ..
+            } => render_glm53(formatter, message_context, request, default_kwargs, None).map(text),
             ChatFormatter::KimiK3 => render_kimi_k3(request, default_kwargs),
             ChatFormatter::MiniMaxM3 {
                 formatter,
                 xml_arguments,
                 content_parts,
                 message_context,
+                ..
             } => render_minimax_m3(
                 formatter,
                 *xml_arguments,
@@ -322,13 +357,21 @@ impl ChatFormatter {
             ChatFormatter::Glm53 {
                 formatter,
                 has_image_placeholder: true,
-            } => render_glm53(formatter, request, default_kwargs, Some(&mut media))
-                .map_err(template_error)?,
+                message_context,
+            } => render_glm53(
+                formatter,
+                message_context,
+                request,
+                default_kwargs,
+                Some(&mut media),
+            )
+            .map_err(template_error)?,
             ChatFormatter::MiniMaxM3 {
                 formatter,
                 xml_arguments,
                 content_parts,
                 message_context,
+                ..
             } => render_minimax_m3(
                 formatter,
                 *xml_arguments,

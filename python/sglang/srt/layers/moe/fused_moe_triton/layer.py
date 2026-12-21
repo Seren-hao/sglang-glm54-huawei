@@ -558,6 +558,7 @@ class FusedMoE(torch.nn.Module):
         self._has_fused_shared = num_fused_shared_experts > 0
         # Set by the quant method when it repacks experts for MegaMoE.
         self._mega_moe_weights_built = False
+        self._mega_moe_sm90_mxfp4 = False
         self._mega_moe_nvfp4 = False
         self._mega_moe_trtllm_layout = False
         # Block-FP8 experts on MegaMoE's blockwise-128 recipe (1x128 activation, 128x128 weight scales)

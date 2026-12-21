@@ -154,7 +154,7 @@ impl ChatFormatter {
         let thinking = ThinkingTemplates::from_config(config);
         let mut render_config = config.clone();
         let message_context = if glm53 {
-            String::new()
+            preserve_messages(&mut render_config, "__sglang_glm53_messages")
         } else if minimax_m3 {
             preserve_messages(&mut render_config, "__sglang_minimax_m3_messages")
         } else if qwen38.is_none() && step3p5 {
@@ -181,6 +181,7 @@ impl ChatFormatter {
         Ok(if glm53 {
             Self::Glm53 {
                 formatter,
+                message_context,
                 has_image_placeholder: config["chat_template"]
                     .as_str()
                     .is_some_and(|template| template.contains(GLM53_IMAGE_TOKEN)),
