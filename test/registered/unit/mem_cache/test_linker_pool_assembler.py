@@ -827,6 +827,18 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
             self.assertTrue(indexer.dcp_sharded)
             self.assertEqual(indexer.page_size, 1)
 
+    def test_compact_indexer_key_tag_isolates_from_dense_layout(self):
+        from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
+            _compact_indexer_key_tag,
+        )
+
+        self.assertEqual(_compact_indexer_key_tag((0, 1, 2), 3), "")
+        tag_a = _compact_indexer_key_tag((0, 2), 3)
+        tag_b = _compact_indexer_key_tag((0, 1), 3)
+        self.assertTrue(tag_a.startswith("c2_"))
+        self.assertEqual(tag_a, _compact_indexer_key_tag((0, 2), 3))
+        self.assertNotEqual(tag_a, tag_b)
+
 
 if __name__ == "__main__":
     unittest.main()

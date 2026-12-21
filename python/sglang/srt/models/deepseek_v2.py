@@ -2251,6 +2251,13 @@ class DeepseekV2MoE(nn.Module):
         local_hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> Optional[torch.Tensor]:
+        capturing = get_is_capture_mode() or torch.cuda.is_current_stream_capturing()
+        forward_mode = getattr(forward_batch, "forward_mode", None)
+        allow_breakable_capture = (
+            is_in_breakable_cuda_graph()
+            and forward_mode is not None
+            and forward_mode.is_context_parallel_extend()
+        )
         if not (
             _is_cuda
             and local_hidden_states.dtype == torch.bfloat16
@@ -2259,8 +2266,7 @@ class DeepseekV2MoE(nn.Module):
             and local_hidden_states.shape[0] >= 128
             and local_hidden_states.shape[0] % 128 == 0
             and local_hidden_states.shape[1] % 128 == 0
-            and not get_is_capture_mode()
-            and not torch.cuda.is_current_stream_capturing()
+            and (not capturing or allow_breakable_capture)
             and not self.experts.moe_runner_config.inplace
             and self.experts.runner_backend is not None
             and self.experts.runner_backend.is_flashinfer_trtllm_mxfp8_decode()

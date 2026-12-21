@@ -191,20 +191,29 @@ def _should_elide_dsa_index_k(
         return False
     return (
         # HiSparse target shared-topk layers never read index-K. Keep the
-        # speculative path dense until its cache lifecycle is validated too.
-        (not memory_config.enable_hisparse or get_spec().speculative_algorithm is None)
+        # speculative and external-linker HiSparse paths dense until validated.
+        (
+            not memory_config.enable_hisparse
+            or (
+                get_spec().speculative_algorithm is None
+                and not memory_config.enable_unified_cache_external_linker
+            )
+        )
         and not is_draft_worker
-        and not memory_config.enable_unified_cache_external_linker
+        and not (_is_npu and memory_config.enable_unified_cache_external_linker)
     )
 
 
 def _should_elide_dsa_shared_kv(*, is_draft_worker: bool) -> bool:
     # HiSparse copies every latent layer and unified-key HiCache needs every host layer.
+    # Direct external linkers transfer every target latent buffer without filtering
+    # zero-row placeholders, so keep shared latent KV dense under the linker.
     memory_config = get_memory()
     disagg = get_disagg()
     return (
         _should_elide_dsa_index_k(is_draft_worker=is_draft_worker)
         and not memory_config.enable_hisparse
+        and not memory_config.enable_unified_cache_external_linker
         and memory_config.hicache_storage_key_scheme != "unified"
         and (
             disagg.disaggregation_mode == "null"

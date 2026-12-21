@@ -272,6 +272,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             dcp_size=get_parallel().attn_dcp_size,
             dcp_rank=get_parallel().attn_dcp_rank,
         )
+        for name, pool in self.pools.items():
+            if pool.key_tag:
+                base = self.storage.pool_suffixes.get(name, storage_suffix)
+                self.storage.pool_suffixes[name] = f"{base}_{pool.key_tag}"
         logger.info(
             "Mooncake direct linker storage topology: "
             "rank_replicated=%s, tp_rank=%d/%d, offload_owner=%s, suffix=%s, "
@@ -438,8 +442,13 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             rows = []
             for stage_suffixes in self.pp_stage_suffixes:
                 for transfer in expanded:
+                    stage_suffix = stage_suffixes.get(transfer.name)
+                    if stage_suffix is None:
+                        if transfer.name == PoolName.INDEXER:
+                            continue
+                        raise KeyError(transfer.name)
                     component_keys, _ = self.storage._get_hybrid_page_component_keys(
-                        page_keys, transfer, stage_suffixes[transfer.name]
+                        page_keys, transfer, stage_suffix
                     )
                     rows.append((transfer, len(keys)))
                     keys.extend(self.storage._tag_keys(component_keys))

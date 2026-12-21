@@ -332,5 +332,43 @@ def test_cp_pre_gather_mxfp8_checks_total_rows_for_packed_meta(
         assert calls["gather"] == 5
 
 
+@pytest.mark.parametrize(
+    "in_bcg,is_cp_extend,expected",
+    [
+        (True, True, True),
+        (False, True, False),
+        (True, False, False),
+        (True, None, False),
+    ],
+    ids=[
+        "breakable_cp_extend_admitted",
+        "non_breakable_capture_rejected",
+        "breakable_non_cp_extend_rejected",
+        "breakable_missing_mode_rejected",
+    ],
+)
+def test_cp_pre_gather_mxfp8_breakable_capture_admission(
+    monkeypatch, in_bcg, is_cp_extend, expected
+):
+    calls = _install_stubs(monkeypatch, cp_size=8)
+    monkeypatch.setattr(deepseek_v2, "get_is_capture_mode", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    monkeypatch.setattr(deepseek_v2, "is_in_breakable_cuda_graph", lambda: in_bcg)
+    moe = _make_moe(max_tok=_MAX_TOK)
+    x = torch.empty((128, _HIDDEN), dtype=torch.bfloat16)
+    forward_mode = (
+        None
+        if is_cp_extend is None
+        else SimpleNamespace(is_context_parallel_extend=lambda: is_cp_extend)
+    )
+
+    out = deepseek_v2.DeepseekV2MoE.cp_pre_gather_mxfp8(
+        moe, x, SimpleNamespace(mm_inputs=None, forward_mode=forward_mode)
+    )
+
+    assert (out is not None) is expected
+    assert calls["quant"] == (1 if expected else 0)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

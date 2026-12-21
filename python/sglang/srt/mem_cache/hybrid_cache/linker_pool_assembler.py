@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import replace
 from functools import partial
@@ -24,6 +25,15 @@ from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.runtime_context import get_memory, get_parallel
 
 
+def _compact_indexer_key_tag(active_indices: Sequence[int], total_buffers: int) -> str:
+    """Versioned key tag isolating compact index-K layouts from dense objects."""
+    if len(active_indices) == total_buffers:
+        return ""
+    sig = f"{total_buffers}:{','.join(map(str, active_indices))}".encode()
+    digest = hashlib.sha256(sig).hexdigest()[:8]
+    return f"c{len(active_indices)}_{digest}"
+
+
 class DevicePoolEntry:
     """Zero-copy linker view over one physical device pool."""
 
@@ -41,6 +51,7 @@ class DevicePoolEntry:
         tp_replicated: bool = False,
         dcp_sharded: bool = False,
         index_mapper: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        key_tag: str = "",
     ):
         from sglang.srt.mem_cache.page_interleave_pool import (
             PageInterleaveKVPoolMixin,
@@ -64,6 +75,7 @@ class DevicePoolEntry:
         self.tp_replicated = tp_replicated
         self.dcp_sharded = dcp_sharded
         self._index_mapper = index_mapper
+        self.key_tag = key_tag
         self._page_offsets = torch.arange(page_size)
         self._row_span = 1 if rows_are_pages else page_size
 
@@ -546,6 +558,7 @@ def _build_dsa_device_pool_group(
                 layer_mapping=index_mapping,
                 page_size=page_size,
                 rows_are_pages=True,
+                key_tag=_compact_indexer_key_tag(tuple(active), len(index_buffers)),
             )
         )
     return DevicePoolGroup(
@@ -943,6 +956,16 @@ def _build_mamba_device_pool_group(
                     tp_replicated=True,
                     dcp_sharded=dcp_sharded,
                     index_mapper=dcp_mapper,
+                    key_tag=_compact_indexer_key_tag(
+                        tuple(active)
+                        + tuple(
+                            range(
+                                len(buffers),
+                                len(buffers) + len(draft_indexer_buffers),
+                            )
+                        ),
+                        len(buffers) + len(draft_indexer_buffers),
+                    ),
                 )
             )
     num_layers = 1 + max(layer for entry in entries for layer in entry.layer_mapping)
