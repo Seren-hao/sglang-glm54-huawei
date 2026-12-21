@@ -253,9 +253,9 @@ class TestPostVerifyGraphs(CustomTestCase):
                 graphs._pool_presize_bytes(SimpleNamespace())
 
     def test_a_sharded_key_presizes_for_the_vocabulary_its_body_samples(self):
-        """A sharded body that gathers samples over the full vocabulary and keeps the
-        gathered fp32 logits in the pool: three full-vocabulary buffers, not shard ones.
-        A dense body reads its logits outside the pool (two); a shard-local one reports 0."""
+        """Target-only verify overwrites gathered sharded logits in place unless forced
+        acceptance or logprobs retain them, bounded by gather or chunked renorm scratch;
+        a shard-local key reports 0, and TP ranks take the minimum free memory."""
         from sglang.srt.layers.logits_layout import LogitsLayout
         from sglang.srt.speculative.sharded_verify import VocabShard
 
@@ -322,8 +322,9 @@ class TestPostVerifyGraphs(CustomTestCase):
                 self.assertEqual(sampled_vocab, want)
 
         graphs = _worker(switch=True)._post_verify_graphs
-        graphs._target_worker.model_runner.decode_cuda_graph_capture_bs = [1, 8]
-        buffer = 8 * TOKENS * vocab * 4  # one fp32 buffer of the largest batch
+        graphs._target_worker.model_runner.decode_cuda_graph_capture_bs = [1, 128]
+        buffer = 128 * TOKENS * vocab * 4  # one fp32 buffer of the largest batch
+        renorm_chunk = eagle_post_verify_graphs._VERIFY_RENORM_CHUNK_ROWS * vocab * 4
         with (
             patch.dict(
                 os.environ, {"PYTORCH_CUDA_ALLOC_CONF": "", "PYTORCH_ALLOC_CONF": ""}
@@ -331,12 +332,54 @@ class TestPostVerifyGraphs(CustomTestCase):
             patch.object(torch.cuda, "empty_cache"),
             patch.object(torch.cuda, "mem_get_info", return_value=(1 << 40, 1 << 40)),
         ):
-            for logits_layout, num_buffers in ((sharded, 3), (None, 2)):
+            for logits_layout, dtype, sim_len, want in (
+                (None, torch.bfloat16, -1.0, buffer + renorm_chunk),
+                (sharded, torch.bfloat16, -1.0, buffer + buffer // 2),
+                (sharded, torch.float32, -1.0, 2 * buffer),
+                (sharded, torch.bfloat16, 4.0, 2 * buffer + renorm_chunk),
+            ):
                 slot.logits_layout, slot.sampled_vocab = logits_layout, sampled_vocab
+                slot.logits = torch.zeros(2 * TOKENS, VOCAB, dtype=dtype)
+                with patch.object(spec_utils, "SIMULATE_ACC_LEN", sim_len):
+                    self.assertEqual(
+                        graphs._pool_presize_bytes(slot),
+                        want + eagle_post_verify_graphs._PRESIZE_MARGIN,
+                    )
+
+            graphs._target_worker.model_runner.decode_cuda_graph_runner = (
+                SimpleNamespace(
+                    buffers=SimpleNamespace(next_token_logits_buffer=torch.zeros(1))
+                )
+            )
+            with patch.object(
+                graphs,
+                "_resolve_sharded_logits_spec",
+                return_value=(VOCAB, torch.bfloat16, sharded),
+            ):
+                slot.logits_layout, slot.sampled_vocab = None, sampled_vocab
+                slot.return_logprob = True
                 self.assertEqual(
                     graphs._pool_presize_bytes(slot),
-                    num_buffers * buffer + eagle_post_verify_graphs._PRESIZE_MARGIN,
+                    buffer + buffer // 2 + eagle_post_verify_graphs._PRESIZE_MARGIN,
                 )
+            slot.return_logprob = False
+            graphs._target_worker.model_runner.decode_cuda_graph_runner = None
+
+            tp_group = SimpleNamespace(world_size=4, cpu_group=object())
+            with (
+                patch(
+                    "sglang.srt.runtime_context.get_parallel",
+                    return_value=SimpleNamespace(tp_group=tp_group),
+                ),
+                patch.object(torch.distributed, "is_initialized", return_value=True),
+                patch.object(
+                    torch.distributed,
+                    "all_reduce",
+                    side_effect=lambda t, op, group: t.fill_(0),
+                ),
+            ):
+                slot.logits_layout, slot.sampled_vocab = None, sampled_vocab
+                self.assertEqual(graphs._pool_presize_bytes(slot), 0)
 
     def test_pool_presize_runs_once_inside_the_first_dense_sampled_capture(self):
         """Greedy, compact top-k and shard-local keys need no vocab-wide scratch: the
@@ -644,7 +687,7 @@ def _sampled(batch, *, generator):
 
 # A vocabulary whose sampling scratch is large blocks, outside the small-block pool.
 POOL_VOCAB = 32768
-POOL_BATCH_SIZES = (1, 2, 4, 8, 16)
+POOL_BATCH_SIZES = (1, 2, 4, 8, 16, 32)
 
 
 def _temperature_sampled(batch):
@@ -731,7 +774,7 @@ class TestPresizedPoolHoldsLaterKeys(CustomTestCase):
         return sizes
 
     def test_later_keys_split_the_presized_segment(self):
-        # each larger key's two sampling buffers are 3.5-28 MiB here
+        # each larger key's target_probs buffer is 1.75-28 MiB here
         presized = self._pool_bytes_per_key(presize=True)
         self.assertLess(presized[-1] - presized[0], 8 << 20, presized)
         grown = self._pool_bytes_per_key(presize=False)

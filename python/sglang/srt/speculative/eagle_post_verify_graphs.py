@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import math
 import os
 import time
 from types import SimpleNamespace
@@ -28,6 +29,7 @@ import torch
 from torch.utils._pytree import tree_flatten, tree_map_only
 
 from sglang.kernels.ops.memory.small_field_copy import SmallFieldCopyPlan
+from sglang.srt import runtime_context
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
@@ -37,7 +39,8 @@ from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardStateSlots
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
-from sglang.srt.speculative.eagle_utils import eagle_sample
+from sglang.srt.speculative import spec_utils
+from sglang.srt.speculative.eagle_utils import _VERIFY_RENORM_CHUNK_ROWS, eagle_sample
 
 if TYPE_CHECKING:
     from sglang.kernels.plugin_kernels.megakernel.spec import LocalKeysFn
@@ -68,10 +71,11 @@ def pool_presize_bytes(
     vocab: int,
     num_buffers: int,
     free_bytes: int,
+    extra_bytes: int = 0,
 ) -> int:
-    """num_buffers fp32 [requests * tokens, vocab] buffers plus a margin; 0 (the pool
-    grows per key) without _PRESIZE_SPARE to spare."""
-    nbytes = num_buffers * max_requests * tokens_per_request * vocab * 4
+    """num_buffers fp32 [requests * tokens, vocab] buffers plus extra_bytes and a
+    margin; 0 (the pool grows per key) without _PRESIZE_SPARE to spare."""
+    nbytes = num_buffers * max_requests * tokens_per_request * vocab * 4 + extra_bytes
     nbytes += _PRESIZE_MARGIN
     if free_bytes < nbytes + _PRESIZE_SPARE:
         logger.warning(
@@ -81,10 +85,11 @@ def pool_presize_bytes(
         )
         return 0
     logger.info(
-        "The post-verify graph pool is presized to %.2f GiB (%d buffers of %d requests "
-        "x %d tokens, vocab %d)",
+        "The post-verify graph pool is presized to %.2f GiB (%d buffers + %.2f MiB "
+        "for %d requests x %d tokens, vocab %d)",
         nbytes / 2**30,
         num_buffers,
+        extra_bytes / 2**20,
         max_requests,
         tokens_per_request,
         vocab,
@@ -489,19 +494,79 @@ class EaglePostVerifyGraphs:
             logger.info("The post-verify graph pool is not presized: allocator config")
             return 0
         torch.cuda.empty_cache()  # so the free reading counts cached blocks
-        graph_sizes = self._target_worker.model_runner.decode_cuda_graph_capture_bs
+        model_runner = self._target_worker.model_runner
+        graph_sizes = model_runner.decode_cuda_graph_capture_bs
+        max_requests = max([slot.num_requests, *graph_sizes])
+        max_rows = max_requests * slot.tokens_per_request
+        vocab = slot.sampled_vocab
+        runner = getattr(model_runner, "decode_cuda_graph_runner", None)
+        backing = getattr(
+            getattr(runner, "buffers", None), "next_token_logits_buffer", None
+        )
+        # An exact-bucket capture (e.g. bs=1) may arrive dense while padded buckets on
+        # the same runner arrive vocab-sharded into this pool.
+        sharded_spec = (
+            self._resolve_sharded_logits_spec(runner, model_runner, backing)
+            if runner is not None and backing is not None
+            else None
+        )
+        slot_is_sharded = (
+            slot.logits_layout is not None and slot.logits_layout.kind == "vocab"
+        )
+        is_sharded = slot_is_sharded or sharded_spec is not None
+        retains_gathered_logits = is_sharded and (
+            "sim_accept_len" in getattr(slot, "staged", ())
+            or spec_utils.SIMULATE_ACC_LEN > 0
+            or (slot_is_sharded and bool(getattr(slot, "return_logprob", False)))
+        )
+        num_buffers = 2 if retains_gathered_logits else 1
+        renorm_bytes = min(max_rows, _VERIFY_RENORM_CHUNK_ROWS) * vocab * 4
+        gather_extra_bytes = 0
+        if is_sharded and not retains_gathered_logits:
+            if slot_is_sharded:
+                logits = getattr(slot, "logits", None)
+                shard_width = (
+                    logits.shape[-1] if logits is not None and logits.ndim >= 1 else 0
+                )
+                dtype_bytes = logits.element_size() if logits is not None else 2
+            else:
+                shard_width, out_dtype, _ = sharded_spec
+                dtype_bytes = out_dtype.itemsize
+            gathered_cols = (
+                math.ceil(vocab / shard_width) * shard_width
+                if shard_width > 0
+                else vocab
+            )
+            # gather_full_logits holds the all-gather buffer alongside fp32 dst before freeing it
+            gather_extra_bytes = max_rows * gathered_cols * dtype_bytes
+        free_bytes = int(torch.cuda.mem_get_info()[0])
+        try:
+            tp_group = runtime_context.get_parallel().tp_group
+        except (RuntimeError, ValueError):
+            tp_group = None
+        cpu_group = getattr(tp_group, "cpu_group", None)
+        if (
+            tp_group is not None
+            and tp_group.world_size > 1
+            and cpu_group is not None
+            and torch.distributed.is_initialized()
+        ):
+            # Rank 0 carries extra scheduler/comm allocations; take the TP-wide min so every
+            # rank presizes identically instead of leaving rank 0 to fragment per bucket.
+            min_free = torch.tensor(free_bytes, dtype=torch.int64)
+            torch.distributed.all_reduce(
+                min_free,
+                op=torch.distributed.ReduceOp.MIN,
+                group=cpu_group,
+            )
+            free_bytes = int(min_free.item())
         return pool_presize_bytes(
-            max_requests=max([slot.num_requests, *graph_sizes]),
+            max_requests=max_requests,
             tokens_per_request=slot.tokens_per_request,
-            vocab=slot.sampled_vocab,
-            # target_probs and draft_probs; a sharded body that sampled the vocabulary
-            # also keeps the fp32 logits it gathered into the pool
-            num_buffers=(
-                3
-                if slot.logits_layout is not None and slot.logits_layout.kind == "vocab"
-                else 2
-            ),
-            free_bytes=torch.cuda.mem_get_info()[0],
+            vocab=vocab,
+            num_buffers=num_buffers,
+            extra_bytes=max(renorm_bytes, gather_extra_bytes),
+            free_bytes=free_bytes,
         )
 
     def _key(
