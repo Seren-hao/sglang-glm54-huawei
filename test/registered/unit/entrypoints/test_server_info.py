@@ -417,7 +417,7 @@ class TestServerInfoKvEventsField(CustomTestCase):
             kv_events_config='{"publisher": "zmq", "endpoint": "tcp://*:34720"}',
             load_publish_endpoint="auto",
         )
-        rank_hosts = ["10.41.203.9", "10.41.203.9", "10.41.203.23", "10.41.203.23"]
+        rank_hosts = ["192.0.2.9", "192.0.2.9", "192.0.2.23", "192.0.2.23"]
         sched_info = {
             "max_req_len": 1030,
             "max_req_input_len": 1024,

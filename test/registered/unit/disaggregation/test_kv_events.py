@@ -702,7 +702,7 @@ class TestMultiNodeKvEventsHostGather(CustomTestCase):
             return_value="127.0.0.1",
         ):
             self.assertIsNone(
-                resolve_kv_events_advertise_host("10.41.203.9:20000", endpoint_host="*")
+                resolve_kv_events_advertise_host("192.0.2.9:20000", endpoint_host="*")
             )
             self.assertEqual(
                 resolve_kv_events_advertise_host("::1", endpoint_host="*"),
@@ -714,7 +714,7 @@ class TestMultiNodeKvEventsHostGather(CustomTestCase):
             side_effect=ImportError("no netifaces"),
         ):
             self.assertIsNone(
-                resolve_kv_events_advertise_host("10.41.203.9:20000", endpoint_host="*")
+                resolve_kv_events_advertise_host("192.0.2.9:20000", endpoint_host="*")
             )
 
     def test_gather_dp_rank_hosts_multinode_vs_single_node_and_guards(self):
@@ -750,7 +750,7 @@ class TestMultiNodeKvEventsHostGather(CustomTestCase):
                 tp_rank=0,
                 nnodes=2,
                 node_rank=0,
-                dist_init_addr="10.41.203.9:20000",
+                dist_init_addr="192.0.2.9:20000",
                 tp_group=SimpleNamespace(all_gather_object=_gather),
             )
             base.update(overrides)
@@ -776,26 +776,26 @@ class TestMultiNodeKvEventsHostGather(CustomTestCase):
                 ),
                 patch(
                     "sglang.srt.disaggregation.kv_events.resolve_kv_events_advertise_host",
-                    return_value="10.41.203.9",
+                    return_value="192.0.2.9",
                 ),
             ):
                 return gather_kv_events_dp_rank_hosts(sa)
 
-        p_pub, seen_pub = _fake_parallel([None, (1, "10.41.203.23", 1), None])
-        self.assertEqual(_run(p_pub), ["10.41.203.9", "10.41.203.23"])
-        self.assertEqual(seen_pub, [(0, "10.41.203.9", 0)])
+        p_pub, seen_pub = _fake_parallel([None, (1, "192.0.2.23", 1), None])
+        self.assertEqual(_run(p_pub), ["192.0.2.9", "192.0.2.23"])
+        self.assertEqual(seen_pub, [(0, "192.0.2.9", 0)])
 
         p_nonpub, seen_nonpub = _fake_parallel(
-            [(0, "10.41.203.9", 0), (1, "10.41.203.23", 1), None], attn_tp_rank=1
+            [(0, "192.0.2.9", 0), (1, "192.0.2.23", 1), None], attn_tp_rank=1
         )
-        self.assertEqual(_run(p_nonpub), ["10.41.203.9", "10.41.203.23"])
+        self.assertEqual(_run(p_nonpub), ["192.0.2.9", "192.0.2.23"])
         self.assertEqual(seen_nonpub, [None])
 
         # Unset kv_events_config on a peer still enters the collective to avoid stranding.
         args_unset = ServerArgs(
             model_path="dummy", attn_dp_size=2, tp_size=4, nnodes=2, page_size=64
         )
-        p_unset, seen_unset = _fake_parallel([(0, "10.41.203.9", 0)])
+        p_unset, seen_unset = _fake_parallel([(0, "192.0.2.9", 0)])
         self.assertIsNone(_run(p_unset, kv_cfg=None, sa=args_unset))
         self.assertEqual(seen_unset, [None])
 
@@ -808,7 +808,7 @@ class TestMultiNodeKvEventsHostGather(CustomTestCase):
         self.assertIsNone(_run(p_join, is_ep_joiner=True))
         self.assertEqual(seen_join, [])
 
-        p_node0, _ = _fake_parallel([(1, "10.41.203.9", 0)])
+        p_node0, _ = _fake_parallel([(1, "192.0.2.9", 0)])
         self.assertIsNone(_run(p_node0))
 
         p_missing, _ = _fake_parallel([(1, None, 1)])

@@ -898,7 +898,7 @@ mod tests {
                 "load_endpoint_port_base": 34728,
                 "load_topic": "load",
                 "replay_endpoint_port_base": 34721,
-                "dp_rank_hosts": ["10.41.203.9", "fd00::2", "[fd00::3]", "*", ""],
+                "dp_rank_hosts": ["192.0.2.9", "fd00::2", "[fd00::3]", "*", ""],
                 "topic": "",
                 "block_size": 64,
                 "dp_size": 6,
@@ -911,7 +911,7 @@ mod tests {
             .event_config
             .expect("kv_events present");
         assert_eq!(cfg.host, "127.0.0.1");
-        assert_eq!(cfg.host_for_rank(0), "10.41.203.9");
+        assert_eq!(cfg.host_for_rank(0), "192.0.2.9");
         assert_eq!(cfg.host_for_rank(1), "[fd00::2]");
         assert_eq!(cfg.host_for_rank(2), "[fd00::3]");
         assert_eq!(cfg.host_for_rank(3), "127.0.0.1");
@@ -923,9 +923,9 @@ mod tests {
             "served_model_name": "m",
             "kv_events": {
                 "publisher": "zmq",
-                "endpoint_host": "10.1.2.3",
+                "endpoint_host": "198.51.100.3",
                 "endpoint_port_base": 6000,
-                "dp_rank_hosts": ["10.41.203.9", "10.41.203.23"],
+                "dp_rank_hosts": ["192.0.2.9", "192.0.2.23"],
                 "topic": "",
                 "block_size": 64,
                 "dp_size": 2,
@@ -937,9 +937,9 @@ mod tests {
             .await
             .event_config
             .expect("kv_events present");
-        assert_eq!(cfg_explicit.host, "10.1.2.3");
+        assert_eq!(cfg_explicit.host, "198.51.100.3");
         assert!(cfg_explicit.dp_rank_hosts.is_empty());
-        assert_eq!(cfg_explicit.host_for_rank(1), "10.1.2.3");
+        assert_eq!(cfg_explicit.host_for_rank(1), "198.51.100.3");
 
         // Explicit JSON null for dp_rank_hosts must deserialize cleanly.
         let (url_null, _s3) = spawn_fake_worker(json!({

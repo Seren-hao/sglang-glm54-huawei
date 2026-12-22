@@ -113,12 +113,12 @@ class TestRegisterToBootstrap(CustomTestCase):
     def test_rendezvous_host_used_only_for_multinode_prefill(self, mock_put):
         mock_put.return_value.status_code = 200
         for nnodes, rendezvous, expected in (
-            (1, "127.0.0.1", "10.0.0.2"),
-            (2, "10.0.0.1", "10.0.0.1"),
+            (1, "127.0.0.1", "192.0.2.2"),
+            (2, "192.0.2.1", "192.0.2.1"),
         ):
             with self.subTest(nnodes=nnodes), get_parallel().override(nnodes=nnodes):
                 mgr = self._make_manager(dist_init_addr=f"{rendezvous}:30030")
-                mgr.bootstrap_host = "10.0.0.2"
+                mgr.bootstrap_host = "192.0.2.2"
                 mgr.register_to_bootstrap()
                 self.assertEqual(
                     mock_put.call_args.args[0], f"http://{expected}:8765/route"

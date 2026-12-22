@@ -30,8 +30,8 @@ _MIN_WEIGHT_ELEMS = 8 * 1024 * 1024  # 16 MiB BF16 weight floor
 
 # (num_warps, rows_per_warp) tuned on SM103 (B300) in rotating cold-HBM CUDA graphs.
 _SHAPE_CONFIGS: dict[Tuple[int, int], Tuple[int, int]] = {
-    (19360, 6144): (4, 2),  # GLM-5-loop TP8 lm_head: 2420 CTAs
-    (6144, 12288): (8, 1),  # GLM-5-loop NextN eh_proj: 768 CTAs
+    (19360, 6144): (4, 2),  # TP8 lm_head: 2420 CTAs
+    (6144, 12288): (8, 1),  # NextN eh_proj: 768 CTAs
 }
 
 

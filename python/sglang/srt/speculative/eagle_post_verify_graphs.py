@@ -52,8 +52,9 @@ logger = logging.getLogger(__name__)
 _NUM_WARMUP = 2
 # Bounded by target verify capture_bs buckets across greedy / compact / dense modes.
 _MAX_POST_VERIFY_STATES = 256
-# Headroom added to the vocab-sharded gather workspace estimate during startup pre-capture.
-_PRECAPTURE_SHARDED_HEADROOM_BYTES = 512 << 20
+_PRECAPTURE_HEADROOM_BYTES = 512 << 20
+# flashinfer.topk.topk_clusters_exact allocates a (rows, 4 * vocab) int32 overflow buffer.
+_TOPK_OVERFLOW_BYTES_PER_ELEM = 16
 # SGLANG_OPT_SPEC_POST_VERIFY_ONE_LAUNCH_LOAD: a round's inputs and its forced length staged in one launch.
 _ONE_LAUNCH_LOAD = envs.SGLANG_OPT_SPEC_POST_VERIFY_ONE_LAUNCH_LOAD.get()
 
@@ -275,11 +276,9 @@ class EaglePostVerifyGraphs:
         padded_buckets_desc.reverse()
 
         sharded_spec = self._resolve_sharded_logits_spec(runner, model_runner, backing)
-        modes: list[tuple[bool, bool, bool, Optional[int], bool, list[int]]] = []
-        if sharded_spec is not None:
-            modes.append((True, False, False, None, True, buckets_desc))
-        else:
-            modes.append((True, False, False, None, False, buckets_desc))
+        modes: list[tuple[bool, bool, bool, Optional[int], bool, list[int], int]] = [
+            (True, False, False, None, sharded_spec is not None, buckets_desc, 0)
+        ]
 
         if (
             envs.SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING.get()
@@ -287,38 +286,42 @@ class EaglePostVerifyGraphs:
             and backing.shape[-1] >= 2
         ):
             compact_k = min(64, backing.shape[-1])
-            modes.append((False, True, True, compact_k, False, buckets_desc))
+            # Capture sharded compact before unsharded so the larger (gather + overflow)
+            # high-water mark enters the shared graph pool first without splitting segments.
             if sharded_spec is not None and padded_buckets_desc:
-                _, out_dtype, layout = sharded_spec
-                needed_bytes = (
-                    max(padded_buckets_desc)
-                    * draft_token_num
-                    * layout.vocab.vocab_size
-                    * (out_dtype.itemsize + 4)
-                    + _PRECAPTURE_SHARDED_HEADROOM_BYTES
-                )
-                can_precapture_sharded = (
-                    torch.cuda.mem_get_info(device)[0] >= needed_bytes
-                )
-                from sglang.srt.runtime_context import get_parallel
-
-                tp_group = get_parallel().tp_group
-                if tp_group.world_size > 1:
-                    flag = torch.tensor(int(can_precapture_sharded), dtype=torch.int32)
-                    torch.distributed.all_reduce(
-                        flag,
-                        op=torch.distributed.ReduceOp.MIN,
-                        group=tp_group.cpu_group,
+                _, out_dtype, _ = sharded_spec
+                modes.append(
+                    (
+                        False,
+                        True,
+                        True,
+                        compact_k,
+                        True,
+                        padded_buckets_desc,
+                        out_dtype.itemsize + _TOPK_OVERFLOW_BYTES_PER_ELEM,
                     )
-                    can_precapture_sharded = bool(flag.item())
-                if can_precapture_sharded:
-                    modes.append(
-                        (False, True, True, compact_k, True, padded_buckets_desc)
-                    )
+                )
+            modes.append(
+                (
+                    False,
+                    True,
+                    True,
+                    compact_k,
+                    False,
+                    buckets_desc,
+                    _TOPK_OVERFLOW_BYTES_PER_ELEM,
+                )
+            )
 
         from sglang.srt.model_executor.runner_utils.pool import (
             get_or_create_global_graph_capture_stream,
         )
+        from sglang.srt.runtime_context import get_parallel
+
+        try:
+            tp_group = get_parallel().tp_group
+        except RuntimeError:
+            tp_group = None
 
         caller_stream = torch.cuda.current_stream(device)
         capture_stream = (
@@ -329,7 +332,78 @@ class EaglePostVerifyGraphs:
         if capture_stream is not caller_stream:
             capture_stream.wait_stream(caller_stream)
 
+        def _make_for_bs(
+            bs: int,
+            all_greedy: bool,
+            need_top_k: bool,
+            need_top_p: bool,
+            max_top_k: Optional[int],
+            sharded: bool,
+        ):
+            if sharded and sharded_spec is not None:
+                local_vocab, out_dtype, layout = sharded_spec
+                flat = backing.view(out_dtype).reshape(-1)
+                numel = bs * draft_token_num * local_vocab
+                if flat.numel() < numel:
+                    return None
+                logits = flat[:numel].view(bs * draft_token_num, local_vocab)
+            else:
+                logits = backing[: bs * draft_token_num]
+                layout = None
+            key = (
+                bs,
+                all_greedy,
+                need_top_k,
+                need_top_p,
+                max_top_k,
+                False,
+                False,
+                draft_token_num,
+                max_tree_depth,
+                logits.data_ptr(),
+                layout is not None and layout.kind == "vocab",
+            )
+            inputs = _default_staged_inputs(
+                padded_bs=bs,
+                tokens_per_request=draft_token_num,
+                device=device,
+                all_greedy=all_greedy,
+            )
+            facts = SamplingFacts(
+                all_greedy=all_greedy,
+                need_top_k=need_top_k,
+                need_top_p=need_top_p,
+            )
+
+            def _make(
+                staged,
+                _bs=bs,
+                _facts=facts,
+                _max_top_k=max_top_k,
+                _logits=logits,
+                _layout=layout,
+            ):
+                return SimpleNamespace(
+                    num_requests=_bs,
+                    tokens_per_request=draft_token_num,
+                    max_tree_depth=max_tree_depth,
+                    facts=_facts,
+                    max_top_k=_max_top_k,
+                    unused_sampling_tensor=torch.empty(0, device=device),
+                    return_logprob=False,
+                    logits=_logits,
+                    logits_layout=_layout,
+                    staged=staged,
+                    device=device,
+                    forward_mode=ForwardMode.TARGET_VERIFY,
+                    tree_cache=None,
+                    track_interval=0,
+                )
+
+            return key, inputs, _make
+
         captured = 0
+        pool_overflow_bytes = 0
         with torch.cuda.stream(capture_stream):
             for (
                 all_greedy,
@@ -338,79 +412,126 @@ class EaglePostVerifyGraphs:
                 max_top_k,
                 sharded,
                 bs_list,
+                elem_bytes,
             ) in modes:
-                for idx, bs in enumerate(bs_list):
+                if len(self._graphs._states) >= _MAX_POST_VERIFY_STATES:
+                    break
+                candidates = [
+                    bs
+                    for bs in bs_list
+                    if not (
+                        sharded
+                        and sharded_spec is not None
+                        and backing.numel() * backing.element_size()
+                        < bs
+                        * draft_token_num
+                        * sharded_spec[0]
+                        * sharded_spec[1].itemsize
+                    )
+                ]
+                if not candidates:
+                    continue
+                mode_vocab = (
+                    sharded_spec[2].vocab.vocab_size
+                    if sharded and sharded_spec is not None
+                    else int(backing.shape[-1])
+                )
+                warmup_set = [candidates[-1]]
+                above_one = [bs for bs in candidates if bs > 1]
+                if above_one and above_one[-1] != warmup_set[0]:
+                    warmup_set.append(above_one[-1])
+                if sharded:
+                    mc_cands = [
+                        bs
+                        for bs in candidates
+                        if 64 < bs * draft_token_num <= 1024 and bs not in warmup_set
+                    ]
+                    if mc_cands:
+                        warmup_set.append(mc_cands[-1])
+                max_warmup_bs = max(warmup_set)
+                if elem_bytes > 0:
+                    capture_stream.synchronize()
+                    torch.cuda.empty_cache()
+                    min_free = _min_free_cuda_bytes(device, tp_group)
+                    warmup_need = (
+                        max_warmup_bs * draft_token_num * mode_vocab * elem_bytes
+                        + _PRECAPTURE_HEADROOM_BYTES
+                    )
+                    if warmup_need > min_free:
+                        continue
+                template_bs = None
+                template_outputs = None
+                for w_bs in warmup_set:
+                    warm_entry = _make_for_bs(
+                        w_bs,
+                        all_greedy,
+                        need_top_k,
+                        need_top_p,
+                        max_top_k,
+                        sharded,
+                    )
+                    if warm_entry is None:
+                        continue
+                    _, warm_inputs, warm_make = warm_entry
+                    template_outputs = self._graphs.warmup_outputs(
+                        inputs=warm_inputs, make_slot=warm_make
+                    )
+                    template_bs = w_bs
+                    del warm_entry, warm_inputs, warm_make
+                if template_outputs is None or template_bs is None:
+                    continue
+                if elem_bytes > 0:
+                    capture_stream.synchronize()
+                    torch.cuda.empty_cache()
+                    min_free = _min_free_cuda_bytes(device, tp_group)
+                    filtered = []
+                    for bs in candidates:
+                        need_bytes = bs * draft_token_num * mode_vocab * elem_bytes
+                        extra_bytes = (
+                            0
+                            if (not sharded and need_bytes <= pool_overflow_bytes)
+                            else need_bytes
+                        )
+                        if extra_bytes + _PRECAPTURE_HEADROOM_BYTES <= min_free:
+                            filtered.append(bs)
+                    candidates = filtered
+                    if not candidates:
+                        continue
+
+                mode_max_bs = 0
+                for bs in candidates:
                     if len(self._graphs._states) >= _MAX_POST_VERIFY_STATES:
                         break
-                    if sharded and sharded_spec is not None:
-                        local_vocab, out_dtype, layout = sharded_spec
-                        flat = backing.view(out_dtype).reshape(-1)
-                        numel = bs * draft_token_num * local_vocab
-                        if flat.numel() < numel:
-                            continue
-                        logits = flat[:numel].view(bs * draft_token_num, local_vocab)
-                    else:
-                        logits = backing[: bs * draft_token_num]
-                        layout = None
-                    key = (
+                    built = _make_for_bs(
                         bs,
                         all_greedy,
                         need_top_k,
                         need_top_p,
                         max_top_k,
-                        False,
-                        False,
-                        draft_token_num,
-                        max_tree_depth,
-                        logits.data_ptr(),
-                        layout is not None and layout.kind == "vocab",
+                        sharded,
                     )
+                    if built is None:
+                        continue
+                    key, inputs, _make = built
                     if key in self._graphs._states:
                         continue
-                    inputs = _default_staged_inputs(
-                        padded_bs=bs,
-                        tokens_per_request=draft_token_num,
-                        device=device,
-                        all_greedy=all_greedy,
-                    )
-                    facts = SamplingFacts(
-                        all_greedy=all_greedy,
-                        need_top_k=need_top_k,
-                        need_top_p=need_top_p,
-                    )
-
-                    def _make(
-                        staged,
-                        _bs=bs,
-                        _facts=facts,
-                        _max_top_k=max_top_k,
-                        _logits=logits,
-                        _layout=layout,
-                    ):
-                        return SimpleNamespace(
-                            num_requests=_bs,
-                            tokens_per_request=draft_token_num,
-                            max_tree_depth=max_tree_depth,
-                            facts=_facts,
-                            max_top_k=_max_top_k,
-                            unused_sampling_tensor=torch.empty(0, device=device),
-                            return_logprob=False,
-                            logits=_logits,
-                            logits_layout=_layout,
-                            staged=staged,
-                            device=device,
-                            forward_mode=ForwardMode.TARGET_VERIFY,
-                            tree_cache=None,
-                            track_interval=0,
-                        )
-
                     self._graphs.pre_capture_key(
                         key=key,
                         inputs=inputs,
                         make_slot=_make,
-                        warmups=_NUM_WARMUP if idx == 0 else 0,
+                        template=(template_bs, template_outputs),
                     )
                     captured += 1
+                    mode_max_bs = max(mode_max_bs, bs)
+                del template_outputs
+                if elem_bytes > 0 and mode_max_bs > 0:
+                    pool_overflow_bytes = max(
+                        pool_overflow_bytes,
+                        mode_max_bs
+                        * draft_token_num
+                        * mode_vocab
+                        * _TOPK_OVERFLOW_BYTES_PER_ELEM,
+                    )
 
         if capture_stream is not caller_stream:
             caller_stream.wait_stream(capture_stream)
@@ -889,6 +1010,17 @@ class _PostVerifyGraphs:
         self._commit_pending = True
         return slot.outputs[:6]
 
+    def warmup_outputs(self, *, inputs: dict, make_slot: Callable) -> tuple:
+        staged = {name: src.clone() for name, src in inputs.items()}
+        slot = make_slot(staged)
+        outputs = None
+        for _ in range(_NUM_WARMUP):
+            outputs = self._body(slot)
+            self._commit(slot, outputs)
+        dst = _alloc_scaled_outputs(outputs, 1, 1)
+        _copy_outputs(dst, outputs)
+        return dst
+
     def pre_capture_key(
         self,
         *,
@@ -896,6 +1028,7 @@ class _PostVerifyGraphs:
         inputs: dict,
         make_slot: Callable,
         warmups: int = 0,
+        template: Optional[tuple[int, tuple]] = None,
     ) -> None:
         state = SimpleNamespace(warmups=_NUM_WARMUP * 2, turn=0, slots=[None, None])
         self._states[key] = state
@@ -908,17 +1041,25 @@ class _PostVerifyGraphs:
                 SmallFieldCopyPlan(allow_pinned_src=True) if _ONE_LAUNCH_LOAD else None
             )
             slot.load_plans = {} if _ONE_LAUNCH_LOAD else None
-            runs = max(1, warmups) if turn == 0 else 1
-            outputs = None
-            for _ in range(runs):
-                outputs = self._body(slot)
-                self._commit(slot, outputs)
-            slot.outputs = tree_map_only(
-                torch.Tensor,
-                lambda t: torch.empty_like(t, memory_format=torch.contiguous_format),
-                outputs,
-            )
-            _copy_outputs(slot.outputs, outputs)
+            if template is not None:
+                ref_bs, ref_outputs = template
+                slot.outputs = _alloc_scaled_outputs(
+                    ref_outputs, ref_bs, slot.num_requests
+                )
+            else:
+                runs = max(1, warmups) if turn == 0 else 1
+                outputs = None
+                for _ in range(runs):
+                    outputs = self._body(slot)
+                    self._commit(slot, outputs)
+                slot.outputs = tree_map_only(
+                    torch.Tensor,
+                    lambda t: torch.empty_like(
+                        t, memory_format=torch.contiguous_format
+                    ),
+                    outputs,
+                )
+                _copy_outputs(slot.outputs, outputs)
             self._capture(slot)
 
     def join(self) -> None:
@@ -1207,6 +1348,33 @@ def _alloc_staged_inputs(
         buf[: src.shape[0]].copy_(src)
         staged[name] = buf
     return staged
+
+
+def _min_free_cuda_bytes(device: torch.device, tp_group: Any) -> int:
+    free_bytes = int(torch.cuda.mem_get_info(device)[0])
+    if tp_group is not None and getattr(tp_group, "world_size", 1) > 1:
+        buf = torch.tensor(free_bytes, dtype=torch.int64)
+        torch.distributed.all_reduce(
+            buf,
+            op=torch.distributed.ReduceOp.MIN,
+            group=tp_group.cpu_group,
+        )
+        free_bytes = int(buf.item())
+    return free_bytes
+
+
+def _alloc_scaled_outputs(ref_outputs: tuple, ref_bs: int, bs: int) -> tuple:
+    def _alloc(t: torch.Tensor) -> torch.Tensor:
+        assert t.ndim >= 1 and t.shape[0] % ref_bs == 0
+        rows = (t.shape[0] // ref_bs) * bs
+        return torch.empty(
+            (rows, *t.shape[1:]),
+            dtype=t.dtype,
+            device=t.device,
+            memory_format=torch.contiguous_format,
+        )
+
+    return tree_map_only(torch.Tensor, _alloc, ref_outputs)
 
 
 def _slice_post_verify_outputs(
