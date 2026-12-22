@@ -77,13 +77,7 @@ class DSAMetadataManagementMixin:
         # Track whether fused kernel succeeded
         fused_kernel_succeeded = False
 
-        # Use fused CUDA kernel when copying the wide page_table_1; when the wide
-        # table is dropped, the compact copies below avoid the non-null ABI.
-        if (
-            (is_cuda() or _is_hip)
-            and precomputed.page_indices is not None
-            and metadata.page_table_1 is not None
-        ):
+        if is_cuda() or _is_hip:
             try:
                 from sglang.kernels.ops.attention.dsa.fused_metadata_copy import (
                     fused_metadata_copy_cuda,
@@ -163,13 +157,11 @@ class DSAMetadataManagementMixin:
             metadata.cache_seqlens_int32.copy_(precomputed.cache_seqlens)
             metadata.cu_seqlens_k[1:].copy_(precomputed.cu_seqlens_k[1:])
 
-            # Mode-specific copy logic
+            # Mode-specific copy logic; a graph that drops the wide table has no
+            # page_table_1 and takes its pages from real_page_table below.
             if forward_mode.is_decode_or_idle():
                 # Decode mode
-                if (
-                    precomputed.page_indices is not None
-                    and metadata.page_table_1 is not None
-                ):
+                if metadata.page_table_1 is not None:
                     metadata.page_table_1[:, : precomputed.max_len].copy_(
                         precomputed.page_indices
                     )
@@ -178,10 +170,7 @@ class DSAMetadataManagementMixin:
 
             elif forward_mode.is_target_verify():
                 # Target verify mode
-                if (
-                    precomputed.page_indices is not None
-                    and metadata.page_table_1 is not None
-                ):
+                if metadata.page_table_1 is not None:
                     metadata.page_table_1[:, : precomputed.max_seqlen_k].copy_(
                         precomputed.page_indices
                     )

@@ -6925,10 +6925,7 @@ class DeepseekSparseAttnMultiStepBackend:
             self._share_step_metadata(bs)
             return
 
-        if (
-            self.attn_backends[0].experimental_kpool_metadata_fusion
-            or self.attn_backends[0].dsa_drop_wide_page_table
-        ):
+        if self.attn_backends[0].experimental_kpool_metadata_fusion:
             first = self.attn_backends[0]
             first.init_forward_metadata_replay_cuda_graph_from_precomputed(
                 bs=bs, precomputed=precomputed, forward_mode=ForwardMode.DECODE

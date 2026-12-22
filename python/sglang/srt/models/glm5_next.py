@@ -116,6 +116,7 @@ from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
     prepare_mm_inputs,
+    require_vision_tower,
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -178,6 +179,7 @@ from sglang.srt.runtime_context import (
     get_spec,
     linear_attn_parallel_group,
     linear_attn_tp_size,
+    should_skip_vision_tower,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import (
@@ -1919,6 +1921,7 @@ class Glm5NextModel(nn.Module):
 
 class Glm5NextForConditionalGeneration(nn.Module):
     supports_pd_decode_metadata_only_mm_inputs = True
+    vision_weight_prefixes = ("visual.",)
 
     hf_to_sglang_mapper = WeightsMapper(
         orig_to_new_substr={
@@ -2148,7 +2151,11 @@ class Glm5NextForConditionalGeneration(nn.Module):
 
         self.pp_group = get_parallel().pp_group
         # Images are embedded on the first pipeline stage only.
-        self.builds_visual = not self.language_only and self.pp_group.is_first_rank
+        self.builds_visual = (
+            not self.language_only
+            and self.pp_group.is_first_rank
+            and not should_skip_vision_tower(config)
+        )
         self.config = text_config
         self.quant_config = quant_config
         self.use_dsa = is_deepseek_dsa(text_config)
@@ -2463,6 +2470,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
         return pad_mm_tokens(input_ids, mm_inputs)
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        require_vision_tower(self.visual, type(self).__name__)
         pixel_values = torch.cat([item.feature for item in items], dim=0).type(
             self.visual.dtype
         )
@@ -2478,6 +2486,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
         return image_embeds
 
     def get_video_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        require_vision_tower(self.visual, type(self).__name__)
         pixel_values = torch.cat([item.feature for item in items], dim=0).type(
             self.visual.dtype
         )

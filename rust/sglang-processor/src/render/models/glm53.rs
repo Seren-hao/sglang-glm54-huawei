@@ -56,6 +56,8 @@ pub(crate) fn render(
 ) -> Result<(String, String), RenderError> {
     let mut args = template_args(&request, defaults)?;
     let tools = template_tools(&request)?;
+    // Read before `messages` is taken out of the request.
+    let continuing = continues_final_message(&request)?;
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
     };
@@ -64,7 +66,7 @@ pub(crate) fn render(
         .map(|message| template_message(message, media.as_deref_mut()))
         .collect::<Result<Vec<_>, _>>()?;
     let rendered_images = media.as_deref().map_or(0, Vec::len);
-    let prefix = split_continuation(&mut messages, continues_final_message(&request)?);
+    let prefix = split_continuation(&mut messages, continuing);
     if rendered_images > 0 && !prefix.is_empty() {
         return Err(RenderError::Declined(
             "images with continue_final_message".into(),

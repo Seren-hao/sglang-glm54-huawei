@@ -29,7 +29,16 @@ def inputs(lengths, requests):
     )
 
 
-def make_backend(mode, seq, req, *, fusion=True, draft_decode_len=0):
+def make_backend(
+    mode,
+    seq,
+    req,
+    *,
+    fusion=True,
+    draft_decode_len=0,
+    index_kpool=POOL,
+    drop_wide=False,
+):
     backend = object.__new__(DeepseekSparseAttnBackend)
     backend.device = torch.device("cuda")
     backend.device_sm_major = torch.cuda.get_device_capability()[0]
@@ -39,10 +48,10 @@ def make_backend(mode, seq, req, *, fusion=True, draft_decode_len=0):
     backend.dsa_shards_index_k = False
     backend.attn_dcp_size, backend.attn_dcp_rank = 1, 0
     backend.dsa_index_topk = TOPK
-    backend.dsa_index_kpool = POOL
+    backend.dsa_index_kpool = index_kpool
     backend.speculative_num_draft_tokens = NEXT_N
     backend.draft_decode_len = draft_decode_len
-    backend.dsa_drop_wide_page_table = False
+    backend.dsa_drop_wide_page_table = drop_wide
     backend.dsa_decode_impl = "fa3"
     backend.dsa_prefill_impl = "fa3"
     backend.enable_auto_select_prefill_impl = False
@@ -61,7 +70,17 @@ def make_backend(mode, seq, req, *, fusion=True, draft_decode_len=0):
         BS * NEXT_N + 1, device="cuda", dtype=torch.int32
     )
     backend.decode_cuda_graph_metadata = {
-        "page_table": torch.zeros(BS * NEXT_N, WIDTH, device="cuda", dtype=torch.int32),
+        "page_table": (
+            None
+            if drop_wide
+            else torch.zeros(BS * NEXT_N, WIDTH, device="cuda", dtype=torch.int32)
+        ),
+        # The compact table a graph without the wide one fills from req_to_token.
+        "real_page_table": (
+            torch.zeros(BS * NEXT_N, WIDTH // 64, device="cuda", dtype=torch.int32)
+            if drop_wide
+            else None
+        ),
         "cu_seqlens_q": backend._arange_buf,
     }
     # fusion=False builds the ordinary-metadata reference on the same geometry.
@@ -119,8 +138,11 @@ def _topk_v2_plan_lengths(metadata, name):
     return None
 
 
-def assert_metadata_equal(test, actual, expected):
+def assert_metadata_equal(test, actual, expected, *, ignore=()):
     actual_buffers, expected_buffers = tensor_buffers(actual), tensor_buffers(expected)
+    for name in ignore:
+        actual_buffers.pop(name, None)
+        expected_buffers.pop(name, None)
     test.assertEqual(actual_buffers.keys(), expected_buffers.keys())
     for name, value in actual_buffers.items():
         reference = expected_buffers[name]

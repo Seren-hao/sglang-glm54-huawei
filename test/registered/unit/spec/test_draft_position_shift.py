@@ -68,7 +68,7 @@ class TestDraftInputPositionShift(unittest.TestCase):
             extend_lens=[4],
             prefix_lens=[0],
             dllm_config=None,
-            reqs=[SimpleNamespace(session=None)],
+            reqs=[SimpleNamespace(session=None, eviction_request=None)],
         )
         fb = object.__new__(ForwardBatch)
         fb.seq_lens_cpu = torch.tensor([4])
