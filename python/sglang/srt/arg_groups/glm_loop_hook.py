@@ -4,7 +4,9 @@ import logging
 from typing import TYPE_CHECKING
 
 from sglang.srt.arg_groups.cuda_graph_hook import (
+    apply_deepep_adjustments,
     generate_decode_cuda_graph_batch_sizes,
+    generate_prefill_cuda_graph_batch_sizes,
 )
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
@@ -22,6 +24,7 @@ logger = logging.getLogger(__name__)
 
 _GLM_LOOP_EAGLE_ALGOS = frozenset({"EAGLE", "EAGLE3", "NEXTN"})
 _GLM_LOOP_MAX_AUTO_DECODE_CG_BS = 512
+_GLM_LOOP_MAX_AUTO_PREFILL_CG_BS = 32768
 
 
 def apply_glm_loop_defaults(server_args: ServerArgs, hf_config) -> None:
@@ -86,6 +89,8 @@ def apply_glm_loop_defaults(server_args: ServerArgs, hf_config) -> None:
     max_running_requests = getattr(cfg, "max_running_requests", None)
     cg_config = getattr(cfg, "cuda_graph_config", None)
     locked = getattr(server_args, "_cuda_graph_config_locked", set())
+    cg_updated = False
+    prefill_cg_updated = False
     if (
         max_running_requests is not None
         and max_running_requests > 0
@@ -103,16 +108,58 @@ def apply_glm_loop_defaults(server_args: ServerArgs, hf_config) -> None:
         )
         current_bs = cg_config.decode.max_bs or 0
         if current_bs < required_bs:
-            declare_resolution(
-                server_args,
-                "apply_glm_loop_defaults",
-                cuda_graph_config=with_phase(
-                    cg_config,
-                    Phase.DECODE,
-                    max_bs=required_bs,
-                    bs=generate_decode_cuda_graph_batch_sizes(server_args, required_bs),
-                ),
+            cg_config = with_phase(
+                cg_config,
+                Phase.DECODE,
+                max_bs=required_bs,
+                bs=generate_decode_cuda_graph_batch_sizes(server_args, required_bs),
             )
+            cg_updated = True
+
+    chunked_prefill_size = getattr(cfg, "chunked_prefill_size", None)
+    prefill_cg_active = cg_config is not None and (
+        cg_config.prefill.backend == Backend.BREAKABLE
+        or (
+            getattr(cfg, "enable_prefill_cp", False)
+            and pp_size == 1
+            and (Phase.PREFILL, "backend") not in locked
+        )
+    )
+    if (
+        chunked_prefill_size is not None
+        and chunked_prefill_size > 0
+        and getattr(cfg, "device", "cuda") != "cpu"
+        and cfg.disaggregation_mode != "decode"
+        and prefill_cg_active
+        and (Phase.PREFILL, "max_bs") not in locked
+        and (Phase.PREFILL, "bs") not in locked
+    ):
+        required_prefill_bs = min(
+            max(1, chunked_prefill_size // attn_dp_size),
+            _GLM_LOOP_MAX_AUTO_PREFILL_CG_BS,
+        )
+        max_total_tokens = getattr(cfg, "max_total_tokens", None)
+        if max_total_tokens is not None and max_total_tokens > 0:
+            required_prefill_bs = min(required_prefill_bs, max_total_tokens)
+        current_prefill_bs = cg_config.prefill.max_bs or 0
+        if current_prefill_bs < required_prefill_bs:
+            cg_config = with_phase(
+                cg_config,
+                Phase.PREFILL,
+                max_bs=required_prefill_bs,
+                bs=generate_prefill_cuda_graph_batch_sizes(required_prefill_bs),
+            )
+            cg_updated = True
+            prefill_cg_updated = True
+
+    if cg_updated:
+        declare_resolution(
+            server_args,
+            "apply_glm_loop_defaults",
+            cuda_graph_config=cg_config,
+        )
+        if prefill_cg_updated:
+            apply_deepep_adjustments(server_args)
 
 
 def apply_glm_loop_autotune_skips(server_args: ServerArgs, hf_config) -> None:

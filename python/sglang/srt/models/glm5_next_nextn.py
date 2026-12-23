@@ -79,6 +79,7 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
             quant_config=quant_config,
             prefix=prefix,
         )
+        self.visual = None
 
     def load_weights(self, weights):
         if not hasattr(self, "fuse_qkv_a_proj"):

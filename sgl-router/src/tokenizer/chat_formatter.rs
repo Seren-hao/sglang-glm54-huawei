@@ -201,7 +201,7 @@ impl ChatFormatter {
             .filter(|formatter| {
                 matches!(
                     formatter,
-                    ProcessorFormatter::Glm53(_)
+                    ProcessorFormatter::Glm53 { .. }
                         | ProcessorFormatter::MiniMaxM3 { .. }
                         | ProcessorFormatter::Qwen38 { .. }
                         | ProcessorFormatter::Step3p5 { .. }
@@ -443,7 +443,7 @@ impl ChatFormatter {
         let segments = prompt
             .encode_segments()
             .context("a DeepSeek prompt is segmented")?;
-        Ok(tokenizer.encode_segments(&segments)?.token_ids().to_vec())
+        Ok(tokenizer.encode_segments(&segments)?.into_token_ids())
     }
     /// Request kwargs plus the thinking/effort defaults SGLang derives from
     /// `reasoning` / `reasoning_effort` (`protocol.py::normalize_reasoning_inputs`).
@@ -529,7 +529,9 @@ impl ChatFormatter {
                 .context("render chat");
         }
         let kwargs = self.template_kwargs(request, mistral_common)?;
-        let continuing = request["continue_final_message"] == true;
+        let continuing = sglang_processor::continues_final_message(request)
+            .map_err(anyhow::Error::msg)
+            .context("continue_final_message")?;
         let mut messages: Vec<JsonValue> = request["messages"]
             .as_array()
             .context("messages must be an array")?
@@ -627,10 +629,35 @@ impl ChatFormatter {
                 return encoded.context("render chat");
             }
         }
-        let (prompt, prefix) = self.render_parts(request, mistral_common)?;
+        let (prompt, prefix, images) = match self.processor.as_ref() {
+            Some(formatter)
+                if has_image_parts(request) && formatter.media_placeholders().image.is_some() =>
+            {
+                let media_prompt = formatter
+                    .render_request_with_media(request.clone(), &self.worker_defaults)
+                    .context("render chat")?;
+                if !media_prompt
+                    .media
+                    .iter()
+                    .all(|item| item.kind == sglang_processor::MediaKind::Image)
+                {
+                    anyhow::bail!("render chat: unsupported media modality");
+                }
+                let images = media_prompt
+                    .media
+                    .into_iter()
+                    .map(|item| item.source)
+                    .collect();
+                (media_prompt.prompt, media_prompt.prefix, images)
+            }
+            _ => {
+                let (prompt, prefix) = self.render_parts(request, mistral_common)?;
+                (prompt, prefix, Vec::new())
+            }
+        };
         let mut ids = match prompt.encode_segments() {
             Some(segments) if self.is_kimi_k3() => super::kimi::encode(tokenizer, &segments)?,
-            Some(segments) => tokenizer.encode_segments(&segments)?.token_ids().to_vec(),
+            Some(segments) => tokenizer.encode_segments(&segments)?.into_token_ids(),
             None => super::adapter::encode(tokenizer, prompt.as_str())?,
         };
         if !prefix.is_empty() {
@@ -653,7 +680,7 @@ impl ChatFormatter {
             }
             ids.extend(suffix);
         }
-        Ok((ids, Vec::new()))
+        Ok((ids, images))
     }
 
     /// Use `encode` for token ids to preserve continuation boundaries.
@@ -661,6 +688,19 @@ impl ChatFormatter {
         let (prompt, prefix) = self.render_parts(request, false)?;
         Ok(prompt.into_text() + &prefix)
     }
+}
+
+/// Whether any message carries an OpenAI image content part.
+fn has_image_parts(request: &JsonValue) -> bool {
+    request["messages"].as_array().is_some_and(|messages| {
+        messages.iter().any(|message| {
+            message["content"].as_array().is_some_and(|parts| {
+                parts
+                    .iter()
+                    .any(|part| matches!(part["type"].as_str(), Some("image_url" | "input_image")))
+            })
+        })
+    })
 }
 
 /// Whether every message's content is a string or `text` parts only.
@@ -1543,6 +1583,24 @@ mod tests {
                 {"role": "user", "content": "again"}
             ])
         );
+    }
+
+    /// The DeepSeek `prefix: true` spelling renders as `continue_final_message`
+    /// on the Jinja fallback too, so routing tokens match the engine's prompt.
+    #[test]
+    fn prefix_spells_continue_final_message() {
+        let formatter = jinja(json!({"chat_template":
+            "{% for m in messages %}<{{ m.role }}>{{ m.content }}{% endfor %}"}));
+        let mut flagged = request(json!([
+            {"role":"user","content":"hi"}, {"role":"assistant","content":"b"}
+        ]));
+        let mut spelled = flagged.clone();
+        flagged["continue_final_message"] = json!(true);
+        spelled["messages"][1]["prefix"] = json!(true);
+        let flagged = formatter.render_parts(&flagged, false).unwrap();
+        let spelled = formatter.render_parts(&spelled, false).unwrap();
+        assert_eq!(spelled.1, flagged.1);
+        assert_eq!(spelled.0.into_text(), flagged.0.into_text());
     }
 
     #[test]

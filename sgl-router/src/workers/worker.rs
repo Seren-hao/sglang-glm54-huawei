@@ -55,6 +55,15 @@ pub struct EngineProfile {
     pub supports_inline_system: bool,
     /// A prefill engine answers a request for at most one token with no decode.
     pub prefill_answers_alone: bool,
+    pub media_url_policy: Option<MediaUrlPolicy>,
+    pub server_info_missing: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct MediaUrlPolicy {
+    pub allowed_domains: Vec<String>,
+    pub allow_private: bool,
+    pub max_file_bytes: Option<u64>,
 }
 
 impl From<WireProtocol> for EngineProfile {
@@ -66,6 +75,8 @@ impl From<WireProtocol> for EngineProfile {
             grpc_port: None,
             supports_inline_system: false,
             prefill_answers_alone: false,
+            media_url_policy: None,
+            server_info_missing: false,
         }
     }
 }
@@ -193,6 +204,21 @@ impl SlotRegistry {
         (sent, in_grace)
     }
 
+    pub fn count_recent(&self, reading_at: Instant, grace: Duration) -> (u64, u64) {
+        let cutoff = reading_at.checked_sub(grace);
+        let slots = self.slots.lock().unwrap();
+        let mut sent = 0u64;
+        let mut in_grace = 0u64;
+        for &(t, _) in slots.values() {
+            if t >= reading_at {
+                sent += 1;
+            } else if cutoff.is_none_or(|start| t >= start) {
+                in_grace += 1;
+            }
+        }
+        (sent, in_grace)
+    }
+
     /// Count of currently-claimed slots acquired at or after `since`. Used to
     /// bound how many of this worker's in-flight requests are dispatches the
     /// engine hasn't reported back on yet, rather than adding the full
@@ -308,6 +334,8 @@ pub struct Worker {
     openai: Option<Arc<OpenAiSettings>>,
     supports_inline_system: bool,
     prefill_answers_alone: bool,
+    media_url_policy: Option<MediaUrlPolicy>,
+    server_info_missing: bool,
 }
 
 impl Worker {
@@ -330,6 +358,8 @@ impl Worker {
             grpc_port,
             supports_inline_system,
             prefill_answers_alone,
+            media_url_policy,
+            server_info_missing,
         } = profile.into();
         let breaker = match cb {
             Some(cfg) => Arc::new(CircuitBreaker::with_config(cfg)),
@@ -364,6 +394,8 @@ impl Worker {
             openai,
             supports_inline_system,
             prefill_answers_alone,
+            media_url_policy,
+            server_info_missing,
         }
     }
 
@@ -381,6 +413,14 @@ impl Worker {
 
     pub fn supports_inline_system(&self) -> bool {
         self.supports_inline_system
+    }
+
+    pub fn media_url_policy(&self) -> Option<&MediaUrlPolicy> {
+        self.media_url_policy.as_ref()
+    }
+
+    pub(crate) fn server_info_missing(&self) -> bool {
+        self.server_info_missing
     }
 
     /// Whether this prefill engine answers a request for at most one token by
@@ -568,6 +608,14 @@ impl Worker {
         self.slots.count_acquired_since(since)
     }
 
+    pub(crate) fn slots_dispatched_around(
+        &self,
+        reading_at: Instant,
+        grace: Duration,
+    ) -> (u64, u64) {
+        self.slots.count_recent(reading_at, grace)
+    }
+
     /// Returns a RAII guard that increments `active_requests` now and
     /// decrements when the guard is dropped.
     pub fn load_guard(&self) -> LoadGuard {
@@ -581,6 +629,16 @@ impl Worker {
     /// Returns a load guard that also records when the request was dispatched.
     pub(crate) fn timestamped_load_guard(&self) -> LoadGuard {
         let slot_id = self.slots.claim();
+        self.active_requests.fetch_add(1, Ordering::Relaxed);
+        LoadGuard {
+            active_requests: Arc::clone(&self.active_requests),
+            tracked_slot: Some((Arc::clone(&self.slots), slot_id)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn timestamped_load_guard_at(&self, at: Instant) -> LoadGuard {
+        let slot_id = self.slots.claim_at(at, 0);
         self.active_requests.fetch_add(1, Ordering::Relaxed);
         LoadGuard {
             active_requests: Arc::clone(&self.active_requests),

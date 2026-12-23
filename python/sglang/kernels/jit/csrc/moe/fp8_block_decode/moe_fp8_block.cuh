@@ -26,7 +26,7 @@
 //
 // Work: virtual experts v = (expert e, token chunk c of <= kBlockN tokens). FC1 item (v, j): up rows and gate rows
 // [128 j, 128 j + 128) x K H (H / 128 stages); FC2 item (v, j): two 128-row W2 tiles x K I (I / 128 stages). Claims,
-// the stage ring and the FC1 -> FC2 dependency are the MXFP4 decode MoE's (moe/mxfp4_decode/moe_mxfp4.cuh).
+// the stage ring and the FC1 -> FC2 dependency are the MXFP4 decode MoE's (moe/mxfp4_interleaved/decode.cuh).
 //
 // moe_kernel warp roles (256 threads): 0 producer (one lane: weight boxes by TMA, the fold's source rows by bulk
 // copies), 1 MMA issuer, 2 scheduler, 3 TMEM allocator, then the token operand fold (smem to smem), 4-7 epilogue
@@ -35,7 +35,7 @@
 
 #include <sgl_kernel/distributed/communicator.cuh>
 
-#include "../mxfp4_decode/moe_mxfp4.cuh"
+#include "../mxfp4_interleaved/decode.cuh"
 #include "../route_radix.cuh"
 #include <array>
 

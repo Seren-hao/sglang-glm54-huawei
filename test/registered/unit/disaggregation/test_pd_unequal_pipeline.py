@@ -45,7 +45,7 @@ def register(server, *, pp_rank, attn_tp_size, attn_tp_rank, pp_size=3, **fields
         pp_rank=pp_rank,
         system_dp_size=1,
         system_dp_rank=0,
-        rank_ip="10.0.0.1",
+        rank_ip="192.0.2.1",
         rank_port=17000 + 10 * pp_rank + attn_tp_rank,
         page_size=PAGE,
         kv_cache_dtype="bf16",
@@ -68,7 +68,9 @@ def route(server, stage_aware=True, **query):
 def decode_manager(*, attn_tp_size=1, engine_rank=0, pp_size=1, mla=True):
     manager = CommonKVManager.__new__(CommonKVManager)
     manager.prefill_info_table = {}
-    manager.kv_args = SimpleNamespace(page_size=PAGE, engine_rank=engine_rank)
+    manager.kv_args = SimpleNamespace(
+        page_size=PAGE, engine_rank=engine_rank, watermark_policy=None
+    )
     manager.kv_cache_dtype_str = "bf16"
     manager.kv_layout = manager.dsv41_spec_layout = manager.spec_kv_layout = None
     manager.dcp_size = 1

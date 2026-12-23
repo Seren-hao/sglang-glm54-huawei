@@ -1082,6 +1082,7 @@ class TestGlmLoopServerArgs(CustomTestCase):
     def test_eagle_defaults_pd_cp_transfer_and_decode_cg_alignment(self):
         from sglang.srt.environ import envs
         from sglang.srt.model_executor.cuda_graph_config import (
+            Backend,
             Phase,
             default_cuda_graph_config,
             with_phase,
@@ -1266,6 +1267,139 @@ class TestGlmLoopServerArgs(CustomTestCase):
                 apply_glm_loop_defaults(args, make_hf_config())
                 cg = resolution_result(args, "cuda_graph_config")
                 self.assertEqual(cg.decode.max_bs, expected_max_bs)
+
+        for label, extra, expected_prefill_max_bs in (
+            (
+                "pcp_default_16k",
+                dict(
+                    enable_prefill_cp=True,
+                    chunked_prefill_size=16384,
+                    cuda_graph_config=with_phase(
+                        default_cuda_graph_config(),
+                        Phase.PREFILL,
+                        backend=Backend.DISABLED,
+                        max_bs=8192,
+                    ),
+                ),
+                16384,
+            ),
+            (
+                "pcp_cap_32k",
+                dict(
+                    enable_prefill_cp=True,
+                    chunked_prefill_size=65536,
+                    cuda_graph_config=with_phase(
+                        default_cuda_graph_config(),
+                        Phase.PREFILL,
+                        backend=Backend.DISABLED,
+                        max_bs=8192,
+                    ),
+                ),
+                32768,
+            ),
+            (
+                "dp_divides_chunk",
+                dict(
+                    attn_dp_size=8,
+                    chunked_prefill_size=65536,
+                    cuda_graph_config=with_phase(
+                        default_cuda_graph_config(),
+                        Phase.PREFILL,
+                        backend=Backend.BREAKABLE,
+                        max_bs=8192,
+                    ),
+                ),
+                8192,
+            ),
+            (
+                "pp_disabled_noop",
+                dict(
+                    pp_size=3,
+                    enable_prefill_cp=True,
+                    chunked_prefill_size=16384,
+                    cuda_graph_config=with_phase(
+                        default_cuda_graph_config(),
+                        Phase.PREFILL,
+                        backend=Backend.DISABLED,
+                        max_bs=8192,
+                    ),
+                ),
+                8192,
+            ),
+            (
+                "pp_optin_breakable_16k",
+                dict(
+                    pp_size=3,
+                    enable_prefill_cp=True,
+                    chunked_prefill_size=16384,
+                    _cuda_graph_config_locked={(Phase.PREFILL, "backend")},
+                    cuda_graph_config=with_phase(
+                        default_cuda_graph_config(),
+                        Phase.PREFILL,
+                        backend=Backend.BREAKABLE,
+                        max_bs=8192,
+                    ),
+                ),
+                16384,
+            ),
+            (
+                "explicit_locked_max_bs",
+                dict(
+                    enable_prefill_cp=True,
+                    chunked_prefill_size=16384,
+                    _cuda_graph_config_locked={(Phase.PREFILL, "max_bs")},
+                    cuda_graph_config=with_phase(
+                        default_cuda_graph_config(),
+                        Phase.PREFILL,
+                        backend=Backend.BREAKABLE,
+                        max_bs=8192,
+                    ),
+                ),
+                8192,
+            ),
+            (
+                "decode_disagg_noop",
+                dict(
+                    disaggregation_mode="decode",
+                    chunked_prefill_size=16384,
+                    cuda_graph_config=with_phase(
+                        default_cuda_graph_config(),
+                        Phase.PREFILL,
+                        backend=Backend.BREAKABLE,
+                        max_bs=8192,
+                    ),
+                ),
+                8192,
+            ),
+        ):
+            with self.subTest(prefill_cg=label):
+                args = make_server_args(
+                    device="cuda",
+                    disable_cuda_graph_padding=False,
+                    speculative_algorithm="EAGLE",
+                    **extra,
+                )
+                apply_glm_loop_defaults(args, make_hf_config())
+                cg = resolution_result(args, "cuda_graph_config")
+                self.assertEqual(cg.prefill.max_bs, expected_prefill_max_bs)
+
+        with self.subTest(prefill_cg="deepep_aligns_buckets_mod8"):
+            args = make_server_args(
+                device="cuda",
+                disable_cuda_graph_padding=False,
+                moe_a2a_backend="deepep",
+                chunked_prefill_size=16384,
+                cuda_graph_config=with_phase(
+                    default_cuda_graph_config(),
+                    Phase.PREFILL,
+                    backend=Backend.BREAKABLE,
+                    max_bs=2048,
+                ),
+            )
+            apply_glm_loop_defaults(args, make_hf_config())
+            cg = resolution_result(args, "cuda_graph_config")
+            self.assertEqual(cg.prefill.max_bs, 16384)
+            self.assertTrue(all(b % 8 == 0 for b in cg.prefill.bs))
 
 
 if __name__ == "__main__":

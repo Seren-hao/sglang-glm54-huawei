@@ -10,7 +10,6 @@ the KV rows are TMA-gathered as bf16 straight into the UMMA tiles (NoPE SW128,
 RoPE SW64) and QK runs RoPE then NoPE as the V3.2 kernel did, so there is no
 dequant warpgroup. sparse_decode_fwd dispatches to it for a bf16 k_cache.
 
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  csrc/api/sparse_decode.cpp                    |  51 +-
  .../sm100/decode/sparse/head64_bf16/config.h  | 177 ++++

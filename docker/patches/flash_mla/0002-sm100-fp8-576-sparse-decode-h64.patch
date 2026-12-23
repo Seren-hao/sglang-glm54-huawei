@@ -18,7 +18,6 @@ footprint stays at the bf16 kernel's.
 sparse_decode_fwd takes an fp8_e4m3fn k_cache with d_qk = 576 at h_q = 64
 (ModelType::FP8_576); flash_mla.HAS_FP8_576_SPARSE_DECODE marks the build.
 
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  csrc/api/sparse_decode.cpp                    |  30 ++-
  csrc/cuda_kernels/kv_cache_format.h           |   1 +

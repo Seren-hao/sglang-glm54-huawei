@@ -332,7 +332,10 @@ class TestModelInfoTransportParity(CustomTestCase):
         scheduler = SimpleNamespace(
             server_args=server_args,
             model_config=model_config,
-            kv_events_publisher=SimpleNamespace(local_kv_event_sources=lambda _: []),
+            kv_events_publisher=SimpleNamespace(
+                local_kv_event_sources=lambda _: [],
+                local_kv_event_relay=lambda _: None,
+            ),
             page_size=1,
             tree_cache=None,
             # The server loads the scheduler's tokenizer copy but reports the
@@ -414,7 +417,7 @@ class TestServerInfoKvEventsField(CustomTestCase):
             kv_events_config='{"publisher": "zmq", "endpoint": "tcp://*:34720"}',
             load_publish_endpoint="auto",
         )
-        rank_hosts = ["10.41.203.9", "10.41.203.9", "10.41.203.23", "10.41.203.23"]
+        rank_hosts = ["192.0.2.9", "192.0.2.9", "192.0.2.23", "192.0.2.23"]
         sched_info = {
             "max_req_len": 1030,
             "max_req_input_len": 1024,

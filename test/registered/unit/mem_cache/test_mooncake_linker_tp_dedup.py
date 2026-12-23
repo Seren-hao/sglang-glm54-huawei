@@ -309,6 +309,49 @@ class TestStorageSharing(CustomTestCase):
             (True, 2),
         )
 
+    def test_pp_lookup_many_skips_stage_without_compact_indexer(self):
+        kv_t = PoolTransfer(PoolName.KV, keys=["p0"])
+        idx_t = PoolTransfer(PoolName.INDEXER, keys=["p0"])
+        probed: list[str] = []
+
+        def fake_keys(page_keys, transfer, suffix):
+            out = [f"{k}_{suffix}_{transfer.name}" for k in page_keys]
+            return out, 1
+
+        def fake_exists(keys):
+            probed.extend(keys)
+            return [1] * len(keys)
+
+        linker = SimpleNamespace(
+            pp_rank=0,
+            pp_stage_suffixes=[
+                {PoolName.KV: "cp0_pp0", PoolName.INDEXER: "cp0_pp0_c5_8734e6b5"},
+                {PoolName.KV: "cp0_pp1"},
+            ],
+            pool_group=SimpleNamespace(resolve_transfers=lambda _: [kv_t, idx_t]),
+            storage=SimpleNamespace(
+                _get_hybrid_page_component_keys=fake_keys,
+                _tag_keys=lambda ks: ks,
+                _batch_exist=fake_exists,
+            ),
+            _record_lookup=lambda rid, res: None,
+        )
+        res = MooncakeDirectLinker.lookup_many(linker, [("r1", [kv_t])])
+        self.assertEqual(res, [[1]])
+        self.assertEqual(
+            probed,
+            [
+                "p0_cp0_pp0_kv",
+                "p0_cp0_pp0_c5_8734e6b5_indexer",
+                "p0_cp0_pp1_kv",
+            ],
+        )
+
+        # Missing required KV pool on a PP stage still fails closed.
+        linker.pp_stage_suffixes = [{PoolName.KV: "cp0_pp0"}, {}]
+        with self.assertRaises(KeyError):
+            MooncakeDirectLinker.lookup_many(linker, [("r1", [kv_t])])
+
 
 if __name__ == "__main__":
     unittest.main()
