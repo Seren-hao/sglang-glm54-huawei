@@ -122,4 +122,4 @@ class DotsVLMProcessor(Qwen2_5_VLProcessor):
         )
 
 
-AutoProcessor.register(DotsVLMConfig, DotsVLMProcessor)
+AutoProcessor.register(DotsVLMConfig, DotsVLMProcessor, exist_ok=True)

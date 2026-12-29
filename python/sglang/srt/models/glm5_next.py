@@ -2698,7 +2698,9 @@ class Glm5NextForConditionalGeneration(nn.Module):
             ]
 
         fuse_qkv_a_proj = getattr(self, "fuse_qkv_a_proj", False)
-        cached_a_proj: dict[str, torch.Tensor] = {} if fuse_qkv_a_proj else None
+        # A verl update can split a fused projection across transport buckets.
+        session_a_proj = getattr(self, "_session_a_proj", None)
+        cached_a_proj = dict(session_a_proj or {}) if fuse_qkv_a_proj else None
         qc = self.quant_config
         if qc is not None and qc.get_name() in {"awq", "awq_marlin", "moe_wna16"}:
             fused_cat_dim = 1
@@ -2898,6 +2900,11 @@ class Glm5NextForConditionalGeneration(nn.Module):
                         param, "weight_loader", default_weight_loader
                     )
                     weight_loader(param, loaded_weight)
+
+        if session_a_proj is not None and fuse_qkv_a_proj:
+            # Own any unpaired IPC tensors before the producer reuses its bucket.
+            session_a_proj.clear()
+            session_a_proj.update((k, v.detach().clone()) for k, v in cached_a_proj.items())
 
         if pending_indexer_wk:
             raise ValueError(

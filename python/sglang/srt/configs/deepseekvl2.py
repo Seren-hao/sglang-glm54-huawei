@@ -670,4 +670,4 @@ class DeepseekVL2Config(PretrainedConfig):
         self.architectures = ["DeepseekVL2ForCausalLM"]
 
 
-AutoProcessor.register(DeepseekVL2Config, DeepseekVLV2Processor)
+AutoProcessor.register(DeepseekVL2Config, DeepseekVLV2Processor, exist_ok=True)

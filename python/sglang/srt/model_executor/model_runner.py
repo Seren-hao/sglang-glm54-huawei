@@ -1662,6 +1662,24 @@ class ModelRunner:
         # value from the context where it is used.
         self.pp_group = get_parallel().pp_group
 
+        # Establish the vision broadcast channel before importing trainer IPC tensors.
+        if _is_npu and not self.is_draft_worker:
+            import os as _os
+
+            if _os.getenv("GLM54_RL_TP8") == "1":
+                group = get_parallel().attn_tp_group
+                probe = torch.ones(1024, device=self.device, dtype=torch.bfloat16)
+                for owner in range(group.world_size):
+                    group.broadcast(probe, src=owner)
+                # Prefill also redistributes DSA heads and gathers DP logits.
+                for count in (1024, 8 * 1024 * 1024):
+                    probe = torch.ones(count, device=self.device, dtype=torch.bfloat16)
+                    group.all_to_all_single(torch.empty_like(probe), probe)
+                    for comm in (group, get_parallel().tp_group):
+                        torch.distributed.all_reduce(probe, group=comm.device_group)
+                torch.npu.synchronize()
+                logger.info("GLM54 prefill channel warmup complete")
+
     def maybe_warmup_bf16_gemms(self):
         """Load cuBLASLt's kernel libraries, which CUDA_MODULE_LOADING=EAGER does not
         cover; a first load during a PP prefill can hang in cuLibraryLoadData."""

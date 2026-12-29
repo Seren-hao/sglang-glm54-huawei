@@ -6,6 +6,7 @@ import torch
 
 from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
+    alloc_with_pin_memory,
     HostTensorAllocator,
     _cuda_host_unregister,
 )
@@ -66,7 +67,8 @@ class BaseHostCache:
     def __init__(
         self, num_tokens: int, num_layers: int, topk_size: int, name: str, device: str
     ):
-        alloc = ALLOC_MEMORY_FUNCS[device]
+        # Captured indices are written on CPU and need no device-mapped KV pool.
+        alloc = alloc_with_pin_memory if device == "npu" else ALLOC_MEMORY_FUNCS[device]
         self.buffer = alloc(
             (num_tokens, num_layers, topk_size),
             dtype=torch.int32,

@@ -942,6 +942,9 @@ def local_worker_rank_ranges(
 
 
 def get_device_sm(device_id: Optional[int] = None):
+    # transfer_to_npu aliases CUDA APIs on Ascend, which has no CUDA SM.
+    if is_npu():
+        return 0
     if torch.cuda.is_available() or is_musa():
         # Called at import time (e.g. by the DeepGEMM configurer): initializing
         # torch.cuda here would create a context and poison fork() startup.

@@ -724,4 +724,4 @@ class DeepseekVLV2Config(PretrainedConfig):
         self.hidden_size = self.text_config.hidden_size
 
 
-AutoProcessor.register(DeepseekVLV2Config, DeepseekOCRProcessor)
+AutoProcessor.register(DeepseekVLV2Config, DeepseekOCRProcessor, exist_ok=True)

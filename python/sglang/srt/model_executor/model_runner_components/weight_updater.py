@@ -428,11 +428,15 @@ class WeightUpdater:
         # A load outside a session (startup, update from disk) may have left a
         # half that would otherwise pair with this session's other half.
         _discard_pending_weight_halves(model)
+        if hasattr(model, "begin_glm_loop_update"):
+            model.begin_glm_loop_update()
 
     @_in_weight_scope
     def end_weight_update(self: WeightUpdater, *, run_post_load: bool) -> Optional[str]:
         """Finish the session; return why the update is incomplete, or None."""
         model = self.get_model()
+        if hasattr(model, "finish_glm_loop_update"):
+            model.finish_glm_loop_update()
         if run_post_load:
             post_load_weights(model)
         DefaultModelLoader.postprocess_weights(model, torch.device(self.device))

@@ -587,6 +587,15 @@ class GlmLoopSharedSlots:
             for module in layers[dst_slot].modules():
                 module.quantized_parameters_are_shared = True
 
+    def share_mla_before_capture(self) -> None:
+        # A dummy load derives a separate MLA projection for every execution
+        # slot. Share the owner's storage before graph capture so later weight
+        # updates refresh the tensors read by both cycles in place.
+        for dst, src in self._alias_pairs:
+            _sync_mla_derived_tensors(
+                self._layers[dst].self_attn, self._layers[src].self_attn
+            )
+
     def snapshot_sources(self) -> None:
         """Record each quantized source module once the checkpoint is loaded."""
         self._source_states = {}
@@ -1108,6 +1117,13 @@ class GlmLoopForConditionalGeneration(Glm5NextForConditionalGeneration):
         # tensors for exactly the slots the checkpoint supplies.
         self._mla_weight_names = weight_names
         super().post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
+        if (
+            weight_names is None
+            and not is_nextn
+            and self.model is not None
+            and self.quant_config is None
+        ):
+            self.model.shared_slots.share_mla_before_capture()
 
     def shared_weight_postprocess_context(self):
         if isinstance(self.quant_config, ModelSlimConfig) and self.model is not None:
@@ -1136,6 +1152,21 @@ class GlmLoopForConditionalGeneration(Glm5NextForConditionalGeneration):
             )
         self.model.shared_slots.rebind()
 
+    def begin_glm_loop_update(self):
+        self._session_gates = set()
+        self._session_a_proj = {}
+
+    def finish_glm_loop_update(self):
+        pending = self._session_a_proj
+        del self._session_a_proj
+        if pending:
+            del self._session_gates
+            raise ValueError(f"Incomplete Q/KV A projection pairs: {sorted(pending)[:8]}")
+        if self.model is not None:
+            self._check_damp_gates(self._session_gates)
+            self.model.shared_slots.snapshot_sources()
+        del self._session_gates
+
     def load_weights(
         self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn: bool = False
     ):
@@ -1158,9 +1189,25 @@ class GlmLoopForConditionalGeneration(Glm5NextForConditionalGeneration):
                         continue
                 if name.startswith("model.loop_damp_gates."):
                     gate_names.add(name)
+                # HF packed expert matrices are [E, 2*I, H] and [E, H, I].
+                if loaded_weight.ndim == 3 and name.endswith((".mlp.experts.gate_up_proj", ".mlp.experts.down_proj")):
+                    prefix, kind = name.rsplit(".", 1)
+                    if loaded_weight.shape[0] != self.config.n_routed_experts:
+                        raise ValueError(f"Incomplete expert tensor {name}: {loaded_weight.shape}")
+                    for expert, matrix in enumerate(loaded_weight.unbind(0)):
+                        if kind == "gate_up_proj":
+                            gate, up = matrix.chunk(2, 0)
+                            yield f"{prefix}.{expert}.gate_proj.weight", gate
+                            yield f"{prefix}.{expert}.up_proj.weight", up
+                        else:
+                            yield f"{prefix}.{expert}.down_proj.weight", matrix
+                    continue
                 yield name, loaded_weight
 
         result = super().load_weights(remapped(), is_nextn=False)
+        if hasattr(self, "_session_gates"):
+            self._session_gates.update(gate_names)
+            return result
         if self.model is not None:
             self._check_damp_gates(gate_names)
         if self.model is not None:

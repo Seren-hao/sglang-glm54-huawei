@@ -712,7 +712,7 @@ class UnlimitedOCRConfig(UnlimitedVLConfig):
 
 
 for _config_cls in (UnlimitedVLConfig, UnlimitedOCRConfig):
-    AutoProcessor.register(_config_cls, UnlimitedOCRHFProcessor)
+    AutoProcessor.register(_config_cls, UnlimitedOCRHFProcessor, exist_ok=True)
     try:
         AutoConfig.register(_config_cls.model_type, _config_cls)
     except ValueError:

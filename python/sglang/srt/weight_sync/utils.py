@@ -58,9 +58,16 @@ async def update_weights(
 
     monkey_patch_torch_reductions()
 
-    stage_widths_box = [
-        list(engine_stage_tp_sizes(get_parallel())) if infer_tp_rank == 0 else None
-    ]
+    # An external verl actor does not publish SGLang's runtime context.
+    import os
+    if os.environ.get("GLM54_RL_TP8") == "1":
+        if infer_tp_size != 8:
+            raise ValueError("GLM54 single-stage rollout requires TP=8")
+        stage_widths_box = [[infer_tp_size] if infer_tp_rank == 0 else None]
+    else:
+        stage_widths_box = [
+            list(engine_stage_tp_sizes(get_parallel())) if infer_tp_rank == 0 else None
+        ]
     dist.broadcast_object_list(stage_widths_box, src=tp_rank_zero, group=tp_group)
     stage_widths = stage_widths_box[0]
     owner_lanes = _engine_rank_trainer_lanes(stage_widths, infer_tp_size)
@@ -119,8 +126,10 @@ async def update_weights(
             )
 
         update_weights_request = UpdateWeightsFromTensorReqInput(
-            serialized_named_tensors=engine.serialize_tensors_per_rank(
-                named_tensors, load_format
+            serialized_named_tensors=(
+                [MultiprocessingSerializer.serialize(named_tensors) for _ in range(infer_tp_size)]
+                if os.environ.get("GLM54_RL_TP8") == "1" and load_format is None
+                else engine.serialize_tensors_per_rank(named_tensors, load_format)
             ),
             load_format=load_format,
         )

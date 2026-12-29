@@ -61,4 +61,4 @@ class DotsVLProcessor(Qwen2_5_VLProcessor):
         )
 
 
-AutoProcessor.register(DotsOCRConfig, DotsVLProcessor)
+AutoProcessor.register(DotsOCRConfig, DotsVLProcessor, exist_ok=True)
